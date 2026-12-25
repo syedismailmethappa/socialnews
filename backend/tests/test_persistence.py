@@ -57,7 +57,7 @@ def test_news_source_crud_persistence_and_duplicate_validation():
     )
     assert create_resp.status_code == 201, create_resp.content
     source_id = create_resp.data["id"]
-    assert create_resp.data["workspace"] == ws_id
+    assert str(create_resp.data["workspace"]) == str(ws_id)
 
     # Duplicate URL in same workspace returns clean 400 validation error
     dup_resp = client.post(
