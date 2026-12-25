@@ -127,14 +127,25 @@ export interface ContentTemplate {
   category: string;
   format: '1080x1080' | '1080x1350' | '1080x1920';
   language: LanguageCode;
+  layoutVariant?: string;
+  badgeText?: string;
   accentColor: string;
+  secondaryColor?: string;
   bgColor: string;
   textColor: string;
+  mutedColor?: string;
+  headlineFontSize?: number;
+  summaryFontSize?: number;
+  showLogo?: boolean;
+  showDate?: boolean;
+  showSource?: boolean;
+  brandLogoUrl?: string;
   kickerText: string;
   headlineSample: string;
   summarySample: string;
   isSystemPreset: boolean;
   version: number;
+  canvasObjectsJson?: Record<string, unknown> | null;
 }
 
 export interface VideoScene {
@@ -254,6 +265,9 @@ export interface MediaAsset {
   isAiGenerated: boolean;
   license: string;
   attribution: string;
+  sourceAttribution?: string;
+  linkedArticleIds?: string[];
+  linkedDraftIds?: string[];
   createdAt: string;
 }
 

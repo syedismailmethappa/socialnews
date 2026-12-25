@@ -284,10 +284,15 @@ export const newspilotApi = {
     create: (payload: Record<string, unknown>) => apiClient.post('/templates/', payload),
     update: (id: string, payload: Record<string, unknown>) => apiClient.patch(`/templates/${id}/`, payload),
     remove: (id: string) => apiClient.delete(`/templates/${id}/`),
+    versions: (id: string) => apiClient.get(`/templates/${id}/versions/`),
     renderPng: (id: string, payload: Record<string, unknown>) =>
       apiClient.post(`/templates/${id}/render/`, payload, { responseType: 'blob' }),
     previewPng: (id: string, payload: Record<string, unknown>) =>
       apiClient.post(`/templates/${id}/preview/`, payload, { responseType: 'blob' }),
+    generate: (payload: Record<string, unknown>) =>
+      apiClient.post('/templates/generate/', payload, { timeout: 30000 }),
+    generateWithTemplate: (id: string, payload: Record<string, unknown>) =>
+      apiClient.post(`/templates/${id}/generate/`, payload, { timeout: 30000 }),
   },
   media: {
     list: () => apiClient.get('/media/'),

@@ -11,6 +11,7 @@ import {
   DEMO_VIDEO_PROJECTS,
   DEMO_WORKSPACES,
 } from '../data/demoData';
+import { NEWS_TEMPLATES_10 } from '../data/newsTemplates';
 import {
   extractApiError,
   newspilotApi,
@@ -227,14 +228,25 @@ export function mapApiTemplate(raw: Record<string, unknown>): ContentTemplate {
     category: String(raw.category || 'daily_headline'),
     format: (raw.format as ContentTemplate['format']) || '1080x1350',
     language: (raw.language as LanguageCode) || 'en',
+    layoutVariant: canvas.layoutVariant ? String(canvas.layoutVariant) : 'daily_brief',
+    badgeText: canvas.badgeText ? String(canvas.badgeText) : undefined,
     accentColor: String(canvas.accentColor || '#3B82F6'),
+    secondaryColor: canvas.secondaryColor ? String(canvas.secondaryColor) : undefined,
     bgColor: String(canvas.bgColor || '#090D16'),
     textColor: String(canvas.textColor || '#FFFFFF'),
+    mutedColor: canvas.mutedColor ? String(canvas.mutedColor) : undefined,
+    headlineFontSize: canvas.headlineFontSize ? Number(canvas.headlineFontSize) : undefined,
+    summaryFontSize: canvas.summaryFontSize ? Number(canvas.summaryFontSize) : undefined,
+    showLogo: typeof canvas.showLogo === 'boolean' ? canvas.showLogo : true,
+    showDate: typeof canvas.showDate === 'boolean' ? canvas.showDate : true,
+    showSource: typeof canvas.showSource === 'boolean' ? canvas.showSource : true,
+    brandLogoUrl: canvas.brandLogoUrl ? String(canvas.brandLogoUrl) : undefined,
     kickerText: String(canvas.kickerText || 'DAILY BRIEFING'),
     headlineSample: String(canvas.headlineSample || 'Top Verified News Headline'),
     summarySample: String(canvas.summarySample || 'Verified summary generated from workspace news sources.'),
     isSystemPreset: Boolean(raw.is_system_preset),
     version: Number(raw.version || 1),
+    canvasObjectsJson: canvas.fabricObjects ? (canvas.fabricObjects as Record<string, unknown>) : null,
   };
 }
 
@@ -285,6 +297,9 @@ export function mapApiMediaAsset(raw: Record<string, unknown>): MediaAsset {
     isAiGenerated: Boolean(raw.is_ai_generated),
     license: String(raw.license_name || 'Workspace Upload'),
     attribution: String(raw.attribution_text || ''),
+    sourceAttribution: raw.source_attribution ? String(raw.source_attribution) : undefined,
+    linkedArticleIds: Array.isArray(raw.linked_article_ids) ? raw.linked_article_ids.map((v) => String(v)) : [],
+    linkedDraftIds: Array.isArray(raw.linked_draft_ids) ? raw.linked_draft_ids.map((v) => String(v)) : [],
     createdAt: raw.created_at ? String(raw.created_at) : new Date().toISOString(),
   };
 }
@@ -901,7 +916,7 @@ export const useAppStore = create<AppState>((set, get) => {
         brandKit: DEMO_BRAND_KIT,
         sources: DEMO_SOURCES,
         articles: DEMO_ARTICLES,
-        templates: DEMO_TEMPLATES,
+        templates: NEWS_TEMPLATES_10.length > 0 ? NEWS_TEMPLATES_10 : DEMO_TEMPLATES,
         videoProjects: DEMO_VIDEO_PROJECTS,
         contentDrafts: [],
         scheduledPosts: DEMO_SCHEDULED_POSTS,
