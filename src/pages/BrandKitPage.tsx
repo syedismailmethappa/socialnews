@@ -1,8 +1,28 @@
+import { useState } from 'react';
 import { toast } from 'sonner';
 import { useAppStore } from '../stores/useAppStore';
 
 export function BrandKitPage() {
-  const { brandKit, updateBrandKit } = useAppStore();
+  const { brandKit, updateBrandKit, saveBrandKit, isDemoMode } = useAppStore();
+  const [saving, setSaving] = useState(false);
+
+  const handleSave = async () => {
+    if (isDemoMode) {
+      toast.message('Brand kit changes are local only in Demo Mode.');
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await saveBrandKit(brandKit);
+      if (!res.ok) {
+        toast.error(res.error?.message || 'Failed to save brand kit.');
+        return;
+      }
+      toast.success('Brand kit saved to database.');
+    } finally {
+      setSaving(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -29,6 +49,7 @@ export function BrandKitPage() {
               <input
                 value={brandKit.instagramUsername}
                 onChange={(e) => updateBrandKit({ instagramUsername: e.target.value })}
+                placeholder="@yournewsroom"
                 className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm font-mono"
               />
             </div>
@@ -67,15 +88,17 @@ export function BrandKitPage() {
                     .filter(Boolean),
                 })
               }
+              placeholder="#IndiaNews, #DailyBrief"
               className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-xs font-mono"
             />
           </div>
 
           <button
-            onClick={() => toast.success('Brand kit saved (preview state).')}
-            className="px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold hover:bg-[#2563EB]"
+            disabled={saving}
+            onClick={() => void handleSave()}
+            className="px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold hover:bg-[#2563EB] disabled:opacity-60"
           >
-            Save brand kit
+            {saving ? 'Saving…' : 'Save brand kit'}
           </button>
         </div>
 
@@ -85,7 +108,7 @@ export function BrandKitPage() {
           style={{ backgroundColor: brandKit.primaryColor }}
         >
           <div className="h-1.5 w-14 rounded" style={{ backgroundColor: brandKit.accentColor }} />
-          <p className="text-xs opacity-75">LIVE TEMPLATE PREVIEW · {brandKit.instagramUsername}</p>
+          <p className="text-xs opacity-75">LIVE TEMPLATE PREVIEW · {brandKit.instagramUsername || '@handle'}</p>
           <h2 className="font-display text-2xl font-bold leading-snug">
             Chennai Metro Phase 2 opens elevated trial stretch
           </h2>

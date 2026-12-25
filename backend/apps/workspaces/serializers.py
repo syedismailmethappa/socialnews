@@ -7,6 +7,8 @@ class BrandKitSerializer(serializers.ModelSerializer):
         model = BrandKit
         fields = "__all__"
         read_only_fields = ("id", "created_at", "updated_at")
+        extra_kwargs = {"workspace": {"required": False}}
+
 
 
 class WorkspaceMemberSerializer(serializers.ModelSerializer):

@@ -1,13 +1,65 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Trash2, Upload } from 'lucide-react';
 import { toast } from 'sonner';
-import { useAppStore } from '../stores/useAppStore';
+import { useAppStore, mapApiMediaAsset } from '../stores/useAppStore';
+import { extractApiError, newspilotApi } from '../services/api';
 
 export function MediaLibraryPage() {
-  const { mediaAssets, deleteMediaAsset, backendConnected } = useAppStore();
+  const { mediaAssets, addMediaAsset, deleteMediaAsset, isDemoMode, authStatus } = useAppStore();
   const [filter, setFilter] = useState<'all' | 'image' | 'video' | 'audio'>('all');
+  const [uploading, setUploading] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const items = mediaAssets.filter((m) => filter === 'all' || m.assetType === filter);
+
+  const handleFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (isDemoMode || authStatus !== 'authenticated') {
+      toast.info('Uploads to Cloudinary require signing in to Django.');
+      return;
+    }
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('title', file.name);
+    const kind = file.type.startsWith('video/')
+      ? 'video'
+      : file.type.startsWith('audio/')
+      ? 'audio'
+      : 'image';
+    formData.append('asset_type', kind);
+
+    setUploading(true);
+    try {
+      const resp = await newspilotApi.media.upload(formData);
+      addMediaAsset(mapApiMediaAsset(resp.data as Record<string, unknown>));
+      toast.success(`Uploaded "${file.name}" to Cloudinary and saved.`);
+    } catch (err) {
+      toast.error(extractApiError(err, 'Failed to upload media file.').message);
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleDelete = async (id: string, title: string) => {
+    if (isDemoMode) {
+      deleteMediaAsset(id);
+      toast.message('Removed asset from Demo Mode state.');
+      return;
+    }
+    setDeletingId(id);
+    try {
+      await newspilotApi.media.remove(id);
+      deleteMediaAsset(id);
+      toast.success(`Deleted "${title}".`);
+    } catch (err) {
+      toast.error(extractApiError(err, 'Failed to delete media asset.').message);
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -18,18 +70,26 @@ export function MediaLibraryPage() {
             Centralized Cloudinary-backed assets with license and attribution tracking.
           </p>
         </div>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*,video/*,audio/*"
+          onChange={(e) => void handleFileSelected(e)}
+          className="hidden"
+        />
         <button
-          onClick={() =>
-            toast.info(
-              backendConnected
-                ? 'Select a file to upload to Cloudinary.'
-                : 'Uploads to Cloudinary require connecting the Django backend (Preview Mode).'
-            )
-          }
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold hover:bg-[#2563EB]"
+          disabled={uploading}
+          onClick={() => {
+            if (isDemoMode) {
+              toast.info('Uploads to Cloudinary require signing in to Django.');
+              return;
+            }
+            fileInputRef.current?.click();
+          }}
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold hover:bg-[#2563EB] disabled:opacity-60"
         >
           <Upload className="w-3.5 h-3.5" />
-          <span>Upload media</span>
+          <span>{uploading ? 'Uploading…' : 'Upload media'}</span>
         </button>
       </div>
 
@@ -47,42 +107,50 @@ export function MediaLibraryPage() {
         ))}
       </div>
 
-      <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-5">
-        {items.map((item) => (
-          <div key={item.id} className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] overflow-hidden flex flex-col">
-            {item.url ? (
-              <div className="h-44 bg-slate-900 overflow-hidden">
-                <img src={item.url} alt={item.title} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
-              </div>
-            ) : (
-              <div className="h-44 bg-slate-100 dark:bg-[#090D16] flex items-center justify-center text-xs font-mono text-slate-500 uppercase">
-                {item.assetType} · {item.duration || item.dimensions}
-              </div>
-            )}
-            <div className="p-4 flex-1 flex flex-col justify-between space-y-3">
-              <div>
-                <h3 className="font-medium text-sm text-slate-900 dark:text-slate-100">{item.title}</h3>
-                <p className="text-xs text-slate-500 mt-1">
-                  {item.dimensions} · {item.fileSize} · {item.isAiGenerated ? 'AI-generated' : 'Uploaded'}
-                </p>
-                <p className="text-[11px] text-slate-400 mt-1">{item.license}</p>
-              </div>
-              <div className="flex items-center justify-end">
-                <button
-                  onClick={() => {
-                    deleteMediaAsset(item.id);
-                    toast.message('Removed asset from preview library.');
-                  }}
-                  className="inline-flex items-center gap-1 text-xs text-red-500 hover:underline"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Delete</span>
-                </button>
+      {items.length === 0 ? (
+        <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-10 text-center text-sm text-slate-500">
+          No media assets stored in this workspace yet. Upload an image, video, or audio file above.
+        </div>
+      ) : (
+        <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-5">
+          {items.map((item) => (
+            <div key={item.id} className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] overflow-hidden flex flex-col">
+              {item.url && item.assetType === 'image' ? (
+                <div className="h-44 bg-slate-900 overflow-hidden">
+                  <img src={item.url} alt={item.title} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                </div>
+              ) : item.url && item.assetType === 'video' ? (
+                <div className="h-44 bg-slate-900 overflow-hidden">
+                  <video src={item.url} controls className="w-full h-full object-cover" />
+                </div>
+              ) : (
+                <div className="h-44 bg-slate-100 dark:bg-[#090D16] flex items-center justify-center text-xs font-mono text-slate-500 uppercase">
+                  {item.assetType} · {item.duration || item.dimensions}
+                </div>
+              )}
+              <div className="p-4 flex-1 flex flex-col justify-between space-y-3">
+                <div>
+                  <h3 className="font-medium text-sm text-slate-900 dark:text-slate-100">{item.title}</h3>
+                  <p className="text-xs text-slate-500 mt-1">
+                    {item.dimensions} · {item.fileSize} · {item.isAiGenerated ? 'AI-generated' : 'Uploaded'}
+                  </p>
+                  <p className="text-[11px] text-slate-400 mt-1">{item.license}</p>
+                </div>
+                <div className="flex items-center justify-end">
+                  <button
+                    disabled={deletingId === item.id}
+                    onClick={() => void handleDelete(item.id, item.title)}
+                    className="inline-flex items-center gap-1 text-xs text-red-500 hover:underline disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{deletingId === item.id ? 'Deleting…' : 'Delete'}</span>
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

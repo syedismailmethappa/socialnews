@@ -1,19 +1,28 @@
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { CheckCircle2, ExternalLink, Film, Layers, Search, XCircle } from 'lucide-react';
+import { CheckCircle2, ExternalLink, Film, Layers, Search, Sparkles, ShieldCheck, XCircle } from 'lucide-react';
 import { toast } from 'sonner';
-import { useAppStore } from '../stores/useAppStore';
+import { useAppStore, mapApiArticle } from '../stores/useAppStore';
+import { extractApiError, newspilotApi } from '../services/api';
 import type { LanguageCode, NewsArticle } from '../types';
 import { formatIstTime, labelVerification } from '../utils/cn';
 
 export function NewsEditorialPage() {
-  const { articles, approveArticle, rejectArticle, updateArticleHeadline } = useAppStore();
+  const {
+    articles,
+    approveArticle,
+    rejectArticle,
+    updateArticleHeadline,
+    upsertArticle,
+    isDemoMode,
+  } = useAppStore();
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'approved' | 'pending' | 'needs_review'>('all');
   const [selectedId, setSelectedId] = useState<string>(articles[0]?.id ?? '');
   const [summaryLang, setSummaryLang] = useState<LanguageCode>('en');
   const [editingTitle, setEditingTitle] = useState(false);
   const [draftTitle, setDraftTitle] = useState('');
+  const [busyAction, setBusyAction] = useState<string | null>(null);
   const navigate = useNavigate();
 
   const filtered = useMemo(() => {
@@ -29,6 +38,102 @@ export function NewsEditorialPage() {
   }, [articles, search, statusFilter]);
 
   const selected: NewsArticle | undefined = articles.find((a) => a.id === selectedId) ?? filtered[0];
+  const activeSummary = selected?.summaries[summaryLang];
+
+  const handleSaveTitle = async () => {
+    if (!selected || !draftTitle.trim()) return;
+    if (isDemoMode) {
+      updateArticleHeadline(selected.id, draftTitle.trim());
+      setEditingTitle(false);
+      toast.message('Headline updated in Demo Mode.');
+      return;
+    }
+    setBusyAction('title');
+    try {
+      const resp = await newspilotApi.news.update(selected.id, { title: draftTitle.trim() });
+      upsertArticle(mapApiArticle(resp.data as Record<string, unknown>));
+      setEditingTitle(false);
+      toast.success('Headline saved.');
+    } catch (err) {
+      toast.error(extractApiError(err, 'Failed to save headline.').message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleApprove = async () => {
+    if (!selected) return;
+    if (isDemoMode) {
+      approveArticle(selected.id);
+      toast.message('Approved in Demo Mode.');
+      return;
+    }
+    setBusyAction('approve');
+    try {
+      const resp = await newspilotApi.news.approve(selected.id);
+      upsertArticle(mapApiArticle(resp.data as Record<string, unknown>));
+      toast.success('Story approved and saved.');
+    } catch (err) {
+      toast.error(extractApiError(err, 'Failed to approve story.').message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleReject = async () => {
+    if (!selected) return;
+    if (isDemoMode) {
+      rejectArticle(selected.id);
+      toast.message('Rejected in Demo Mode.');
+      return;
+    }
+    setBusyAction('reject');
+    try {
+      const resp = await newspilotApi.news.reject(selected.id);
+      upsertArticle(mapApiArticle(resp.data as Record<string, unknown>));
+      toast.success('Story rejected and saved.');
+    } catch (err) {
+      toast.error(extractApiError(err, 'Failed to reject story.').message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleVerify = async () => {
+    if (!selected || isDemoMode) {
+      toast.info('Verification runs on Django when signed in.');
+      return;
+    }
+    setBusyAction('verify');
+    try {
+      await newspilotApi.news.verify(selected.id);
+      const detail = await newspilotApi.news.detail(selected.id);
+      upsertArticle(mapApiArticle(detail.data as Record<string, unknown>));
+      toast.success('Verification status refreshed.');
+    } catch (err) {
+      toast.error(extractApiError(err, 'Failed to verify article.').message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleGenerateSummary = async (lang: LanguageCode) => {
+    if (!selected || isDemoMode) {
+      toast.info('AI summaries run via Django & Gemini when signed in.');
+      return;
+    }
+    setBusyAction('summarize');
+    try {
+      await newspilotApi.news.summarize(selected.id, lang);
+      const detail = await newspilotApi.news.detail(selected.id);
+      upsertArticle(mapApiArticle(detail.data as Record<string, unknown>));
+      toast.success(`Generated and saved ${lang.toUpperCase()} summary.`);
+    } catch (err) {
+      toast.error(extractApiError(err, 'Failed to generate AI summary.').message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -78,7 +183,9 @@ export function NewsEditorialPage() {
         <div className="lg:col-span-5 space-y-3">
           {filtered.length === 0 ? (
             <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-8 text-center text-sm text-slate-500">
-              No stories match this filter.
+              {articles.length === 0
+                ? 'No collected articles yet. Add an RSS source and run Collect News.'
+                : 'No stories match this filter.'}
             </div>
           ) : (
             filtered.map((art) => (
@@ -136,7 +243,7 @@ export function NewsEditorialPage() {
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent" />
                   <p className="absolute bottom-3 left-5 text-[11px] text-slate-200">
-                    {selected.imageLicense}
+                    {selected.imageLicense || 'Verify source image rights'}
                   </p>
                 </div>
               )}
@@ -144,7 +251,7 @@ export function NewsEditorialPage() {
               <div className="p-6 space-y-6">
                 <div className="space-y-2">
                   <p className="text-xs text-slate-500">
-                    {selected.publisher} · {selected.corroboratingSources.length} source(s) ·{' '}
+                    {selected.publisher} · {selected.corroboratingSources.length} corroborating source(s) ·{' '}
                     {labelVerification(selected.verificationStatus)}
                   </p>
                   {editingTitle ? (
@@ -155,14 +262,17 @@ export function NewsEditorialPage() {
                         className="flex-1 rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm font-semibold"
                       />
                       <button
-                        onClick={() => {
-                          updateArticleHeadline(selected.id, draftTitle);
-                          setEditingTitle(false);
-                          toast.success('Headline updated.');
-                        }}
-                        className="px-3 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold"
+                        disabled={busyAction === 'title'}
+                        onClick={() => void handleSaveTitle()}
+                        className="px-3 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold disabled:opacity-60"
                       >
-                        Save
+                        {busyAction === 'title' ? 'Saving…' : 'Save'}
+                      </button>
+                      <button
+                        onClick={() => setEditingTitle(false)}
+                        className="px-2.5 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] text-xs"
+                      >
+                        Cancel
                       </button>
                     </div>
                   ) : (
@@ -184,7 +294,7 @@ export function NewsEditorialPage() {
 
                 {selected.isSensitive && (
                   <div className="rounded-lg border border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 p-4 text-xs text-amber-800 dark:text-amber-200">
-                    Sensitive topic detected ({selected.sensitiveReasons?.join(', ')}). Automatic publishing is blocked until a human editor approves multi-source verification.
+                    Sensitive topic detected ({selected.sensitiveReasons?.join(', ') || 'editorial policy'}). Automatic publishing is blocked until a human editor approves multi-source verification.
                   </div>
                 )}
 
@@ -208,61 +318,102 @@ export function NewsEditorialPage() {
                       ))}
                     </div>
                   </div>
-                  <div className="space-y-2 text-sm">
-                    <p className="font-semibold text-slate-900 dark:text-slate-100">
-                      {selected.summaries[summaryLang].headline}
-                    </p>
-                    <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
-                      {selected.summaries[summaryLang].summary}
-                    </p>
-                    <ul className="list-disc pl-5 text-xs text-slate-500 space-y-1 pt-1">
-                      {selected.summaries[summaryLang].keyFacts.map((fact) => (
-                        <li key={fact}>{fact}</li>
-                      ))}
-                    </ul>
-                  </div>
+                  {activeSummary ? (
+                    <div className="space-y-2 text-sm">
+                      <p className="font-semibold text-slate-900 dark:text-slate-100">{activeSummary.headline}</p>
+                      <p className="text-slate-600 dark:text-slate-400 leading-relaxed">{activeSummary.summary}</p>
+                      {activeSummary.keyFacts.length > 0 && (
+                        <ul className="list-disc pl-5 text-xs text-slate-500 space-y-1 pt-1">
+                          {activeSummary.keyFacts.map((fact) => (
+                            <li key={fact}>{fact}</li>
+                          ))}
+                        </ul>
+                      )}
+                      {activeSummary.caption && (
+                        <div className="mt-2 p-3 rounded-lg bg-slate-50 dark:bg-[#090D16] border border-slate-200 dark:border-[#1F2A40] text-xs space-y-1">
+                          <p className="font-semibold text-slate-500">Saved Instagram caption</p>
+                          <p className="text-slate-700 dark:text-slate-300">{activeSummary.caption}</p>
+                          {activeSummary.hashtags.length > 0 && (
+                            <p className="font-mono text-[#3B82F6]">{activeSummary.hashtags.join(' ')}</p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="rounded-lg border border-dashed border-slate-300 dark:border-[#1F2A40] p-4 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500">
+                      <span>No {summaryLang.toUpperCase()} summary saved yet for this story.</span>
+                      <button
+                        disabled={busyAction === 'summarize' || isDemoMode}
+                        onClick={() => void handleGenerateSummary(summaryLang)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#3B82F6] text-white font-semibold disabled:opacity-50"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>{busyAction === 'summarize' ? 'Generating…' : `Generate ${summaryLang.toUpperCase()} summary`}</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 {/* Corroborating Sources */}
                 <div className="space-y-2 pt-4 border-t border-slate-200 dark:border-[#1F2A40]">
-                  <h3 className="text-xs font-semibold text-slate-500">Corroborating sources</h3>
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-xs font-semibold text-slate-500">Corroborating sources</h3>
+                    {!isDemoMode && (
+                      <button
+                        disabled={busyAction === 'verify'}
+                        onClick={() => void handleVerify()}
+                        className="inline-flex items-center gap-1 text-xs text-[#3B82F6] hover:underline disabled:opacity-50"
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        <span>{busyAction === 'verify' ? 'Verifying…' : 'Run verification'}</span>
+                      </button>
+                    )}
+                  </div>
                   <div className="space-y-1.5">
-                    {selected.corroboratingSources.map((src, i) => (
+                    {selected.corroboratingSources.length === 0 ? (
                       <a
-                        key={`${src.url}-${i}`}
-                        href={src.url}
+                        href={selected.url}
                         target="_blank"
                         rel="noreferrer"
                         className="flex items-center justify-between text-xs text-[#3B82F6] hover:underline"
                       >
-                        <span>{src.publisher}</span>
+                        <span>Primary source: {selected.publisher}</span>
                         <ExternalLink className="w-3.5 h-3.5" />
                       </a>
-                    ))}
+                    ) : (
+                      selected.corroboratingSources.map((src, i) => (
+                        <a
+                          key={`${src.url}-${i}`}
+                          href={src.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="flex items-center justify-between text-xs text-[#3B82F6] hover:underline"
+                        >
+                          <span>{src.publisher}</span>
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                      ))
+                    )}
                   </div>
                 </div>
 
                 {/* Actions */}
                 <div className="flex flex-wrap items-center gap-3 pt-4 border-t border-slate-200 dark:border-[#1F2A40]">
                   <button
-                    onClick={() => {
-                      approveArticle(selected.id);
-                      toast.success('Story approved for publishing.');
-                    }}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 transition-colors"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleApprove()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 transition-colors disabled:opacity-60"
                   >
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>Approve</span>
+                    <span>{busyAction === 'approve' ? 'Approving…' : 'Approve'}</span>
                   </button>
                   <button
-                    onClick={() => {
-                      rejectArticle(selected.id);
-                      toast.message('Story rejected.');
-                    }}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-red-500/30 text-red-600 dark:text-red-400 text-xs font-semibold hover:bg-red-500/10 transition-colors"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleReject()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-red-500/30 text-red-600 dark:text-red-400 text-xs font-semibold hover:bg-red-500/10 transition-colors disabled:opacity-60"
                   >
                     <XCircle className="w-3.5 h-3.5" />
-                    <span>Reject</span>
+                    <span>{busyAction === 'reject' ? 'Rejecting…' : 'Reject'}</span>
                   </button>
                   <button
                     onClick={() => navigate('/app/templates')}

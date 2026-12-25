@@ -64,3 +64,17 @@ class BrandKitViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
 
     def get_queryset(self):
         return self.filter_by_workspace(BrandKit.objects.all())
+
+    def perform_create(self, serializer):
+        explicit_ws = serializer.validated_data.get("workspace")
+        workspace = self.resolve_workspace(explicit_workspace=explicit_ws, require_write_role=True)
+        existing = BrandKit.objects.filter(workspace=workspace).first()
+        if existing:
+            for k, v in serializer.validated_data.items():
+                if k != "workspace":
+                    setattr(existing, k, v)
+            existing.save()
+            serializer.instance = existing
+        else:
+            serializer.save(workspace=workspace)
+

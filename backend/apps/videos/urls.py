@@ -22,16 +22,20 @@ class VideoSceneSerializer(serializers.ModelSerializer):
 
 class VideoProjectSerializer(serializers.ModelSerializer):
     scenes = VideoSceneSerializer(many=True, read_only=True)
+    output_media_url = serializers.CharField(source="output_media.url", read_only=True, default="")
+    voice_name = serializers.CharField(source="voice_config.name", read_only=True, default="")
 
     class Meta:
         model = VideoProject
         fields = "__all__"
+        extra_kwargs = {"workspace": {"required": False}}
 
 
 class VoiceConfigurationSerializer(serializers.ModelSerializer):
     class Meta:
         model = VoiceConfiguration
         fields = "__all__"
+        extra_kwargs = {"workspace": {"required": False}}
 
 
 class VoiceConfigurationViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
@@ -40,6 +44,37 @@ class VoiceConfigurationViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelView
 
     def get_queryset(self):
         return self.filter_by_workspace(VoiceConfiguration.objects.all()).order_by("language", "name")
+
+
+class VideoSceneAccessPermission(permissions.BasePermission):
+    """Restrict VideoScene edits/reads to members/editors of the parent VideoProject's workspace."""
+
+    def has_object_permission(self, request, view, obj):
+        from apps.workspaces.models import WorkspaceMember
+        roles = (
+            WorkspaceMember.Role.values
+            if request.method in permissions.SAFE_METHODS
+            else [WorkspaceMember.Role.OWNER, WorkspaceMember.Role.ADMIN, WorkspaceMember.Role.EDITOR]
+        )
+        return WorkspaceMember.objects.filter(
+            workspace_id=obj.project.workspace_id,
+            user=request.user,
+            role__in=roles,
+        ).exists()
+
+
+class VideoSceneViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
+    serializer_class = VideoSceneSerializer
+    permission_classes = [permissions.IsAuthenticated, VideoSceneAccessPermission]
+
+    def get_queryset(self):
+        ws_ids = list(self.get_workspace_ids())
+        return VideoScene.objects.select_related("project").filter(project__workspace_id__in=ws_ids).order_by("order_index")
+
+    def perform_create(self, serializer):
+        project = serializer.validated_data["project"]
+        self.resolve_workspace(explicit_workspace=project.workspace, require_write_role=True)
+        serializer.save()
 
 
 class VoicePreviewView(APIView):
@@ -65,19 +100,24 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember, CanEditWorkspace]
 
     def get_queryset(self):
-        return self.filter_by_workspace(VideoProject.objects.prefetch_related("scenes")).order_by("-created_at")
+        return self.filter_by_workspace(
+            VideoProject.objects.select_related("output_media", "voice_config").prefetch_related("scenes")
+        ).order_by("-created_at")
+
+    def perform_update(self, serializer):
+        serializer.save(workspace=serializer.instance.workspace)
 
     @action(detail=False, methods=["post"])
     def generate(self, request):
+        workspace = self.resolve_workspace(require_write_role=True)
         article_ids = request.data.get("article_ids", [])
-        ws_id = request.headers.get("X-Workspace-Id") or request.data.get("workspace")
         language = request.data.get("language", "en")
         target_seconds = min(
             int(request.data.get("target_duration_seconds", 30)),
             settings.MAX_VIDEO_DURATION_SECONDS,
         )
         today_count = VideoProject.objects.filter(
-            workspace_id=ws_id,
+            workspace=workspace,
             created_at__date=timezone.now().date(),
         ).count()
         if today_count >= settings.MAX_VIDEOS_DAILY:
@@ -85,12 +125,12 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                 {"detail": f"Daily free-tier video limit reached ({settings.MAX_VIDEOS_DAILY}/day)."},
                 status=status.HTTP_429_TOO_MANY_REQUESTS,
             )
-        articles = list(NewsArticle.objects.filter(id__in=article_ids, workspace_id=ws_id))
+        articles = list(NewsArticle.objects.filter(id__in=article_ids, workspace=workspace))
         if not articles:
             return Response({"detail": "Select at least one approved article."}, status=status.HTTP_400_BAD_REQUEST)
-        script = generate_video_script(articles[0].workspace, articles, language=language, target_seconds=target_seconds)
+        script = generate_video_script(workspace, articles, language=language, target_seconds=target_seconds)
         project = VideoProject.objects.create(
-            workspace_id=ws_id,
+            workspace=workspace,
             title=request.data.get("title") or articles[0].title[:180],
             video_type=request.data.get("video_type", "single"),
             language=language,
@@ -141,8 +181,10 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
 
 router = DefaultRouter()
 router.register(r"voices", VoiceConfigurationViewSet, basename="voice-config")
+router.register(r"scenes", VideoSceneViewSet, basename="video-scene")
 router.register(r"", VideoProjectViewSet, basename="video-project")
 urlpatterns = [
     path("voice-preview/", VoicePreviewView.as_view(), name="voice-preview"),
     path("", include(router.urls)),
 ]
+

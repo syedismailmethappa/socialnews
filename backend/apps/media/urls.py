@@ -31,6 +31,7 @@ class MediaAssetSerializer(serializers.ModelSerializer):
         model = MediaAsset
         fields = "__all__"
         read_only_fields = ("id", "uploaded_by", "created_at", "updated_at")
+        extra_kwargs = {"workspace": {"required": False}}
 
 
 class MediaAssetViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
@@ -41,6 +42,14 @@ class MediaAssetViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
 
     def get_queryset(self):
         return self.filter_by_workspace(MediaAsset.objects.all()).order_by("-created_at")
+
+    def perform_create(self, serializer):
+        explicit_ws = serializer.validated_data.get("workspace")
+        workspace = self.resolve_workspace(explicit_workspace=explicit_ws, require_write_role=True)
+        serializer.save(workspace=workspace, uploaded_by=self.request.user)
+
+    def perform_update(self, serializer):
+        serializer.save(workspace=serializer.instance.workspace)
 
     def perform_destroy(self, instance):
         if instance.storage_public_id and _configure_cloudinary():
@@ -53,6 +62,7 @@ class MediaAssetViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
 
     @action(detail=False, methods=["post"])
     def upload(self, request):
+        workspace = self.resolve_workspace(require_write_role=True)
         upload_file = request.FILES.get("file")
         if not upload_file:
             return Response({"detail": "No file provided."}, status=status.HTTP_400_BAD_REQUEST)
@@ -67,9 +77,8 @@ class MediaAssetViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
         result = cloudinary.uploader.upload(upload_file, resource_type="auto", folder="newspilot_ai")
-        ws_id = request.headers.get("X-Workspace-Id") or request.data.get("workspace")
         asset = MediaAsset.objects.create(
-            workspace_id=ws_id,
+            workspace=workspace,
             title=request.data.get("title") or upload_file.name,
             asset_type=request.data.get("asset_type", "image"),
             url=result["secure_url"],
@@ -84,6 +93,7 @@ class MediaAssetViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
             uploaded_by=request.user,
         )
         return Response(MediaAssetSerializer(asset).data, status=status.HTTP_201_CREATED)
+
 
 
 router = DefaultRouter()

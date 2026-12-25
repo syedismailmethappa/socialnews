@@ -20,27 +20,62 @@ import {
   setApiDemoMode,
   setApiWorkspaceId,
   setOnSessionExpired,
+  unwrapList,
   type ParsedApiError,
 } from '../services/api';
 import type {
+  AnalyticsOverview,
   AuthStatus,
   AuthUser,
   AutomationMode,
+  AutomationWorkflow,
   BrandKit,
+  ContentDraft,
   ContentTemplate,
   DailyScheduleSlot,
+  InstagramAccount,
+  LanguageCode,
   MediaAsset,
   NewsArticle,
   NewsSource,
+  NewsSummary,
   NotificationItem,
+  PostStatus,
+  PostType,
   ScheduledPost,
   VideoProject,
+  VideoScene,
   Workspace,
 } from '../types';
+
+const LAST_WORKSPACE_KEY = 'np_last_workspace_id';
+
+function readLastWorkspaceId(): string {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage.getItem(LAST_WORKSPACE_KEY) || '' : '';
+  } catch {
+    return '';
+  }
+}
+
+function saveLastWorkspaceId(workspaceId: string) {
+  try {
+    if (typeof window === 'undefined') return;
+    if (workspaceId) {
+      window.localStorage.setItem(LAST_WORKSPACE_KEY, workspaceId);
+    } else {
+      window.localStorage.removeItem(LAST_WORKSPACE_KEY);
+    }
+  } catch {
+    // Ignore storage quota/privacy mode errors
+  }
+}
 
 const EMPTY_BRAND_KIT: BrandKit = {
   brandName: 'My Newsroom',
   instagramUsername: '',
+  logoUrl: '',
+  watermarkUrl: '',
   primaryColor: '#090D16',
   secondaryColor: '#151E30',
   accentColor: '#3B82F6',
@@ -52,6 +87,13 @@ const EMPTY_BRAND_KIT: BrandKit = {
   outroAnimation: 'fade_brand',
 };
 
+function formatFileSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+
 function mapApiUser(raw: Record<string, unknown>): AuthUser {
   const profile = (raw.profile || {}) as Record<string, unknown>;
   return {
@@ -62,7 +104,7 @@ function mapApiUser(raw: Record<string, unknown>): AuthUser {
     profile: {
       avatarUrl: String(profile.avatar_url || ''),
       jobTitle: String(profile.job_title || ''),
-      preferredLanguage: (profile.preferred_language as AuthUser['profile']['preferredLanguage']) || 'en',
+      preferredLanguage: (profile.preferred_language as LanguageCode) || 'en',
       timezone: String(profile.timezone || 'Asia/Kolkata'),
       theme: (profile.theme as 'dark' | 'light') || 'dark',
     },
@@ -78,7 +120,261 @@ function mapApiWorkspace(raw: Record<string, unknown>): Workspace {
     automationPaused: Boolean(raw.automation_paused),
     dailyNewsLimit: Number(raw.daily_news_limit || 10),
     region: String(raw.default_region || 'India'),
+    preferredLanguages: Array.isArray(raw.preferred_languages)
+      ? (raw.preferred_languages as LanguageCode[])
+      : ['en'],
+    preferredCategories: Array.isArray(raw.preferred_categories)
+      ? (raw.preferred_categories as string[])
+      : [],
     role: (raw.role as Workspace['role']) || 'viewer',
+  };
+}
+
+function mapApiBrandKit(raw: Record<string, unknown>): BrandKit {
+  return {
+    id: raw.id ? String(raw.id) : undefined,
+    brandName: String(raw.brand_name || 'My Newsroom'),
+    instagramUsername: String(raw.instagram_username || ''),
+    logoUrl: String(raw.logo_url || ''),
+    watermarkUrl: String(raw.watermark_url || ''),
+    primaryColor: String(raw.primary_color || '#090D16'),
+    secondaryColor: String(raw.secondary_color || '#151E30'),
+    accentColor: String(raw.accent_color || '#3B82F6'),
+    backgroundColor: String(raw.background_color || '#0F1624'),
+    headlineFont: String(raw.headline_font || 'Plus Jakarta Sans'),
+    bodyFont: String(raw.body_font || 'DM Sans'),
+    defaultHashtags: Array.isArray(raw.default_hashtags)
+      ? raw.default_hashtags.map((h) => String(h))
+      : [],
+    introAnimation: String(raw.intro_animation || 'slide_up'),
+    outroAnimation: String(raw.outro_animation || 'fade_brand'),
+  };
+}
+
+export function mapApiSource(raw: Record<string, unknown>): NewsSource {
+  return {
+    id: String(raw.id || ''),
+    name: String(raw.name || ''),
+    type: (raw.source_type as NewsSource['type']) || 'rss',
+    url: String(raw.url || ''),
+    category: String(raw.category || 'india'),
+    region: String(raw.region || 'India'),
+    language: (raw.language as LanguageCode) || 'en',
+    reliabilityTier: (Number(raw.reliability_tier) as 1 | 2 | 3) || 2,
+    enabled: Boolean(raw.enabled ?? true),
+    lastFetchedAt: raw.last_fetched_at ? String(raw.last_fetched_at) : '',
+    lastError: raw.last_error ? String(raw.last_error) : undefined,
+    articlesCollected: Number(raw.total_articles_collected || 0),
+    licenseNote: String(raw.license_note || ''),
+  };
+}
+
+export function mapApiArticle(raw: Record<string, unknown>): NewsArticle {
+  const rawSummaries = Array.isArray(raw.summaries) ? (raw.summaries as Record<string, unknown>[]) : [];
+  const summaries: Partial<Record<LanguageCode, NewsSummary>> = {};
+  for (const s of rawSummaries) {
+    const lang = String(s.language || 'en') as LanguageCode;
+    summaries[lang] = {
+      language: lang,
+      headline: String(s.headline || ''),
+      summary: String(s.summary || ''),
+      keyFacts: Array.isArray(s.key_facts) ? s.key_facts.map((f) => String(f)) : [],
+      caption: String(s.caption || ''),
+      hashtags: Array.isArray(s.hashtags) ? s.hashtags.map((h) => String(h)) : [],
+    };
+  }
+  const rawCorrob = Array.isArray(raw.corroborating_sources)
+    ? (raw.corroborating_sources as Record<string, unknown>[])
+    : [];
+  const verification = (raw.verification || {}) as Record<string, unknown>;
+  const sensitiveReasons = Array.isArray(verification.sensitive_topic_reasons)
+    ? verification.sensitive_topic_reasons.map((r) => String(r))
+    : undefined;
+
+  return {
+    id: String(raw.id || ''),
+    title: String(raw.title || ''),
+    excerpt: String(raw.excerpt || ''),
+    publisher: String(raw.publisher_name || ''),
+    url: String(raw.canonical_url || ''),
+    corroboratingSources: rawCorrob.map((c) => ({
+      publisher: String(c.publisher_name || ''),
+      url: String(c.url || ''),
+      supports: Boolean(c.supports_primary_claim ?? true),
+    })),
+    category: String(raw.category || 'india'),
+    region: String(raw.region || 'India'),
+    language: (raw.language as LanguageCode) || 'en',
+    publishedAt: raw.published_at ? String(raw.published_at) : new Date().toISOString(),
+    imageUrl: raw.image_url ? String(raw.image_url) : undefined,
+    imageLicense: String(raw.image_license || ''),
+    verificationStatus: (raw.verification_status as NewsArticle['verificationStatus']) || 'unverified',
+    editorialStatus: (raw.editorial_status as NewsArticle['editorialStatus']) || 'pending',
+    isDuplicate: Boolean(raw.is_duplicate),
+    isSensitive: Boolean(raw.is_sensitive),
+    sensitiveReasons,
+    rankScore: Number(raw.rank_score || 0),
+    inTopTen: Number(raw.rank_score || 0) >= 60,
+    summaries,
+  };
+}
+
+export function mapApiTemplate(raw: Record<string, unknown>): ContentTemplate {
+  const canvas = (raw.canvas_json || {}) as Record<string, unknown>;
+  return {
+    id: String(raw.id || ''),
+    name: String(raw.name || 'Untitled Template'),
+    category: String(raw.category || 'daily_headline'),
+    format: (raw.format as ContentTemplate['format']) || '1080x1350',
+    language: (raw.language as LanguageCode) || 'en',
+    accentColor: String(canvas.accentColor || '#3B82F6'),
+    bgColor: String(canvas.bgColor || '#090D16'),
+    textColor: String(canvas.textColor || '#FFFFFF'),
+    kickerText: String(canvas.kickerText || 'DAILY BRIEFING'),
+    headlineSample: String(canvas.headlineSample || 'Top Verified News Headline'),
+    summarySample: String(canvas.summarySample || 'Verified summary generated from workspace news sources.'),
+    isSystemPreset: Boolean(raw.is_system_preset),
+    version: Number(raw.version || 1),
+  };
+}
+
+function mapApiVideoScene(raw: Record<string, unknown>): VideoScene {
+  return {
+    id: String(raw.id || ''),
+    order: Number(raw.order_index || 1),
+    headline: String(raw.headline || ''),
+    onScreenText: String(raw.on_screen_text || ''),
+    narrationText: String(raw.narration_text || ''),
+    durationSeconds: Number(raw.duration_seconds || 5),
+    transition: (raw.transition as VideoScene['transition']) || 'crossfade',
+    sourceCredit: String(raw.source_credit || ''),
+  };
+}
+
+export function mapApiVideoProject(raw: Record<string, unknown>): VideoProject {
+  const rawScenes = Array.isArray(raw.scenes) ? (raw.scenes as Record<string, unknown>[]) : [];
+  return {
+    id: String(raw.id || ''),
+    title: String(raw.title || 'Untitled Video'),
+    videoType: (raw.video_type as VideoProject['videoType']) || 'single',
+    language: (raw.language as LanguageCode) || 'en',
+    targetDurationSeconds: Number(raw.target_duration_seconds || 30),
+    voiceName: String(raw.voice_name || 'Default Workspace Voice'),
+    status: (raw.status as VideoProject['status']) || 'queued',
+    progressPercent: Number(raw.progress_percent || 0),
+    scenes: rawScenes.map(mapApiVideoScene),
+    openingHook: String(raw.opening_hook || ''),
+    outputMediaUrl: raw.output_media_url ? String(raw.output_media_url) : undefined,
+    errorMessage: raw.error_message ? String(raw.error_message) : undefined,
+    createdAt: raw.created_at ? String(raw.created_at) : new Date().toISOString(),
+  };
+}
+
+export function mapApiMediaAsset(raw: Record<string, unknown>): MediaAsset {
+  const w = raw.width ? Number(raw.width) : null;
+  const h = raw.height ? Number(raw.height) : null;
+  const dur = raw.duration_seconds ? `${Math.round(Number(raw.duration_seconds))}s` : undefined;
+  return {
+    id: String(raw.id || ''),
+    title: String(raw.title || 'Media Asset'),
+    assetType: (raw.asset_type as MediaAsset['assetType']) || 'image',
+    url: raw.url ? String(raw.url) : undefined,
+    dimensions: w && h ? `${w}×${h}` : String(raw.mime_type || '—'),
+    fileSize: formatFileSize(Number(raw.file_size_bytes || 0)),
+    duration: dur,
+    isAiGenerated: Boolean(raw.is_ai_generated),
+    license: String(raw.license_name || 'Workspace Upload'),
+    attribution: String(raw.attribution_text || ''),
+    createdAt: raw.created_at ? String(raw.created_at) : new Date().toISOString(),
+  };
+}
+
+export function mapApiDraft(raw: Record<string, unknown>): ContentDraft {
+  return {
+    id: String(raw.id || ''),
+    title: String(raw.title || 'Untitled Draft'),
+    postType: (raw.post_type as PostType) || 'image',
+    language: (raw.language as LanguageCode) || 'en',
+    caption: String(raw.caption || ''),
+    hashtags: Array.isArray(raw.hashtags) ? raw.hashtags.map((h) => String(h)) : [],
+    sourceAttribution: String(raw.source_attribution || ''),
+    status: (raw.status as PostStatus) || 'draft',
+    createdAt: raw.created_at ? String(raw.created_at) : new Date().toISOString(),
+  };
+}
+
+export function mapApiScheduledPost(raw: Record<string, unknown>): ScheduledPost {
+  return {
+    id: String(raw.id || ''),
+    draftId: raw.draft ? String(raw.draft) : undefined,
+    title: String(raw.draft_title || 'Scheduled Post'),
+    postType: (raw.post_type as PostType) || 'image',
+    language: (raw.language as LanguageCode) || 'en',
+    status: (raw.status as PostStatus) || 'scheduled',
+    scheduledFor: raw.scheduled_for ? String(raw.scheduled_for) : new Date().toISOString(),
+    accountHandle: raw.account_handle ? `@${String(raw.account_handle).replace(/^@/, '')}` : 'Connected Account',
+    category: 'news',
+    caption: String(raw.caption || ''),
+    hashtags: Array.isArray(raw.hashtags) ? raw.hashtags.map((h) => String(h)) : [],
+    errorMessage: raw.last_error ? String(raw.last_error) : undefined,
+  };
+}
+
+export function mapApiInstagramAccount(raw: Record<string, unknown>): InstagramAccount {
+  return {
+    id: String(raw.id || ''),
+    igUserId: String(raw.ig_user_id || ''),
+    username: String(raw.username || ''),
+    loginMode: String(raw.login_mode || ''),
+    status: (raw.status as InstagramAccount['status']) || 'connected',
+    canPublish: Boolean(raw.can_publish),
+    grantedScopes: Array.isArray(raw.granted_scopes) ? raw.granted_scopes.map((s) => String(s)) : [],
+    tokenExpiresAt: raw.token_expires_at ? String(raw.token_expires_at) : undefined,
+    lastVerifiedAt: raw.last_verified_at ? String(raw.last_verified_at) : undefined,
+  };
+}
+
+export function mapApiWorkflow(raw: Record<string, unknown>): AutomationWorkflow {
+  return {
+    id: String(raw.id || ''),
+    name: String(raw.name || 'Daily Pipeline'),
+    description: String(raw.description || ''),
+    cronExpressionIst: String(raw.cron_expression_ist || '0 6 * * *'),
+    enabled: Boolean(raw.enabled),
+    nodesJson: Array.isArray(raw.nodes_json) ? raw.nodes_json : [],
+    edgesJson: Array.isArray(raw.edges_json) ? raw.edges_json : [],
+    lastRunAt: raw.last_run_at ? String(raw.last_run_at) : undefined,
+  };
+}
+
+function mapApiNotification(raw: Record<string, unknown>): NotificationItem {
+  return {
+    id: String(raw.id || ''),
+    title: String(raw.title || ''),
+    message: String(raw.message || ''),
+    severity: (raw.severity as NotificationItem['severity']) || 'info',
+    isRead: Boolean(raw.is_read),
+    timestamp: raw.created_at ? String(raw.created_at) : new Date().toISOString(),
+  };
+}
+
+function mapApiAnalytics(raw: Record<string, unknown>): AnalyticsOverview {
+  const snapshots = Array.isArray(raw.snapshots) ? (raw.snapshots as Record<string, unknown>[]) : [];
+  return {
+    publishedPosts: Number(raw.published_posts || 0),
+    failedPosts: Number(raw.failed_posts || 0),
+    collectedArticles: Number(raw.collected_articles || 0),
+    insightsAvailable: Boolean(raw.insights_available),
+    snapshots: snapshots.map((s) => ({
+      snapshotDate: String(s.snapshot_date || ''),
+      reach: Number(s.reach || 0),
+      views: Number(s.views || 0),
+      likes: Number(s.likes || 0),
+      comments: Number(s.comments || 0),
+      shares: Number(s.shares || 0),
+      saves: Number(s.saves || 0),
+      followersCount: Number(s.followers_count || 0),
+    })),
   };
 }
 
@@ -88,8 +384,9 @@ function applyThemeClass(theme: 'dark' | 'light') {
   }
 }
 
-interface AuthActionResult {
+export interface ActionResult<T = unknown> {
   ok: boolean;
+  data?: T;
   error?: ParsedApiError;
 }
 
@@ -103,6 +400,9 @@ interface AppState {
   authStatus: AuthStatus;
   user: AuthUser | null;
   isDemoMode: boolean;
+  dataHydrated: boolean;
+  dataLoading: boolean;
+  dataError: string | null;
 
   workspaces: Workspace[];
   activeWorkspaceId: string;
@@ -111,41 +411,64 @@ interface AppState {
   articles: NewsArticle[];
   templates: ContentTemplate[];
   videoProjects: VideoProject[];
+  contentDrafts: ContentDraft[];
   scheduledPosts: ScheduledPost[];
+  instagramAccounts: InstagramAccount[];
+  workflows: AutomationWorkflow[];
+  analyticsOverview: AnalyticsOverview | null;
   mediaAssets: MediaAsset[];
   notifications: NotificationItem[];
   scheduleSlots: DailyScheduleSlot[];
 
-  toggleTheme: () => void;
+  toggleTheme: () => Promise<void>;
   setBackendConnected: (connected: boolean) => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
   setCommandPaletteOpen: (open: boolean) => void;
 
-  // Auth lifecycle actions
+  // Auth & workspace hydration lifecycle
   initializeAuth: () => Promise<void>;
-  login: (email: string, password: string) => Promise<AuthActionResult>;
+  hydrateWorkspaceData: (workspaceId?: string) => Promise<void>;
+  login: (email: string, password: string) => Promise<ActionResult>;
   register: (payload: {
     email: string;
     password: string;
     fullName: string;
     workspaceName: string;
-  }) => Promise<AuthActionResult>;
+  }) => Promise<ActionResult>;
   logout: () => Promise<void>;
   enterDemoMode: () => void;
   exitDemoMode: () => void;
   loadUserWorkspaces: () => Promise<void>;
-  createWorkspace: (name: string) => Promise<AuthActionResult>;
+  createWorkspace: (name: string) => Promise<ActionResult>;
+  updateWorkspace: (id: string, patch: Record<string, unknown>) => Promise<ActionResult<Workspace>>;
+  updateUserProfile: (payload: { full_name?: string; profile?: Record<string, unknown> }) => Promise<ActionResult<AuthUser>>;
 
-  setActiveWorkspace: (id: string) => void;
+  setActiveWorkspace: (id: string) => Promise<void>;
   toggleAutomationPaused: () => void;
   setAutomationMode: (mode: AutomationMode) => void;
-  updateBrandKit: (patch: Partial<BrandKit>) => void;
+
+  // Real backend-backed mutations (demo isolated)
+  saveBrandKit: (patch: Partial<BrandKit>) => Promise<ActionResult<BrandKit>>;
+  createSource: (payload: Record<string, unknown>) => Promise<ActionResult<NewsSource>>;
+  updateSource: (id: string, payload: Record<string, unknown>) => Promise<ActionResult<NewsSource>>;
+  deleteSource: (id: string) => Promise<ActionResult>;
+  setSources: (sources: NewsSource[]) => void;
+
+  updateArticleHeadline: (id: string, title: string) => void;
   approveArticle: (id: string) => void;
   rejectArticle: (id: string) => void;
-  updateArticleHeadline: (id: string, title: string) => void;
-  toggleSourceEnabled: (id: string) => void;
-  addSource: (source: Omit<NewsSource, 'id' | 'lastFetchedAt' | 'articlesCollected'>) => void;
+  upsertArticle: (article: NewsArticle) => void;
+
   saveTemplate: (tpl: ContentTemplate) => void;
+  upsertTemplate: (tpl: ContentTemplate) => void;
+  removeTemplateLocal: (id: string) => void;
+
+  upsertVideoProject: (project: VideoProject) => void;
+  upsertWorkflow: (workflow: AutomationWorkflow) => void;
+  setInstagramAccounts: (accounts: InstagramAccount[]) => void;
+  setAnalyticsOverview: (overview: AnalyticsOverview | null) => void;
+  setContentDrafts: (drafts: ContentDraft[]) => void;
+  upsertScheduledPost: (post: ScheduledPost) => void;
   addScheduledPost: (post: ScheduledPost) => void;
   updatePostStatus: (id: string, status: ScheduledPost['status']) => void;
   reschedulePost: (id: string, scheduledFor: string) => void;
@@ -153,9 +476,24 @@ interface AppState {
   markNotificationRead: (id: string) => void;
   addMediaAsset: (asset: MediaAsset) => void;
   deleteMediaAsset: (id: string) => void;
+  updateBrandKit: (patch: Partial<BrandKit>) => void;
+  toggleSourceEnabled: (id: string) => void;
+  addSource: (source: Omit<NewsSource, 'id' | 'lastFetchedAt' | 'articlesCollected'>) => void;
 }
 
 let initPromise: Promise<void> | null = null;
+let hydrateSeq = 0;
+
+function pickActiveWorkspaceId(workspaces: Workspace[], preferredId?: string): string {
+  if (preferredId && workspaces.some((w) => w.id === preferredId)) {
+    return preferredId;
+  }
+  const saved = readLastWorkspaceId();
+  if (saved && workspaces.some((w) => w.id === saved)) {
+    return saved;
+  }
+  return workspaces[0]?.id || '';
+}
 
 function unauthenticatedReset() {
   setApiAccessToken(null);
@@ -165,6 +503,9 @@ function unauthenticatedReset() {
     authStatus: 'unauthenticated' as const,
     user: null,
     isDemoMode: false,
+    dataHydrated: false,
+    dataLoading: false,
+    dataError: null,
     workspaces: [] as Workspace[],
     activeWorkspaceId: '',
     brandKit: EMPTY_BRAND_KIT,
@@ -172,7 +513,11 @@ function unauthenticatedReset() {
     articles: [] as NewsArticle[],
     templates: [] as ContentTemplate[],
     videoProjects: [] as VideoProject[],
+    contentDrafts: [] as ContentDraft[],
     scheduledPosts: [] as ScheduledPost[],
+    instagramAccounts: [] as InstagramAccount[],
+    workflows: [] as AutomationWorkflow[],
+    analyticsOverview: null as AnalyticsOverview | null,
     mediaAssets: [] as MediaAsset[],
     notifications: [] as NotificationItem[],
     scheduleSlots: [] as DailyScheduleSlot[],
@@ -193,6 +538,9 @@ export const useAppStore = create<AppState>((set, get) => {
     authStatus: 'initializing',
     user: null,
     isDemoMode: false,
+    dataHydrated: false,
+    dataLoading: false,
+    dataError: null,
 
     workspaces: [],
     activeWorkspaceId: '',
@@ -201,21 +549,185 @@ export const useAppStore = create<AppState>((set, get) => {
     articles: [],
     templates: [],
     videoProjects: [],
+    contentDrafts: [],
     scheduledPosts: [],
+    instagramAccounts: [],
+    workflows: [],
+    analyticsOverview: null,
     mediaAssets: [],
     notifications: [],
     scheduleSlots: [],
 
-    toggleTheme: () =>
-      set((state) => {
-        const next = state.theme === 'dark' ? 'light' : 'dark';
-        applyThemeClass(next);
-        return { theme: next };
-      }),
+    toggleTheme: async () => {
+      const next = get().theme === 'dark' ? 'light' : 'dark';
+      applyThemeClass(next);
+      set({ theme: next });
+      if (get().authStatus === 'authenticated') {
+        try {
+          const resp = await newspilotApi.auth.updateProfile({ profile: { theme: next } });
+          set({ user: mapApiUser(resp.data as Record<string, unknown>) });
+        } catch {
+          // Non-fatal UI theme preference sync
+        }
+      }
+    },
 
     setBackendConnected: (connected) => set({ backendConnected: connected }),
     setSidebarCollapsed: (collapsed) => set({ sidebarCollapsed: collapsed }),
     setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
+
+    hydrateWorkspaceData: async (explicitWorkspaceId) => {
+      if (get().isDemoMode) return;
+      const wsId = explicitWorkspaceId || get().activeWorkspaceId;
+      if (!wsId) {
+        set({
+          dataHydrated: true,
+          dataLoading: false,
+          sources: [],
+          articles: [],
+          templates: [],
+          videoProjects: [],
+          contentDrafts: [],
+          scheduledPosts: [],
+          instagramAccounts: [],
+          workflows: [],
+          analyticsOverview: null,
+          mediaAssets: [],
+          notifications: [],
+        });
+        return;
+      }
+
+      const seq = ++hydrateSeq;
+      setApiWorkspaceId(wsId);
+      saveLastWorkspaceId(wsId);
+      set({ dataLoading: true, dataError: null });
+
+      const results = await Promise.allSettled([
+        newspilotApi.workspaces.brandKits(),
+        newspilotApi.sources.list(),
+        newspilotApi.news.list(),
+        newspilotApi.templates.list(),
+        newspilotApi.videos.list(),
+        newspilotApi.media.list(),
+        newspilotApi.publishing.drafts(),
+        newspilotApi.publishing.schedule(),
+        newspilotApi.instagram.accounts(wsId),
+        newspilotApi.automation.workflows(),
+        newspilotApi.analytics.overview(wsId),
+        newspilotApi.notifications.list(),
+      ]);
+
+      // Ignore stale responses if the user switched workspaces mid-flight
+      if (seq !== hydrateSeq) return;
+
+      const errors: string[] = [];
+      const [
+        brandRes,
+        sourcesRes,
+        newsRes,
+        tplRes,
+        videoRes,
+        mediaRes,
+        draftsRes,
+        schedRes,
+        igRes,
+        wfRes,
+        analyticsRes,
+        notifRes,
+      ] = results;
+
+      const wsName = get().workspaces.find((w) => w.id === wsId)?.name || 'My Newsroom';
+
+      const brandRows =
+        brandRes.status === 'fulfilled' ? unwrapList<Record<string, unknown>>(brandRes.value.data) : [];
+      if (brandRes.status === 'rejected') errors.push(extractApiError(brandRes.reason).message);
+
+      const sources =
+        sourcesRes.status === 'fulfilled'
+          ? unwrapList<Record<string, unknown>>(sourcesRes.value.data).map(mapApiSource)
+          : [];
+      if (sourcesRes.status === 'rejected') errors.push(extractApiError(sourcesRes.reason).message);
+
+      const articles =
+        newsRes.status === 'fulfilled'
+          ? unwrapList<Record<string, unknown>>(newsRes.value.data).map(mapApiArticle)
+          : [];
+      if (newsRes.status === 'rejected') errors.push(extractApiError(newsRes.reason).message);
+
+      const templates =
+        tplRes.status === 'fulfilled'
+          ? unwrapList<Record<string, unknown>>(tplRes.value.data).map(mapApiTemplate)
+          : [];
+      if (tplRes.status === 'rejected') errors.push(extractApiError(tplRes.reason).message);
+
+      const videoProjects =
+        videoRes.status === 'fulfilled'
+          ? unwrapList<Record<string, unknown>>(videoRes.value.data).map(mapApiVideoProject)
+          : [];
+      if (videoRes.status === 'rejected') errors.push(extractApiError(videoRes.reason).message);
+
+      const mediaAssets =
+        mediaRes.status === 'fulfilled'
+          ? unwrapList<Record<string, unknown>>(mediaRes.value.data).map(mapApiMediaAsset)
+          : [];
+      if (mediaRes.status === 'rejected') errors.push(extractApiError(mediaRes.reason).message);
+
+      const contentDrafts =
+        draftsRes.status === 'fulfilled'
+          ? unwrapList<Record<string, unknown>>(draftsRes.value.data).map(mapApiDraft)
+          : [];
+      if (draftsRes.status === 'rejected') errors.push(extractApiError(draftsRes.reason).message);
+
+      const scheduledPosts =
+        schedRes.status === 'fulfilled'
+          ? unwrapList<Record<string, unknown>>(schedRes.value.data).map(mapApiScheduledPost)
+          : [];
+      if (schedRes.status === 'rejected') errors.push(extractApiError(schedRes.reason).message);
+
+      const instagramAccounts =
+        igRes.status === 'fulfilled'
+          ? unwrapList<Record<string, unknown>>(igRes.value.data).map(mapApiInstagramAccount)
+          : [];
+      if (igRes.status === 'rejected') errors.push(extractApiError(igRes.reason).message);
+
+      const workflows =
+        wfRes.status === 'fulfilled'
+          ? unwrapList<Record<string, unknown>>(wfRes.value.data).map(mapApiWorkflow)
+          : [];
+      if (wfRes.status === 'rejected') errors.push(extractApiError(wfRes.reason).message);
+
+      const analyticsOverview =
+        analyticsRes.status === 'fulfilled'
+          ? mapApiAnalytics(analyticsRes.value.data as Record<string, unknown>)
+          : null;
+      if (analyticsRes.status === 'rejected') errors.push(extractApiError(analyticsRes.reason).message);
+
+      const notifications =
+        notifRes.status === 'fulfilled'
+          ? unwrapList<Record<string, unknown>>(notifRes.value.data).map(mapApiNotification)
+          : [];
+      if (notifRes.status === 'rejected') errors.push(extractApiError(notifRes.reason).message);
+
+      set({
+        brandKit: brandRows[0] ? mapApiBrandKit(brandRows[0]) : { ...EMPTY_BRAND_KIT, brandName: wsName },
+        sources,
+        articles,
+        templates,
+        videoProjects,
+        mediaAssets,
+        contentDrafts,
+        scheduledPosts,
+        instagramAccounts,
+        workflows,
+        analyticsOverview,
+        notifications,
+        scheduleSlots: DEFAULT_DAILY_SCHEDULE,
+        dataHydrated: true,
+        dataLoading: false,
+        dataError: errors.length > 0 ? errors[0] : null,
+      });
+    },
 
     initializeAuth: async () => {
       if (initPromise) return initPromise;
@@ -223,7 +735,6 @@ export const useAppStore = create<AppState>((set, get) => {
         const healthy = await probeDjangoHealth();
         set({ backendConnected: healthy });
         if (!healthy) {
-          // Never auto-bypass into Demo Mode when Django is offline
           set(unauthenticatedReset());
           return;
         }
@@ -236,12 +747,17 @@ export const useAppStore = create<AppState>((set, get) => {
           setApiDemoMode(false);
           const profileResp = await newspilotApi.auth.profile();
           const user = mapApiUser(profileResp.data as Record<string, unknown>);
-          const rawWorkspaces = Array.isArray(profileResp.data?.workspaces)
+          let rawWorkspaces = Array.isArray(profileResp.data?.workspaces)
             ? (profileResp.data.workspaces as Record<string, unknown>[])
             : [];
+          if (rawWorkspaces.length === 0) {
+            const wsResp = await newspilotApi.workspaces.list();
+            rawWorkspaces = unwrapList<Record<string, unknown>>(wsResp.data);
+          }
           const workspaces = rawWorkspaces.map(mapApiWorkspace);
-          const activeWsId = workspaces[0]?.id || '';
+          const activeWsId = pickActiveWorkspaceId(workspaces);
           setApiWorkspaceId(activeWsId || null);
+          saveLastWorkspaceId(activeWsId);
           applyThemeClass(user.profile.theme || 'dark');
           set({
             authStatus: 'authenticated',
@@ -250,17 +766,10 @@ export const useAppStore = create<AppState>((set, get) => {
             theme: user.profile.theme || 'dark',
             workspaces,
             activeWorkspaceId: activeWsId,
-            brandKit: { ...EMPTY_BRAND_KIT, brandName: workspaces[0]?.name || 'My Newsroom' },
-            // Strictly clear demo datasets for authenticated users
-            sources: [],
-            articles: [],
-            templates: [],
-            videoProjects: [],
-            scheduledPosts: [],
-            mediaAssets: [],
-            notifications: [],
-            scheduleSlots: DEFAULT_DAILY_SCHEDULE,
+            dataHydrated: false,
+            dataLoading: true,
           });
+          await get().hydrateWorkspaceData(activeWsId);
         } catch {
           set(unauthenticatedReset());
         }
@@ -291,8 +800,9 @@ export const useAppStore = create<AppState>((set, get) => {
         const workspaces = Array.isArray(rawWorkspaces)
           ? (rawWorkspaces as Record<string, unknown>[]).map(mapApiWorkspace)
           : [];
-        const activeWsId = workspaces[0]?.id || '';
+        const activeWsId = pickActiveWorkspaceId(workspaces);
         setApiWorkspaceId(activeWsId || null);
+        saveLastWorkspaceId(activeWsId);
         applyThemeClass(user.profile.theme || 'dark');
         set({
           backendConnected: true,
@@ -302,16 +812,10 @@ export const useAppStore = create<AppState>((set, get) => {
           theme: user.profile.theme || 'dark',
           workspaces,
           activeWorkspaceId: activeWsId,
-          brandKit: { ...EMPTY_BRAND_KIT, brandName: workspaces[0]?.name || 'My Newsroom' },
-          sources: [],
-          articles: [],
-          templates: [],
-          videoProjects: [],
-          scheduledPosts: [],
-          mediaAssets: [],
-          notifications: [],
-          scheduleSlots: DEFAULT_DAILY_SCHEDULE,
+          dataHydrated: false,
+          dataLoading: true,
         });
+        await get().hydrateWorkspaceData(activeWsId);
         return { ok: true };
       } catch (err) {
         const parsed = extractApiError(err, 'Invalid email or password.');
@@ -343,8 +847,9 @@ export const useAppStore = create<AppState>((set, get) => {
         const workspaces = Array.isArray(rawWorkspaces)
           ? (rawWorkspaces as Record<string, unknown>[]).map(mapApiWorkspace)
           : [];
-        const activeWsId = workspaces[0]?.id || '';
+        const activeWsId = pickActiveWorkspaceId(workspaces);
         setApiWorkspaceId(activeWsId || null);
+        saveLastWorkspaceId(activeWsId);
         applyThemeClass(user.profile.theme || 'dark');
         set({
           backendConnected: true,
@@ -354,16 +859,10 @@ export const useAppStore = create<AppState>((set, get) => {
           theme: user.profile.theme || 'dark',
           workspaces,
           activeWorkspaceId: activeWsId,
-          brandKit: { ...EMPTY_BRAND_KIT, brandName: workspaces[0]?.name || workspaceName.trim() || 'My Newsroom' },
-          sources: [],
-          articles: [],
-          templates: [],
-          videoProjects: [],
-          scheduledPosts: [],
-          mediaAssets: [],
-          notifications: [],
-          scheduleSlots: DEFAULT_DAILY_SCHEDULE,
+          dataHydrated: false,
+          dataLoading: true,
         });
+        await get().hydrateWorkspaceData(activeWsId);
         return { ok: true };
       } catch (err) {
         const parsed = extractApiError(err, 'Could not create your account.');
@@ -394,6 +893,9 @@ export const useAppStore = create<AppState>((set, get) => {
         authStatus: 'demo',
         user: null,
         isDemoMode: true,
+        dataHydrated: true,
+        dataLoading: false,
+        dataError: null,
         workspaces: DEMO_WORKSPACES,
         activeWorkspaceId: DEMO_WORKSPACES[0].id,
         brandKit: DEMO_BRAND_KIT,
@@ -401,7 +903,11 @@ export const useAppStore = create<AppState>((set, get) => {
         articles: DEMO_ARTICLES,
         templates: DEMO_TEMPLATES,
         videoProjects: DEMO_VIDEO_PROJECTS,
+        contentDrafts: [],
         scheduledPosts: DEMO_SCHEDULED_POSTS,
+        instagramAccounts: [],
+        workflows: [],
+        analyticsOverview: null,
         mediaAssets: DEMO_MEDIA,
         notifications: DEMO_NOTIFICATIONS,
         scheduleSlots: DEFAULT_DAILY_SCHEDULE,
@@ -416,11 +922,11 @@ export const useAppStore = create<AppState>((set, get) => {
       if (get().authStatus !== 'authenticated') return;
       try {
         const resp = await newspilotApi.workspaces.list();
-        const rows = Array.isArray(resp.data?.results) ? resp.data.results : Array.isArray(resp.data) ? resp.data : [];
-        const workspaces = (rows as Record<string, unknown>[]).map(mapApiWorkspace);
-        const currentId = get().activeWorkspaceId;
-        const nextActive = workspaces.some((w) => w.id === currentId) ? currentId : workspaces[0]?.id || '';
+        const rows = unwrapList<Record<string, unknown>>(resp.data);
+        const workspaces = rows.map(mapApiWorkspace);
+        const nextActive = pickActiveWorkspaceId(workspaces, get().activeWorkspaceId);
         setApiWorkspaceId(nextActive || null);
+        saveLastWorkspaceId(nextActive);
         set({ workspaces, activeWorkspaceId: nextActive });
       } catch {
         // Handled globally by interceptor on 401
@@ -442,21 +948,52 @@ export const useAppStore = create<AppState>((set, get) => {
         });
         const ws = mapApiWorkspace(resp.data as Record<string, unknown>);
         setApiWorkspaceId(ws.id);
+        saveLastWorkspaceId(ws.id);
         set((state) => ({
           workspaces: [...state.workspaces, ws],
           activeWorkspaceId: ws.id,
         }));
+        await get().hydrateWorkspaceData(ws.id);
         return { ok: true };
       } catch (err) {
         return { ok: false, error: extractApiError(err, 'Failed to create workspace.') };
       }
     },
 
-    setActiveWorkspace: (activeWorkspaceId) => {
+    updateWorkspace: async (id, patch) => {
+      try {
+        const resp = await newspilotApi.workspaces.update(id, patch);
+        const updated = mapApiWorkspace(resp.data as Record<string, unknown>);
+        set((state) => ({
+          workspaces: state.workspaces.map((w) => (w.id === id ? updated : w)),
+        }));
+        return { ok: true, data: updated };
+      } catch (err) {
+        return { ok: false, error: extractApiError(err, 'Failed to save workspace settings.') };
+      }
+    },
+
+    updateUserProfile: async (payload) => {
+      try {
+        const resp = await newspilotApi.auth.updateProfile(payload);
+        const updated = mapApiUser(resp.data as Record<string, unknown>);
+        applyThemeClass(updated.profile.theme || 'dark');
+        set({ user: updated, theme: updated.profile.theme || 'dark' });
+        return { ok: true, data: updated };
+      } catch (err) {
+        return { ok: false, error: extractApiError(err, 'Failed to save user preferences.') };
+      }
+    },
+
+    setActiveWorkspace: async (activeWorkspaceId) => {
       if (get().authStatus === 'authenticated') {
         setApiWorkspaceId(activeWorkspaceId || null);
+        saveLastWorkspaceId(activeWorkspaceId);
+        set({ activeWorkspaceId });
+        await get().hydrateWorkspaceData(activeWorkspaceId);
+      } else {
+        set({ activeWorkspaceId });
       }
-      set({ activeWorkspaceId });
     },
 
     toggleAutomationPaused: () =>
@@ -472,6 +1009,72 @@ export const useAppStore = create<AppState>((set, get) => {
           ws.id === state.activeWorkspaceId ? { ...ws, automationMode: mode } : ws
         ),
       })),
+
+    saveBrandKit: async (patch) => {
+      const current = get().brandKit;
+      const merged = { ...current, ...patch };
+      const body = {
+        brand_name: merged.brandName,
+        instagram_username: merged.instagramUsername,
+        logo_url: merged.logoUrl || '',
+        watermark_url: merged.watermarkUrl || '',
+        primary_color: merged.primaryColor,
+        secondary_color: merged.secondaryColor,
+        accent_color: merged.accentColor,
+        background_color: merged.backgroundColor,
+        headline_font: merged.headlineFont,
+        body_font: merged.bodyFont,
+        default_hashtags: merged.defaultHashtags,
+        intro_animation: merged.introAnimation,
+        outro_animation: merged.outroAnimation,
+      };
+      try {
+        const resp = current.id
+          ? await newspilotApi.workspaces.updateBrandKit(current.id, body)
+          : await newspilotApi.workspaces.createBrandKit(body);
+        const saved = mapApiBrandKit(resp.data as Record<string, unknown>);
+        set({ brandKit: saved });
+        return { ok: true, data: saved };
+      } catch (err) {
+        return { ok: false, error: extractApiError(err, 'Failed to save brand kit.') };
+      }
+    },
+
+    createSource: async (payload) => {
+      try {
+        const resp = await newspilotApi.sources.create(payload);
+        const created = mapApiSource(resp.data as Record<string, unknown>);
+        set((state) => ({ sources: [created, ...state.sources] }));
+        return { ok: true, data: created };
+      } catch (err) {
+        return { ok: false, error: extractApiError(err, 'Failed to add news source.') };
+      }
+    },
+
+    updateSource: async (id, payload) => {
+      try {
+        const resp = await newspilotApi.sources.update(id, payload);
+        const updated = mapApiSource(resp.data as Record<string, unknown>);
+        set((state) => ({
+          sources: state.sources.map((s) => (s.id === id ? updated : s)),
+        }));
+        return { ok: true, data: updated };
+      } catch (err) {
+        return { ok: false, error: extractApiError(err, 'Failed to update news source.') };
+      }
+    },
+
+    deleteSource: async (id) => {
+      try {
+        await newspilotApi.sources.remove(id);
+        set((state) => ({ sources: state.sources.filter((s) => s.id !== id) }));
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: extractApiError(err, 'Failed to delete news source.') };
+      }
+    },
+
+    setSources: (sources) => set({ sources }),
 
     updateBrandKit: (patch) => set((state) => ({ brandKit: { ...state.brandKit, ...patch } })),
 
@@ -491,6 +1094,16 @@ export const useAppStore = create<AppState>((set, get) => {
       set((state) => ({
         articles: state.articles.map((a) => (a.id === id ? { ...a, title } : a)),
       })),
+
+    upsertArticle: (article) =>
+      set((state) => {
+        const exists = state.articles.some((a) => a.id === article.id);
+        return {
+          articles: exists
+            ? state.articles.map((a) => (a.id === article.id ? article : a))
+            : [article, ...state.articles],
+        };
+      }),
 
     toggleSourceEnabled: (id) =>
       set((state) => ({
@@ -517,6 +1130,53 @@ export const useAppStore = create<AppState>((set, get) => {
           templates: exists
             ? state.templates.map((t) => (t.id === tpl.id ? { ...tpl, version: t.version + 1 } : t))
             : [tpl, ...state.templates],
+        };
+      }),
+
+    upsertTemplate: (tpl) =>
+      set((state) => {
+        const exists = state.templates.some((t) => t.id === tpl.id);
+        return {
+          templates: exists
+            ? state.templates.map((t) => (t.id === tpl.id ? tpl : t))
+            : [tpl, ...state.templates],
+        };
+      }),
+
+    removeTemplateLocal: (id) =>
+      set((state) => ({ templates: state.templates.filter((t) => t.id !== id) })),
+
+    upsertVideoProject: (project) =>
+      set((state) => {
+        const exists = state.videoProjects.some((p) => p.id === project.id);
+        return {
+          videoProjects: exists
+            ? state.videoProjects.map((p) => (p.id === project.id ? project : p))
+            : [project, ...state.videoProjects],
+        };
+      }),
+
+    upsertWorkflow: (workflow) =>
+      set((state) => {
+        const exists = state.workflows.some((w) => w.id === workflow.id);
+        return {
+          workflows: exists
+            ? state.workflows.map((w) => (w.id === workflow.id ? workflow : w))
+            : [workflow, ...state.workflows],
+        };
+      }),
+
+    setInstagramAccounts: (instagramAccounts) => set({ instagramAccounts }),
+    setAnalyticsOverview: (analyticsOverview) => set({ analyticsOverview }),
+    setContentDrafts: (contentDrafts) => set({ contentDrafts }),
+
+    upsertScheduledPost: (post) =>
+      set((state) => {
+        const exists = state.scheduledPosts.some((p) => p.id === post.id);
+        return {
+          scheduledPosts: exists
+            ? state.scheduledPosts.map((p) => (p.id === post.id ? post : p))
+            : [post, ...state.scheduledPosts],
         };
       }),
 

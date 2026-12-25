@@ -129,6 +129,12 @@ class UserSerializer(serializers.ModelSerializer):
         fields = ("id", "email", "full_name", "date_joined", "profile")
         read_only_fields = ("id", "email", "date_joined")
 
+    def to_representation(self, instance):
+        # Safely recover missing UserProfile rows for legacy or admin-created users
+        if not UserProfile.objects.filter(user=instance).exists():
+            UserProfile.objects.get_or_create(user=instance, defaults={"timezone": "Asia/Kolkata"})
+        return super().to_representation(instance)
+
     def update(self, instance, validated_data):
         profile_data = validated_data.pop("profile", None)
         if "full_name" in validated_data:
@@ -140,3 +146,4 @@ class UserSerializer(serializers.ModelSerializer):
                 setattr(profile, key, value)
             profile.save()
         return instance
+

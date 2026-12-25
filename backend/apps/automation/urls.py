@@ -42,6 +42,7 @@ class AutomationWorkflowSerializer(serializers.ModelSerializer):
     class Meta:
         model = AutomationWorkflow
         fields = "__all__"
+        extra_kwargs = {"workspace": {"required": False}}
 
     def validate(self, attrs):
         nodes = attrs.get("nodes_json", getattr(self.instance, "nodes_json", []))
@@ -64,6 +65,9 @@ class AutomationWorkflowViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelView
 
     def get_queryset(self):
         return self.filter_by_workspace(AutomationWorkflow.objects.all()).order_by("-created_at")
+
+    def perform_update(self, serializer):
+        serializer.save(workspace=serializer.instance.workspace)
 
     @action(detail=True, methods=["post"])
     def run(self, request, pk=None):
@@ -88,7 +92,7 @@ class AutomationExecutionViewSet(WorkspaceScopedQuerySetMixin, viewsets.ReadOnly
 
 
 class AutomationPauseView(APIView):
-    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
+    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember, CanEditWorkspace]
 
     def post(self, request):
         ws_id = request.headers.get("X-Workspace-Id") or request.data.get("workspace_id")
@@ -101,7 +105,7 @@ class AutomationPauseView(APIView):
 
 
 class AutomationResumeView(APIView):
-    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
+    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember, CanEditWorkspace]
 
     def post(self, request):
         ws_id = request.headers.get("X-Workspace-Id") or request.data.get("workspace_id")
@@ -111,6 +115,7 @@ class AutomationResumeView(APIView):
         ws.automation_paused = False
         ws.save(update_fields=["automation_paused", "updated_at"])
         return Response({"automation_paused": False})
+
 
 
 class DailyPipelineTriggerView(APIView):

@@ -208,6 +208,26 @@ export function extractApiError(error: unknown, fallback = 'Request failed. Plea
   return { message: fallback, fieldErrors: {}, isNetworkError: false };
 }
 
+export interface PaginatedResponse<T> {
+  count: number;
+  next: string | null;
+  previous: string | null;
+  results: T[];
+}
+
+/**
+ * Normalize DRF paginated responses ({ count, next, previous, results }) or plain arrays.
+ */
+export function unwrapList<T = Record<string, unknown>>(payload: unknown): T[] {
+  if (Array.isArray(payload)) {
+    return payload as T[];
+  }
+  if (payload && typeof payload === 'object' && Array.isArray((payload as PaginatedResponse<T>).results)) {
+    return (payload as PaginatedResponse<T>).results;
+  }
+  return [];
+}
+
 /**
  * Typed client aligned 1:1 with backend/config/urls.py and DRF router endpoints.
  */
@@ -230,18 +250,28 @@ export const newspilotApi = {
     list: () => apiClient.get('/workspaces/'),
     create: (payload: { name: string; timezone?: string; automation_mode?: 'manual' | 'approval' | 'automatic' }) =>
       apiClient.post('/workspaces/', payload),
+    update: (id: string, payload: Record<string, unknown>) =>
+      apiClient.patch(`/workspaces/${id}/`, payload),
     members: () => apiClient.get('/workspaces/members/'),
     brandKits: () => apiClient.get('/workspaces/brand-kits/'),
+    createBrandKit: (payload: Record<string, unknown>) =>
+      apiClient.post('/workspaces/brand-kits/', payload),
+    updateBrandKit: (id: string, payload: Record<string, unknown>) =>
+      apiClient.patch(`/workspaces/brand-kits/${id}/`, payload),
     setAutomationMode: (id: string, automation_mode: 'manual' | 'approval' | 'automatic', confirmed = false) =>
       apiClient.post(`/workspaces/${id}/set_automation_mode/`, { automation_mode, confirmed }),
   },
   sources: {
     list: () => apiClient.get('/news/sources/'),
     create: (payload: Record<string, unknown>) => apiClient.post('/news/sources/', payload),
+    update: (id: string, payload: Record<string, unknown>) => apiClient.patch(`/news/sources/${id}/`, payload),
+    remove: (id: string) => apiClient.delete(`/news/sources/${id}/`),
     testConnectivity: (id: string) => apiClient.post(`/news/sources/${id}/test_connectivity/`),
   },
   news: {
     list: () => apiClient.get('/news/'),
+    detail: (id: string) => apiClient.get(`/news/${id}/`),
+    update: (id: string, payload: Record<string, unknown>) => apiClient.patch(`/news/${id}/`, payload),
     collect: (workspace_id: string) => apiClient.post('/news/collect/', { workspace_id }),
     topHeadlines: (workspace_id: string) => apiClient.get('/news/top-headlines/', { params: { workspace_id } }),
     verify: (id: string) => apiClient.post(`/news/${id}/verify/`),
@@ -251,6 +281,9 @@ export const newspilotApi = {
   },
   templates: {
     list: () => apiClient.get('/templates/'),
+    create: (payload: Record<string, unknown>) => apiClient.post('/templates/', payload),
+    update: (id: string, payload: Record<string, unknown>) => apiClient.patch(`/templates/${id}/`, payload),
+    remove: (id: string) => apiClient.delete(`/templates/${id}/`),
     renderPng: (id: string, payload: Record<string, unknown>) =>
       apiClient.post(`/templates/${id}/render/`, payload, { responseType: 'blob' }),
     previewPng: (id: string, payload: Record<string, unknown>) =>
@@ -258,6 +291,7 @@ export const newspilotApi = {
   },
   media: {
     list: () => apiClient.get('/media/'),
+    create: (payload: Record<string, unknown>) => apiClient.post('/media/', payload),
     upload: (formData: FormData) =>
       apiClient.post('/media/upload/', formData, { headers: { 'Content-Type': 'multipart/form-data' } }),
     remove: (id: string) => apiClient.delete(`/media/${id}/`),
@@ -267,6 +301,8 @@ export const newspilotApi = {
     voices: () => apiClient.get('/videos/voices/'),
     voicePreview: (payload: { text: string; voice_id: string }) => apiClient.post('/videos/voice-preview/', payload),
     generate: (payload: Record<string, unknown>) => apiClient.post('/videos/generate/', payload),
+    update: (id: string, payload: Record<string, unknown>) => apiClient.patch(`/videos/${id}/`, payload),
+    updateScene: (sceneId: string, payload: Record<string, unknown>) => apiClient.patch(`/videos/scenes/${sceneId}/`, payload),
     render: (id: string) => apiClient.post(`/videos/${id}/render/`),
     status: (id: string) => apiClient.get(`/videos/${id}/status/`),
   },
@@ -279,14 +315,21 @@ export const newspilotApi = {
   },
   publishing: {
     drafts: () => apiClient.get('/publishing/drafts/'),
+    createDraft: (payload: Record<string, unknown>) => apiClient.post('/publishing/drafts/', payload),
+    updateDraft: (id: string, payload: Record<string, unknown>) => apiClient.patch(`/publishing/drafts/${id}/`, payload),
     approveDraft: (id: string) => apiClient.post(`/publishing/drafts/${id}/approve/`),
     schedule: () => apiClient.get('/publishing/schedule/'),
+    createSchedule: (payload: Record<string, unknown>) => apiClient.post('/publishing/schedule/', payload),
+    updateSchedule: (id: string, payload: Record<string, unknown>) => apiClient.patch(`/publishing/schedule/${id}/`, payload),
+    deleteSchedule: (id: string) => apiClient.delete(`/publishing/schedule/${id}/`),
     publishNow: (id: string) => apiClient.post(`/publishing/schedule/${id}/publish/`),
     retry: (id: string) => apiClient.post(`/publishing/schedule/${id}/retry/`),
     history: () => apiClient.get('/publishing/history/'),
   },
   automation: {
     workflows: () => apiClient.get('/automation/workflows/'),
+    createWorkflow: (payload: Record<string, unknown>) => apiClient.post('/automation/workflows/', payload),
+    updateWorkflow: (id: string, payload: Record<string, unknown>) => apiClient.patch(`/automation/workflows/${id}/`, payload),
     runWorkflow: (id: string) => apiClient.post(`/automation/workflows/${id}/run/`),
     executions: () => apiClient.get('/automation/executions/'),
     pause: (workspace_id: string) => apiClient.post('/automation/pause/', { workspace_id }),
@@ -300,6 +343,7 @@ export const newspilotApi = {
     markRead: (id: string) => apiClient.post(`/notifications/${id}/mark_read/`),
   },
 };
+
 
 export async function probeDjangoHealth(): Promise<boolean> {
   if (!API_ORIGIN) {

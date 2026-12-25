@@ -163,7 +163,7 @@ export function DashboardLayout() {
                 id="ws-select"
                 value={activeWorkspace?.id || ''}
                 onChange={(e) => {
-                  setActiveWorkspace(e.target.value);
+                  void setActiveWorkspace(e.target.value);
                   toast.message('Switched active workspace.');
                 }}
                 className="w-full rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-slate-50 dark:bg-[#090D16] px-2.5 py-2 text-xs font-medium text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#3B82F6]"
@@ -359,7 +359,17 @@ export function DashboardLayout() {
                         notifications.map((n) => (
                           <button
                             key={n.id}
-                            onClick={() => markNotificationRead(n.id)}
+                            onClick={async () => {
+                              if (authStatus === 'authenticated') {
+                                try {
+                                  await newspilotApi.notifications.markRead(n.id);
+                                } catch (err) {
+                                  toast.error(extractApiError(err, 'Failed to mark notification read.').message);
+                                  return;
+                                }
+                              }
+                              markNotificationRead(n.id);
+                            }}
                             className="w-full text-left py-2.5 px-1 hover:bg-slate-50 dark:hover:bg-[#151E30] rounded transition-colors"
                           >
                             <div className="flex items-center justify-between gap-2 text-xs">

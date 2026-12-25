@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   addEdge,
   Background,
@@ -11,9 +11,10 @@ import {
   type Edge,
   type Node,
 } from '@xyflow/react';
-import { CheckCircle2, Play } from 'lucide-react';
+import { CheckCircle2, Play, Save } from 'lucide-react';
 import { toast } from 'sonner';
-import { useAppStore } from '../stores/useAppStore';
+import { useAppStore, mapApiWorkflow } from '../stores/useAppStore';
+import { extractApiError, newspilotApi } from '../services/api';
 
 const INITIAL_NODES: Node[] = [
   { id: 'n1', position: { x: 40, y: 80 }, data: { label: 'Schedule Trigger (06:00 IST)' }, type: 'input' },
@@ -57,10 +58,24 @@ function hasCycle(nodes: Node[], edges: Edge[]): boolean {
 }
 
 export function AutomationBuilderPage() {
-  const { scheduleSlots, toggleScheduleSlot, backendConnected } = useAppStore();
-  const [nodes, , onNodesChange] = useNodesState(INITIAL_NODES);
-  const [edges, setEdges, onEdgesChange] = useEdgesState(INITIAL_EDGES);
+  const { scheduleSlots, toggleScheduleSlot, workflows, upsertWorkflow, backendConnected, isDemoMode } = useAppStore();
+  const activeWorkflow = workflows[0];
+
+  const [nodes, setNodes, onNodesChange] = useNodesState<Node>(
+    activeWorkflow && activeWorkflow.nodesJson.length > 0 ? (activeWorkflow.nodesJson as Node[]) : INITIAL_NODES
+  );
+  const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>(
+    activeWorkflow && activeWorkflow.edgesJson.length > 0 ? (activeWorkflow.edgesJson as Edge[]) : INITIAL_EDGES
+  );
   const [validationMsg, setValidationMsg] = useState<string>('Graph valid (acyclic DAG).');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (activeWorkflow && activeWorkflow.nodesJson.length > 0) {
+      setNodes(activeWorkflow.nodesJson as Node[]);
+      setEdges(activeWorkflow.edgesJson as Edge[]);
+    }
+  }, [activeWorkflow, setNodes, setEdges]);
 
   const onConnect = useCallback(
     (connection: Connection) => {
@@ -73,9 +88,58 @@ export function AutomationBuilderPage() {
     if (hasCycle(nodes, edges)) {
       setValidationMsg('Cyclic dependency detected — remove circular edge before saving.');
       toast.error('Cyclic workflow detected.');
-    } else {
-      setValidationMsg('Graph valid (acyclic DAG).');
-      toast.success('Workflow DAG validated.');
+      return false;
+    }
+    setValidationMsg('Graph valid (acyclic DAG).');
+    toast.success('Workflow DAG validated.');
+    return true;
+  };
+
+  const handleSaveWorkflow = async () => {
+    if (!handleValidate()) return;
+    if (isDemoMode) {
+      toast.message('Workflow changes are local only in Demo Mode.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const payload = {
+        name: activeWorkflow?.name || 'Daily News Pipeline',
+        description: activeWorkflow?.description || 'Primary daily autonomous publishing workflow.',
+        cron_expression_ist: activeWorkflow?.cronExpressionIst || '0 6 * * *',
+        enabled: activeWorkflow?.enabled ?? true,
+        nodes_json: nodes,
+        edges_json: edges,
+      };
+      const resp = activeWorkflow
+        ? await newspilotApi.automation.updateWorkflow(activeWorkflow.id, payload)
+        : await newspilotApi.automation.createWorkflow(payload);
+      upsertWorkflow(mapApiWorkflow(resp.data as Record<string, unknown>));
+      toast.success('Workflow DAG saved to database.');
+    } catch (err) {
+      toast.error(extractApiError(err, 'Failed to save workflow.').message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRunWorkflow = async () => {
+    if (isDemoMode) {
+      toast.info('Running workflows requires signing in to Django.');
+      return;
+    }
+    if (!activeWorkflow) {
+      toast.error('Save the workflow first before running.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const resp = await newspilotApi.automation.runWorkflow(activeWorkflow.id);
+      toast.success(`Workflow run queued (${resp.data?.status || 'queued'}).`);
+    } catch (err) {
+      toast.error(extractApiError(err, 'Failed to queue workflow run.').message);
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -85,7 +149,7 @@ export function AutomationBuilderPage() {
         <div>
           <h1 className="font-display text-2xl font-bold tracking-tight">Automation Workflow Builder</h1>
           <p className="text-sm text-slate-500 mt-1">
-            Visual DAG pipeline executed by Django and PostgreSQL-locked GitHub Actions workers.
+            Visual DAG pipeline executed by Django and database-locked workers.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -97,12 +161,20 @@ export function AutomationBuilderPage() {
             <span>Validate DAG</span>
           </button>
           <button
-            disabled={!backendConnected}
-            onClick={() => toast.success('Workflow run queued on Django.')}
+            disabled={busy || isDemoMode}
+            onClick={() => void handleSaveWorkflow()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-xs font-medium disabled:opacity-45"
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>{busy ? 'Saving…' : 'Save workflow'}</span>
+          </button>
+          <button
+            disabled={!backendConnected || isDemoMode || busy}
+            onClick={() => void handleRunWorkflow()}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
           >
             <Play className="w-3.5 h-3.5" />
-            <span>{backendConnected ? 'Run workflow' : 'Run disabled (Preview)'}</span>
+            <span>{isDemoMode ? 'Run disabled (Demo)' : 'Run workflow'}</span>
           </button>
         </div>
       </div>
@@ -121,7 +193,10 @@ export function AutomationBuilderPage() {
           <MiniMap />
         </ReactFlow>
       </div>
-      <p className="text-xs text-slate-500">{validationMsg}</p>
+      <p className="text-xs text-slate-500">
+        {validationMsg}
+        {activeWorkflow ? ` · Saved workflow: ${activeWorkflow.name}` : ' · Unsaved draft (click Save workflow to persist)'}
+      </p>
 
       {/* Editable Daily IST Schedule Table */}
       <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6">

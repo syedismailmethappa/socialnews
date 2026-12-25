@@ -1,10 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { LogOut, Plus } from 'lucide-react';
+import { LogOut, Plus, Save } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAppStore } from '../stores/useAppStore';
 import { extractApiError, newspilotApi } from '../services/api';
-import type { AutomationMode } from '../types';
+import type { AutomationMode, LanguageCode } from '../types';
 
 export function SettingsPage() {
   const {
@@ -17,13 +17,42 @@ export function SettingsPage() {
     user,
     logout,
     createWorkspace,
+    updateWorkspace,
+    updateUserProfile,
   } = useAppStore();
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0];
   const [confirmAutoOpen, setConfirmAutoOpen] = useState(false);
   const [updatingMode, setUpdatingMode] = useState(false);
   const [newWorkspaceName, setNewWorkspaceName] = useState('');
   const [creatingWorkspace, setCreatingWorkspace] = useState(false);
+
+  // User profile preferences state
+  const [fullName, setFullName] = useState(user?.fullName || '');
+  const [userTimezone, setUserTimezone] = useState(user?.profile.timezone || 'Asia/Kolkata');
+  const [userLang, setUserLang] = useState<LanguageCode>(user?.profile.preferredLanguage || 'en');
+  const [savingUser, setSavingUser] = useState(false);
+
+  // Workspace preferences state
+  const [wsName, setWsName] = useState(activeWorkspace?.name || '');
+  const [wsTimezone, setWsTimezone] = useState(activeWorkspace?.timezone || 'Asia/Kolkata');
+  const [wsRegion, setWsRegion] = useState(activeWorkspace?.region || 'India');
+  const [wsDailyLimit, setWsDailyLimit] = useState(activeWorkspace?.dailyNewsLimit || 10);
+  const [savingWs, setSavingWs] = useState(false);
+
   const navigate = useNavigate();
+
+  useEffect(() => {
+    setFullName(user?.fullName || '');
+    setUserTimezone(user?.profile.timezone || 'Asia/Kolkata');
+    setUserLang(user?.profile.preferredLanguage || 'en');
+  }, [user]);
+
+  useEffect(() => {
+    setWsName(activeWorkspace?.name || '');
+    setWsTimezone(activeWorkspace?.timezone || 'Asia/Kolkata');
+    setWsRegion(activeWorkspace?.region || 'India');
+    setWsDailyLimit(activeWorkspace?.dailyNewsLimit || 10);
+  }, [activeWorkspace]);
 
   const applyModeChange = async (mode: AutomationMode, confirmed = false) => {
     if (!activeWorkspace || updatingMode) return;
@@ -52,6 +81,49 @@ export function SettingsPage() {
       return;
     }
     void applyModeChange(mode, false);
+  };
+
+  const handleSaveUserPrefs = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (authStatus !== 'authenticated') return;
+    setSavingUser(true);
+    try {
+      const res = await updateUserProfile({
+        full_name: fullName.trim(),
+        profile: {
+          timezone: userTimezone.trim() || 'Asia/Kolkata',
+          preferred_language: userLang,
+        },
+      });
+      if (!res.ok) {
+        toast.error(res.error?.message || 'Could not save user preferences.');
+        return;
+      }
+      toast.success('User preferences saved.');
+    } finally {
+      setSavingUser(false);
+    }
+  };
+
+  const handleSaveWorkspacePrefs = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (authStatus !== 'authenticated' || !activeWorkspace) return;
+    setSavingWs(true);
+    try {
+      const res = await updateWorkspace(activeWorkspace.id, {
+        name: wsName.trim() || activeWorkspace.name,
+        timezone: wsTimezone.trim() || 'Asia/Kolkata',
+        default_region: wsRegion.trim() || 'India',
+        daily_news_limit: Math.max(1, Math.min(25, Number(wsDailyLimit) || 10)),
+      });
+      if (!res.ok) {
+        toast.error(res.error?.message || 'Could not save workspace settings.');
+        return;
+      }
+      toast.success('Workspace preferences saved.');
+    } finally {
+      setSavingWs(false);
+    }
   };
 
   const handleCreateWorkspace = async (e: React.FormEvent) => {
@@ -110,6 +182,109 @@ export function SettingsPage() {
           <span>{isDemoMode ? 'Exit Demo' : 'Log out'}</span>
         </button>
       </div>
+
+      {/* User Preferences (authenticated) */}
+      {authStatus === 'authenticated' && user && (
+        <form
+          onSubmit={(e) => void handleSaveUserPrefs(e)}
+          className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-4"
+        >
+          <h2 className="font-display font-semibold text-base">User preferences</h2>
+          <div className="grid sm:grid-cols-3 gap-4">
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Full name</label>
+              <input
+                value={fullName}
+                onChange={(e) => setFullName(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Timezone</label>
+              <input
+                value={userTimezone}
+                onChange={(e) => setUserTimezone(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Preferred language</label>
+              <select
+                value={userLang}
+                onChange={(e) => setUserLang(e.target.value as LanguageCode)}
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-sm"
+              >
+                <option value="en">English (EN)</option>
+                <option value="ta">Tamil (TA)</option>
+                <option value="hi">Hindi (HI)</option>
+              </select>
+            </div>
+          </div>
+          <button
+            type="submit"
+            disabled={savingUser}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold hover:bg-[#2563EB] disabled:opacity-60"
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>{savingUser ? 'Saving…' : 'Save user preferences'}</span>
+          </button>
+        </form>
+      )}
+
+      {/* Workspace Preferences (authenticated) */}
+      {authStatus === 'authenticated' && activeWorkspace && (
+        <form
+          onSubmit={(e) => void handleSaveWorkspacePrefs(e)}
+          className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-4"
+        >
+          <h2 className="font-display font-semibold text-base">Workspace preferences</h2>
+          <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Workspace name</label>
+              <input
+                value={wsName}
+                onChange={(e) => setWsName(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Timezone</label>
+              <input
+                value={wsTimezone}
+                onChange={(e) => setWsTimezone(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Default region</label>
+              <input
+                value={wsRegion}
+                onChange={(e) => setWsRegion(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Daily headline limit</label>
+              <input
+                type="number"
+                min={1}
+                max={25}
+                value={wsDailyLimit}
+                onChange={(e) => setWsDailyLimit(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm font-mono"
+              />
+            </div>
+          </div>
+          <button
+            type="submit"
+            disabled={savingWs}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold hover:bg-[#2563EB] disabled:opacity-60"
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>{savingWs ? 'Saving…' : 'Save workspace preferences'}</span>
+          </button>
+        </form>
+      )}
 
       {/* Automation Mode */}
       {activeWorkspace && (

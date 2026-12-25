@@ -23,7 +23,7 @@ import { useAppStore } from '../stores/useAppStore';
 import { extractApiError, newspilotApi } from '../services/api';
 import { formatIstTime } from '../utils/cn';
 
-const PIPELINE_DATA = [
+const DEMO_PIPELINE_DATA = [
   { day: 'Mon', collected: 42, verified: 10, published: 3 },
   { day: 'Tue', collected: 38, verified: 9, published: 2 },
   { day: 'Wed', collected: 51, verified: 10, published: 3 },
@@ -45,6 +45,7 @@ export function DashboardOverview() {
     isDemoMode,
     authStatus,
     toggleAutomationPaused,
+    hydrateWorkspaceData,
   } = useAppStore();
   const navigate = useNavigate();
 
@@ -57,6 +58,16 @@ export function DashboardOverview() {
   const failedCount = scheduledPosts.filter((p) => p.status === 'failed').length;
   const activeSources = sources.filter((s) => s.enabled).length;
 
+  const liveChartData = [
+    {
+      day: 'Current',
+      collected: articles.length,
+      verified: verifiedCount,
+      published: publishedCount,
+    },
+  ];
+  const chartData = isDemoMode ? DEMO_PIPELINE_DATA : liveChartData;
+
   const notifyAction = async (action: string) => {
     if (isDemoMode) {
       toast.info(`${action} is disabled in Demo Mode. Sign in to run real pipelines.`);
@@ -67,10 +78,14 @@ export function DashboardOverview() {
       return;
     }
     try {
-      await newspilotApi.news.collect(activeWorkspace.id);
-      toast.success(`${action} queued.`);
+      const resp = await newspilotApi.news.collect(activeWorkspace.id);
+      const totals = resp.data?.totals as { collected?: number; errors?: number } | undefined;
+      await hydrateWorkspaceData(activeWorkspace.id);
+      toast.success(
+        `${action} completed — collected ${totals?.collected ?? 0} articles${totals?.errors ? ` (${totals.errors} errors)` : ''}.`
+      );
     } catch (err) {
-      toast.error(extractApiError(err, `Failed to queue ${action.toLowerCase()}.`).message);
+      toast.error(extractApiError(err, `Failed to run ${action.toLowerCase()}.`).message);
     }
   };
 
@@ -85,7 +100,7 @@ export function DashboardOverview() {
               ? 'Isolated sample dataset (Demo Mode).'
               : activeWorkspace
               ? `Live workspace: ${activeWorkspace.name} (${activeWorkspace.timezone}).`
-              : 'Live metrics from Django & Neon PostgreSQL.'}
+              : 'Live metrics from Django.'}
           </p>
         </div>
 
@@ -161,14 +176,22 @@ export function DashboardOverview() {
         <div className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 flex flex-col">
           <div className="flex items-center justify-between gap-4 mb-6">
             <div>
-              <h2 className="font-display font-semibold text-base">Editorial throughput (demo)</h2>
-              <p className="text-xs text-slate-500 mt-0.5">Collected vs. verified vs. published posts across 5 days</p>
+              <h2 className="font-display font-semibold text-base">
+                {isDemoMode ? 'Editorial throughput (demo)' : 'Editorial throughput'}
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {isDemoMode
+                  ? 'Collected vs. verified vs. published posts across 5 days'
+                  : 'Live counts stored in your active workspace'}
+              </p>
             </div>
-            <span className="text-[11px] font-mono text-slate-400">Sample figures</span>
+            <span className="text-[11px] font-mono text-slate-400">
+              {isDemoMode ? 'Sample figures' : 'Live DB'}
+            </span>
           </div>
           <div className="h-64 w-full">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={PIPELINE_DATA} margin={{ top: 8, right: 8, left: -20, bottom: 0 }}>
+              <BarChart data={chartData} margin={{ top: 8, right: 8, left: -20, bottom: 0 }}>
                 <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.15)" />
                 <XAxis dataKey="day" tick={{ fontSize: 12, fill: '#94A3B8' }} axisLine={false} tickLine={false} />
                 <YAxis tick={{ fontSize: 12, fill: '#94A3B8' }} axisLine={false} tickLine={false} />
@@ -188,6 +211,7 @@ export function DashboardOverview() {
             </ResponsiveContainer>
           </div>
         </div>
+
 
         <div className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6">
           <div className="flex items-center justify-between mb-4">
@@ -276,9 +300,9 @@ export function DashboardOverview() {
           <div className="divide-y divide-slate-100 dark:divide-[#1F2A40] text-xs">
             {[
               { icon: Instagram, name: 'Instagram Graph API', status: backendConnected ? 'Ready' : 'Requires OAuth setup', to: '/app/instagram' },
-              { icon: Rss, name: 'News RSS feeds', status: `${activeSources} active (demo)`, to: '/app/sources' },
+              { icon: Rss, name: 'News RSS feeds', status: isDemoMode ? `${activeSources} active (demo)` : `${activeSources} active`, to: '/app/sources' },
               { icon: Calendar, name: 'GitHub Actions scheduler', status: 'Cron workflows ready', to: '/app/automation' },
-              { icon: Film, name: 'FFmpeg video worker', status: 'Offline in preview', to: '/app/videos' },
+              { icon: Film, name: 'FFmpeg video worker', status: 'Configured via worker', to: '/app/videos' },
             ].map((svc) => {
               const Icon = svc.icon;
               return (

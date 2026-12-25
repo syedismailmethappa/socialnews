@@ -1,7 +1,8 @@
-import { useState } from 'react';
-import { Film, Play, Pause } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Film, Play, Pause, Save } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAppStore } from '../stores/useAppStore';
+import { extractApiError, newspilotApi } from '../services/api';
 import { DEMO_IMAGES } from '../data/demoData';
 
 const VOICE_OPTIONS = [
@@ -14,13 +15,19 @@ const VOICE_OPTIONS = [
 ];
 
 export function VideoStudioPage() {
-  const { videoProjects, brandKit, backendConnected, isDemoMode } = useAppStore();
+  const { videoProjects, brandKit, backendConnected, isDemoMode, upsertVideoProject } = useAppStore();
   const project = videoProjects[0];
 
   const [scenes, setScenes] = useState(project?.scenes ?? []);
   const [activeSceneIndex, setActiveSceneIndex] = useState(0);
   const [selectedVoice, setSelectedVoice] = useState(VOICE_OPTIONS[0]);
   const [isPlayingPreview, setIsPlayingPreview] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setScenes(project?.scenes ?? []);
+    setActiveSceneIndex(0);
+  }, [project?.id, project?.scenes]);
 
   if (!project || scenes.length === 0) {
     return (
@@ -51,6 +58,40 @@ export function VideoStudioPage() {
     setScenes((prev) => prev.map((s) => (s.id === id ? { ...s, narrationText } : s)));
   };
 
+  const handleSaveScene = async (sceneId: string, narrationText: string) => {
+    if (isDemoMode) {
+      toast.message('Scene edited in Demo Mode.');
+      return;
+    }
+    setBusy(true);
+    try {
+      await newspilotApi.videos.updateScene(sceneId, { narration_text: narrationText });
+      upsertVideoProject({ ...project, scenes });
+      toast.success('Scene narration saved to database.');
+    } catch (err) {
+      toast.error(extractApiError(err, 'Failed to save scene narration.').message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleQueueRender = async () => {
+    if (isDemoMode) {
+      toast.info('MP4 rendering requires signing in to Django with the FFmpeg worker.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const resp = await newspilotApi.videos.render(project.id);
+      upsertVideoProject({ ...project, status: (resp.data?.project_status as typeof project.status) || 'queued' });
+      toast.success(`Queued FFmpeg render job (${resp.data?.job_id || 'queued'}).`);
+    } catch (err) {
+      toast.error(extractApiError(err, 'Failed to queue render job.').message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
@@ -59,15 +100,18 @@ export function VideoStudioPage() {
           <p className="text-sm text-slate-500 mt-1">
             Compose 9:16 H.264/AAC vertical news Reels with synchronized subtitles, lower-third credits, and multilingual voice-over.
           </p>
+          {project.errorMessage && (
+            <p className="text-xs text-red-500 mt-1">{project.errorMessage}</p>
+          )}
         </div>
         <button
-          disabled={!backendConnected}
-          onClick={() => toast.info('Queued FFmpeg rendering job on GitHub Actions worker.')}
-          title={backendConnected ? 'Render MP4 via GitHub Actions worker' : 'Disabled in Preview Mode — connect Django & FFmpeg worker'}
+          disabled={!backendConnected || isDemoMode || busy}
+          onClick={() => void handleQueueRender()}
+          title={backendConnected && !isDemoMode ? 'Render MP4 via Django worker queue' : 'Requires connected Django & FFmpeg worker'}
           className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
         >
           <Film className="w-4 h-4" />
-          <span>{backendConnected ? 'Render MP4' : 'Render disabled (Preview Mode)'}</span>
+          <span>{isDemoMode ? 'Render disabled (Demo Mode)' : `Render MP4 (${project.status})`}</span>
         </button>
       </div>
 
@@ -75,31 +119,37 @@ export function VideoStudioPage() {
         {/* Vertical 9:16 Preview */}
         <div className="lg:col-span-4 rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-5 flex flex-col items-center space-y-4">
           <div className="relative w-full max-w-[290px] aspect-[9/16] rounded-xl overflow-hidden border border-slate-200 dark:border-[#1F2A40] bg-[#090D16]">
-            <img
-              src={DEMO_IMAGES.reelPreview}
-              alt="Vertical Reel background preview"
-              referrerPolicy="no-referrer"
-              className="w-full h-full object-cover"
-            />
-            <div className="absolute inset-0 bg-gradient-to-t from-black/92 via-black/30 to-black/35 p-4 flex flex-col justify-between text-white">
-              <div className="flex items-center justify-between text-[10px] font-mono">
-                <span>{brandKit.brandName}</span>
-                <span>1080×1920 · 30fps</span>
-              </div>
-              <div className="space-y-3">
-                <div className="space-y-1">
-                  <p className="text-[10px] font-semibold text-[#60A5FA]">{activeScene.onScreenText}</p>
-                  <p className="font-display font-bold text-base leading-snug">{activeScene.headline}</p>
+            {project.outputMediaUrl ? (
+              <video src={project.outputMediaUrl} controls className="w-full h-full object-cover" />
+            ) : (
+              <>
+                <img
+                  src={DEMO_IMAGES.reelPreview}
+                  alt="Vertical Reel background preview"
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+                <div className="absolute inset-0 bg-gradient-to-t from-black/92 via-black/30 to-black/35 p-4 flex flex-col justify-between text-white">
+                  <div className="flex items-center justify-between text-[10px] font-mono">
+                    <span>{brandKit.brandName}</span>
+                    <span>1080×1920 · 30fps</span>
+                  </div>
+                  <div className="space-y-3">
+                    <div className="space-y-1">
+                      <p className="text-[10px] font-semibold text-[#60A5FA]">{activeScene.onScreenText}</p>
+                      <p className="font-display font-bold text-base leading-snug">{activeScene.headline}</p>
+                    </div>
+                    <div className="rounded bg-black/75 border border-white/10 p-2.5 text-[11px] leading-relaxed">
+                      {activeScene.narrationText}
+                    </div>
+                    <div className="flex items-center justify-between text-[10px] text-slate-300 border-t border-white/15 pt-2">
+                      <span>Source: {activeScene.sourceCredit}</span>
+                      <span className="font-mono tabular-nums">{activeScene.durationSeconds}s</span>
+                    </div>
+                  </div>
                 </div>
-                <div className="rounded bg-black/75 border border-white/10 p-2.5 text-[11px] leading-relaxed">
-                  {activeScene.narrationText}
-                </div>
-                <div className="flex items-center justify-between text-[10px] text-slate-300 border-t border-white/15 pt-2">
-                  <span>Source: {activeScene.sourceCredit}</span>
-                  <span className="font-mono tabular-nums">{activeScene.durationSeconds}s</span>
-                </div>
-              </div>
-            </div>
+              </>
+            )}
           </div>
           <div className="w-full flex items-center justify-between text-xs text-slate-500">
             <button
@@ -136,7 +186,7 @@ export function VideoStudioPage() {
             <div>
               <label className="block text-xs font-medium text-slate-500 mb-1.5">Output specification</label>
               <div className="rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-slate-50 dark:bg-[#090D16] px-3 py-2 text-xs font-mono text-slate-600 dark:text-slate-300">
-                MP4 · H.264 / AAC · 1080×1920 · FFprobe verified
+                MP4 · H.264 / AAC · 1080×1920 · {project.progressPercent}% complete
               </div>
             </div>
           </div>
@@ -164,7 +214,22 @@ export function VideoStudioPage() {
                   onChange={(e) => updateNarration(scene.id, e.target.value)}
                   className="w-full rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs leading-relaxed"
                 />
-                <p className="text-[11px] text-slate-500 mt-1.5">Source credit: {scene.sourceCredit}</p>
+                <div className="flex items-center justify-between mt-1.5">
+                  <p className="text-[11px] text-slate-500">Source credit: {scene.sourceCredit}</p>
+                  {!isDemoMode && (
+                    <button
+                      disabled={busy}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleSaveScene(scene.id, scene.narrationText);
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] text-[#3B82F6] hover:underline disabled:opacity-50"
+                    >
+                      <Save className="w-3 h-3" />
+                      <span>Save scene</span>
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
           </div>

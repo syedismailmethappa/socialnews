@@ -50,12 +50,17 @@ export interface Workspace {
   automationPaused: boolean;
   dailyNewsLimit: number;
   region: string;
+  preferredLanguages?: LanguageCode[];
+  preferredCategories?: string[];
   role: 'owner' | 'admin' | 'editor' | 'viewer';
 }
 
 export interface BrandKit {
+  id?: string;
   brandName: string;
   instagramUsername: string;
+  logoUrl?: string;
+  watermarkUrl?: string;
   primaryColor: string;
   secondaryColor: string;
   accentColor: string;
@@ -66,6 +71,7 @@ export interface BrandKit {
   introAnimation: string;
   outroAnimation: string;
 }
+
 
 export interface NewsSource {
   id: string;
@@ -112,7 +118,7 @@ export interface NewsArticle {
   sensitiveReasons?: string[];
   rankScore: number;
   inTopTen: boolean;
-  summaries: Record<LanguageCode, NewsSummary>;
+  summaries: Partial<Record<LanguageCode, NewsSummary>>;
 }
 
 export interface ContentTemplate {
@@ -163,11 +169,14 @@ export interface VideoProject {
   progressPercent: number;
   scenes: VideoScene[];
   openingHook: string;
+  outputMediaUrl?: string;
+  errorMessage?: string;
   createdAt: string;
 }
 
 export interface ScheduledPost {
   id: string;
+  draftId?: string;
   title: string;
   postType: PostType;
   language: LanguageCode;
@@ -178,6 +187,60 @@ export interface ScheduledPost {
   caption: string;
   hashtags: string[];
   errorMessage?: string;
+}
+
+export interface ContentDraft {
+  id: string;
+  title: string;
+  postType: PostType;
+  language: LanguageCode;
+  caption: string;
+  hashtags: string[];
+  sourceAttribution: string;
+  status: PostStatus;
+  createdAt: string;
+}
+
+export interface InstagramAccount {
+  id: string;
+  igUserId: string;
+  username: string;
+  loginMode: string;
+  status: 'connected' | 'expired' | 'disconnected' | 'error';
+  canPublish: boolean;
+  grantedScopes: string[];
+  tokenExpiresAt?: string;
+  lastVerifiedAt?: string;
+}
+
+export interface AutomationWorkflow {
+  id: string;
+  name: string;
+  description: string;
+  cronExpressionIst: string;
+  enabled: boolean;
+  nodesJson: unknown[];
+  edgesJson: unknown[];
+  lastRunAt?: string;
+}
+
+export interface AnalyticsSnapshot {
+  snapshotDate: string;
+  reach: number;
+  views: number;
+  likes: number;
+  comments: number;
+  shares: number;
+  saves: number;
+  followersCount: number;
+}
+
+export interface AnalyticsOverview {
+  publishedPosts: number;
+  failedPosts: number;
+  collectedArticles: number;
+  insightsAvailable: boolean;
+  snapshots: AnalyticsSnapshot[];
 }
 
 export interface MediaAsset {
@@ -210,3 +273,4 @@ export interface DailyScheduleSlot {
   enabled: boolean;
   agent: string;
 }
+

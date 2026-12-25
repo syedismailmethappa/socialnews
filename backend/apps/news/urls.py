@@ -13,7 +13,7 @@ from apps.ai_agents.services import (
 from apps.sources.models import NewsSource
 from apps.workspaces.models import Workspace
 from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, WorkspaceScopedQuerySetMixin
-from .models import DailyNewsSelection, NewsArticle, NewsSummary, NewsVerification
+from .models import DailyNewsSelection, NewsArticle, NewsArticleSource, NewsSummary, NewsVerification
 
 
 class NewsSummarySerializer(serializers.ModelSerializer):
@@ -28,14 +28,22 @@ class NewsVerificationSerializer(serializers.ModelSerializer):
         fields = "__all__"
 
 
+class NewsArticleSourceSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = NewsArticleSource
+        fields = ("id", "publisher_name", "url", "headline", "published_at", "supports_primary_claim")
+
+
 class NewsArticleSerializer(serializers.ModelSerializer):
     summaries = NewsSummarySerializer(many=True, read_only=True)
     verification = NewsVerificationSerializer(read_only=True)
+    corroborating_sources = NewsArticleSourceSerializer(many=True, read_only=True)
 
     class Meta:
         model = NewsArticle
         fields = "__all__"
         read_only_fields = ("id", "content_hash", "created_at", "updated_at")
+        extra_kwargs = {"workspace": {"required": False}}
 
 
 class NewsArticleViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
@@ -47,13 +55,27 @@ class NewsArticleViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
 
     def get_queryset(self):
         return self.filter_by_workspace(
-            NewsArticle.objects.select_related("verification", "primary_source").prefetch_related("summaries")
+            NewsArticle.objects.select_related("verification", "primary_source").prefetch_related(
+                "summaries", "corroborating_sources"
+            )
         ).order_by("-published_at")
+
+    def perform_create(self, serializer):
+        import hashlib
+        explicit_ws = serializer.validated_data.get("workspace")
+        workspace = self.resolve_workspace(explicit_workspace=explicit_ws, require_write_role=True)
+        title = serializer.validated_data.get("title", "")
+        url = serializer.validated_data.get("canonical_url", "")
+        content_hash = hashlib.sha256(f"{title}:{url}".encode("utf-8")).hexdigest()
+        serializer.save(workspace=workspace, content_hash=content_hash)
+
+    def perform_update(self, serializer):
+        serializer.save(workspace=serializer.instance.workspace)
 
     @action(detail=False, methods=["post"])
     def collect(self, request):
-        ws_id = request.headers.get("X-Workspace-Id") or request.data.get("workspace_id")
-        sources = NewsSource.objects.filter(workspace_id=ws_id, enabled=True)
+        workspace = self.resolve_workspace(require_write_role=True)
+        sources = NewsSource.objects.filter(workspace=workspace, enabled=True)
         totals = {"collected": 0, "duplicates": 0, "skipped_outdated": 0, "errors": 0}
         for src in sources:
             try:
@@ -65,6 +87,7 @@ class NewsArticleViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                 src.save(update_fields=["last_error", "updated_at"])
                 totals["errors"] += 1
         return Response({"status": "completed", "totals": totals})
+
 
     @action(detail=False, methods=["get", "post"], url_path="top-headlines")
     def top_headlines(self, request):

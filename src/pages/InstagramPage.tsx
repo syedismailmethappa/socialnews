@@ -1,9 +1,69 @@
-import { Instagram, ShieldCheck } from 'lucide-react';
+import { useState } from 'react';
+import { Instagram, RefreshCw, ShieldCheck, Unplug } from 'lucide-react';
 import { toast } from 'sonner';
-import { useAppStore } from '../stores/useAppStore';
+import { useAppStore, mapApiInstagramAccount } from '../stores/useAppStore';
+import { extractApiError, newspilotApi } from '../services/api';
+import { formatIstTime } from '../utils/cn';
 
 export function InstagramPage() {
-  const { backendConnected } = useAppStore();
+  const {
+    backendConnected,
+    isDemoMode,
+    activeWorkspaceId,
+    instagramAccounts,
+    setInstagramAccounts,
+  } = useAppStore();
+  const [busy, setBusy] = useState(false);
+
+  const handleConnect = async () => {
+    if (isDemoMode || !activeWorkspaceId) {
+      toast.info('Sign in to a workspace to connect an Instagram Professional account.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const resp = await newspilotApi.instagram.connect(activeWorkspaceId);
+      const authUrl = resp.data?.authorization_url as string | undefined;
+      if (!authUrl) {
+        toast.error('Backend did not return an authorization URL.');
+        return;
+      }
+      window.location.assign(authUrl);
+    } catch (err) {
+      toast.error(extractApiError(err, 'Failed to start Instagram OAuth flow.').message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRefresh = async (id: string) => {
+    setBusy(true);
+    try {
+      const resp = await newspilotApi.instagram.refreshToken(id);
+      const updated = mapApiInstagramAccount(resp.data as Record<string, unknown>);
+      setInstagramAccounts(instagramAccounts.map((a) => (a.id === id ? updated : a)));
+      toast.success('Instagram token refreshed.');
+    } catch (err) {
+      toast.error(extractApiError(err, 'Failed to refresh token.').message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDisconnect = async (id: string) => {
+    setBusy(true);
+    try {
+      await newspilotApi.instagram.disconnect(id);
+      setInstagramAccounts(
+        instagramAccounts.map((a) => (a.id === id ? { ...a, status: 'disconnected', canPublish: false } : a))
+      );
+      toast.success('Instagram account disconnected.');
+    } catch (err) {
+      toast.error(extractApiError(err, 'Failed to disconnect account.').message);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
     <div className="space-y-6 max-w-4xl">
@@ -23,18 +83,61 @@ export function InstagramPage() {
             <div>
               <h2 className="font-display font-semibold text-base">Connect Instagram Account</h2>
               <p className="text-xs text-slate-500">
-                Status: {backendConnected ? 'Ready for OAuth' : 'Backend OAuth not connected (Preview Mode)'}
+                Status:{' '}
+                {isDemoMode
+                  ? 'Disabled in Demo Mode'
+                  : backendConnected
+                  ? `${instagramAccounts.filter((a) => a.status === 'connected').length} connected account(s)`
+                  : 'Backend OAuth unreachable'}
               </p>
             </div>
           </div>
           <button
-            disabled={!backendConnected}
-            onClick={() => toast.info('Redirecting to official Meta OAuth dialog...')}
+            disabled={!backendConnected || isDemoMode || busy}
+            onClick={() => void handleConnect()}
             className="px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
           >
-            Connect with Meta
+            {busy ? 'Starting OAuth…' : 'Connect with Meta'}
           </button>
         </div>
+
+        {instagramAccounts.length > 0 && (
+          <div className="divide-y divide-slate-100 dark:divide-[#1F2A40] pt-4 border-t border-slate-200 dark:border-[#1F2A40]">
+            {instagramAccounts.map((acc) => (
+              <div key={acc.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">@{acc.username}</p>
+                  <p className="text-xs text-slate-500 font-mono">
+                    {acc.status} · {acc.loginMode}
+                    {acc.tokenExpiresAt ? ` · Expires ${formatIstTime(acc.tokenExpiresAt)}` : ''}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  {acc.status === 'connected' && (
+                    <>
+                      <button
+                        disabled={busy}
+                        onClick={() => void handleRefresh(acc.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-[#1F2A40] text-xs disabled:opacity-50"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        <span>Refresh</span>
+                      </button>
+                      <button
+                        disabled={busy}
+                        onClick={() => void handleDisconnect(acc.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-red-500/25 text-red-600 dark:text-red-400 text-xs disabled:opacity-50"
+                      >
+                        <Unplug className="w-3 h-3" />
+                        <span>Disconnect</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
 
         <div className="grid sm:grid-cols-2 gap-4 pt-4 border-t border-slate-200 dark:border-[#1F2A40] text-xs">
           <div className="space-y-1">

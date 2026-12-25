@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { Canvas, Rect, Textbox } from 'fabric';
-import { Download, Save, Type } from 'lucide-react';
+import { Download, Save, Trash2, Type } from 'lucide-react';
 import { toast } from 'sonner';
-import { useAppStore } from '../stores/useAppStore';
+import { useAppStore, mapApiTemplate } from '../stores/useAppStore';
+import { extractApiError, newspilotApi } from '../services/api';
 import type { ContentTemplate } from '../types';
 
 const FALLBACK_TEMPLATE: ContentTemplate = {
@@ -22,16 +23,18 @@ const FALLBACK_TEMPLATE: ContentTemplate = {
 };
 
 export function TemplateStudioPage() {
-  const { templates, saveTemplate, brandKit } = useAppStore();
+  const { templates, saveTemplate, upsertTemplate, removeTemplateLocal, brandKit, isDemoMode } = useAppStore();
   const [selectedId, setSelectedId] = useState<string>(templates[0]?.id ?? FALLBACK_TEMPLATE.id);
   const activeTemplate: ContentTemplate =
     templates.find((t) => t.id === selectedId) ?? templates[0] ?? FALLBACK_TEMPLATE;
 
+  const [templateName, setTemplateName] = useState(activeTemplate.name);
   const [headlineText, setHeadlineText] = useState(activeTemplate.headlineSample);
   const [summaryText, setSummaryText] = useState(activeTemplate.summarySample);
   const [accentColor, setAccentColor] = useState(activeTemplate.accentColor);
   const [bgColor, setBgColor] = useState(activeTemplate.bgColor);
   const [kickerText, setKickerText] = useState(activeTemplate.kickerText);
+  const [saving, setSaving] = useState(false);
 
   const canvasElRef = useRef<HTMLCanvasElement | null>(null);
   const fabricRef = useRef<Canvas | null>(null);
@@ -44,6 +47,7 @@ export function TemplateStudioPage() {
       : { width: 390, height: 488 };
 
   useEffect(() => {
+    setTemplateName(activeTemplate.name);
     setHeadlineText(activeTemplate.headlineSample);
     setSummaryText(activeTemplate.summarySample);
     setAccentColor(activeTemplate.accentColor);
@@ -104,7 +108,7 @@ export function TemplateStudioPage() {
       lineHeight: 1.45,
     });
 
-    const footer = new Textbox(`Source: The Hindu · PIB  |  ${brandKit.brandName}`, {
+    const footer = new Textbox(`Source: ${brandKit.brandName}`, {
       left: 32,
       top: displayDims.height - 46,
       width: displayDims.width - 64,
@@ -146,21 +150,72 @@ export function TemplateStudioPage() {
     const dataUrl = canvas.toDataURL({ format: 'png', multiplier: 2 });
     const a = document.createElement('a');
     a.href = dataUrl;
-    a.download = `${activeTemplate.name.toLowerCase().replace(/\s+/g, '-')}.png`;
+    a.download = `${templateName.toLowerCase().replace(/\s+/g, '-')}.png`;
     a.click();
     toast.success('Exported PNG graphic.');
   };
 
-  const handleSave = () => {
-    saveTemplate({
-      ...activeTemplate,
-      kickerText,
-      headlineSample: headlineText,
-      summarySample: summaryText,
-      accentColor,
-      bgColor,
-    });
-    toast.success(`Saved "${activeTemplate.name}" (v${activeTemplate.version + 1}).`);
+  const handleSave = async () => {
+    const payload = {
+      name: templateName.trim() || activeTemplate.name,
+      category: activeTemplate.category,
+      format: activeTemplate.format,
+      language: activeTemplate.language,
+      canvas_json: {
+        accentColor,
+        bgColor,
+        textColor: activeTemplate.textColor,
+        kickerText,
+        headlineSample: headlineText,
+        summarySample: summaryText,
+      },
+    };
+
+    if (isDemoMode) {
+      saveTemplate({
+        ...activeTemplate,
+        name: payload.name,
+        kickerText,
+        headlineSample: headlineText,
+        summarySample: summaryText,
+        accentColor,
+        bgColor,
+      });
+      toast.message(`Saved "${payload.name}" in Demo Mode.`);
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const canUpdateExisting =
+        activeTemplate.id !== FALLBACK_TEMPLATE.id && !activeTemplate.isSystemPreset;
+      const resp = canUpdateExisting
+        ? await newspilotApi.templates.update(activeTemplate.id, payload)
+        : await newspilotApi.templates.create(payload);
+      const saved = mapApiTemplate(resp.data as Record<string, unknown>);
+      upsertTemplate(saved);
+      setSelectedId(saved.id);
+      toast.success(`Saved "${saved.name}" (v${saved.version}) to database.`);
+    } catch (err) {
+      toast.error(extractApiError(err, 'Failed to save template.').message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (isDemoMode || activeTemplate.isSystemPreset || activeTemplate.id === FALLBACK_TEMPLATE.id) return;
+    setSaving(true);
+    try {
+      await newspilotApi.templates.remove(activeTemplate.id);
+      removeTemplateLocal(activeTemplate.id);
+      setSelectedId(templates.find((t) => t.id !== activeTemplate.id)?.id ?? FALLBACK_TEMPLATE.id);
+      toast.success('Template deleted.');
+    } catch (err) {
+      toast.error(extractApiError(err, 'Failed to delete template.').message);
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -169,7 +224,7 @@ export function TemplateStudioPage() {
         <div>
           <h1 className="font-display text-2xl font-bold tracking-tight">Template Studio</h1>
           <p className="text-sm text-slate-500 mt-1">
-            Interactive Fabric.js canvas editor with 15 original templates, multilingual Unicode support, dynamic placeholders, and PNG export.
+            Interactive Fabric.js canvas editor with multilingual Unicode support, dynamic placeholders, and PNG export.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -180,12 +235,23 @@ export function TemplateStudioPage() {
             <Type className="w-3.5 h-3.5" />
             <span>Add text</span>
           </button>
+          {!isDemoMode && !activeTemplate.isSystemPreset && activeTemplate.id !== FALLBACK_TEMPLATE.id && (
+            <button
+              disabled={saving}
+              onClick={() => void handleDelete()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-red-500/25 text-red-600 dark:text-red-400 text-xs font-medium hover:bg-red-500/10 disabled:opacity-60"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Delete</span>
+            </button>
+          )}
           <button
-            onClick={handleSave}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#151E30]"
+            disabled={saving}
+            onClick={() => void handleSave()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#151E30] disabled:opacity-60"
           >
             <Save className="w-3.5 h-3.5" />
-            <span>Save version</span>
+            <span>{saving ? 'Saving…' : activeTemplate.isSystemPreset || activeTemplate.id === FALLBACK_TEMPLATE.id ? 'Save copy' : 'Save version'}</span>
           </button>
           <button
             onClick={handleExportPng}
@@ -198,9 +264,13 @@ export function TemplateStudioPage() {
       </div>
 
       <div className="grid lg:grid-cols-12 gap-6 items-start">
-        {/* Preset Gallery (15 templates) */}
         <div className="lg:col-span-3 rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-3 max-h-[640px] overflow-y-auto space-y-1.5">
-          <p className="px-2 py-1 text-xs font-semibold text-slate-500">Presets ({templates.length})</p>
+          <p className="px-2 py-1 text-xs font-semibold text-slate-500">Templates ({templates.length})</p>
+          {templates.length === 0 && (
+            <p className="px-2 py-3 text-xs text-slate-500">
+              No saved templates yet. Customize the blank card and click Save copy.
+            </p>
+          )}
           {templates.map((tpl) => (
             <button
               key={tpl.id}
@@ -214,21 +284,28 @@ export function TemplateStudioPage() {
               <div>{tpl.name}</div>
               <div className="text-[11px] opacity-65 mt-0.5 font-mono">
                 {tpl.format} · {tpl.language.toUpperCase()} · v{tpl.version}
+                {tpl.isSystemPreset ? ' · preset' : ''}
               </div>
             </button>
           ))}
         </div>
 
-        {/* Fabric.js Canvas Viewport */}
         <div className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-slate-100 dark:bg-[#0B101B] p-6 flex items-center justify-center min-h-[560px]">
           <div className="shadow-2xl rounded-lg overflow-hidden border border-white/10">
             <canvas ref={canvasElRef} />
           </div>
         </div>
 
-        {/* Inspector */}
         <div className="lg:col-span-4 rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-5 space-y-4">
           <h2 className="font-display font-semibold text-sm">Layer properties</h2>
+          <div>
+            <label className="block text-xs text-slate-500 mb-1">Template name</label>
+            <input
+              value={templateName}
+              onChange={(e) => setTemplateName(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-xs"
+            />
+          </div>
           <div>
             <label className="block text-xs text-slate-500 mb-1">Kicker / Category</label>
             <input
