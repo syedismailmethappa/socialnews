@@ -1,18 +1,32 @@
 """
 Pillow Unicode image & video-scene card renderer for NewsPilot AI workers.
-Supports English, Tamil, and Hindi with Raqm/HarfBuzz complex shaping,
+Supports English, Tamil, and Hindi with bundled Noto fonts + mixed-script
+complex shaping (reusing backend/apps/templates/font_engine.py when available),
 automatic font-size reduction, overflow-safe wrapping, licensed background imagery,
 brand colors, optional logo, and source attribution.
 """
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, features
 
-_BUNDLED_FONTS = Path(__file__).resolve().parents[1] / "backend" / "assets" / "fonts"
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_BACKEND_ROOT = _REPO_ROOT / "backend"
+_BUNDLED_FONTS = _BACKEND_ROOT / "assets" / "fonts"
+
+# Reuse backend's verified HarfBuzz/RAQM multilingual font engine when available
+_font_engine = None
+if (_BACKEND_ROOT / "apps" / "templates" / "font_engine.py").exists():
+    if str(_BACKEND_ROOT) not in sys.path:
+        sys.path.insert(0, str(_BACKEND_ROOT))
+    try:
+        from apps.templates import font_engine as _font_engine  # type: ignore
+    except Exception:
+        _font_engine = None
 
 FONT_CANDIDATES = {
     "en": [
@@ -60,6 +74,10 @@ def _hex_to_rgb(hex_color: str, fallback: tuple[int, int, int] = (9, 13, 22)) ->
         return fallback
 
 
+def _contains_indic(text: str) -> bool:
+    return any(0x0900 <= ord(ch) <= 0x097F or 0x0B80 <= ord(ch) <= 0x0BFF for ch in text)
+
+
 def load_unicode_font(language: str, size: int, bold: bool = True) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     key = language if bold else f"{language}_reg"
     paths = FONT_CANDIDATES.get(key, []) + FONT_CANDIDATES.get("en" if bold else "en_reg", [])
@@ -72,7 +90,59 @@ def load_unicode_font(language: str, size: int, bold: bool = True) -> ImageFont.
     return ImageFont.load_default()
 
 
-def _wrap_lines(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> list[str]:
+def _measure_text_width(draw: ImageDraw.ImageDraw, text: str, language: str, size: int, bold: bool) -> float:
+    weight = "bold" if bold else "regular"
+    if _font_engine is not None and hasattr(_font_engine, "measure_mixed_text"):
+        try:
+            return float(_font_engine.measure_mixed_text(draw, text, size=size, default_script=language, weight=weight))
+        except Exception:
+            pass
+    font = load_unicode_font(language, size=size, bold=bold)
+    bbox = draw.textbbox((0, 0), text, font=font)
+    return float(bbox[2] - bbox[0])
+
+
+def _draw_text(
+    canvas: Image.Image,
+    draw: ImageDraw.ImageDraw,
+    xy: tuple[int, int],
+    text: str,
+    *,
+    language: str,
+    size: int,
+    bold: bool,
+    fill: tuple[int, int, int, int],
+) -> None:
+    if not text:
+        return
+    weight = "bold" if bold else "regular"
+    if _font_engine is not None and hasattr(_font_engine, "draw_mixed_text"):
+        try:
+            if _contains_indic(text) and hasattr(_font_engine, "ensure_renderable"):
+                _font_engine.ensure_renderable(text, language=language, weight=weight)
+            _font_engine.draw_mixed_text(
+                canvas,
+                draw,
+                xy,
+                text,
+                size=size,
+                fill_rgba=fill,
+                default_script=language,
+                weight=weight,
+            )
+            return
+        except Exception as exc:
+            if _contains_indic(text):
+                raise RuntimeError(f"Complex-script font shaping failed for '{language}': {exc}") from exc
+    if _contains_indic(text) and not features.check("raqm"):
+        raise RuntimeError(
+            "Pillow RAQM and HarfBuzz font_engine are both unavailable; refusing to render broken Tamil/Hindi glyphs."
+        )
+    font = load_unicode_font(language, size=size, bold=bold)
+    draw.text(xy, text, font=font, fill=fill)
+
+
+def _wrap_lines(draw: ImageDraw.ImageDraw, text: str, language: str, size: int, bold: bool, max_width: int) -> list[str]:
     words = text.split()
     if not words:
         return []
@@ -80,8 +150,7 @@ def _wrap_lines(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> l
     current = words[0]
     for word in words[1:]:
         candidate = f"{current} {word}"
-        bbox = draw.textbbox((0, 0), candidate, font=font)
-        if bbox[2] - bbox[0] <= max_width:
+        if _measure_text_width(draw, candidate, language, size, bold) <= max_width:
             current = candidate
         else:
             lines.append(current)
@@ -99,22 +168,20 @@ def _fit_text_block(
     start_size: int,
     min_size: int = 24,
     bold: bool = True,
-    line_spacing: float = 1.26,
-) -> tuple[Any, list[str], int]:
+    line_spacing: float = 1.28,
+) -> tuple[int, list[str], int]:
     """Automatically reduce font size until wrapped text fits within (max_width, max_height)."""
     size = start_size
     while size >= min_size:
-        font = load_unicode_font(language, size=size, bold=bold)
-        lines = _wrap_lines(draw, text, font, max_width)
+        lines = _wrap_lines(draw, text, language, size, bold, max_width)
         line_h = int(size * line_spacing)
         if len(lines) * line_h <= max_height:
-            return font, lines, line_h
+            return size, lines, line_h
         size -= 4
-    font = load_unicode_font(language, size=min_size, bold=bold)
-    lines = _wrap_lines(draw, text, font, max_width)
+    lines = _wrap_lines(draw, text, language, min_size, bold, max_width)
     line_h = int(min_size * line_spacing)
     max_lines = max(1, max_height // line_h)
-    return font, lines[:max_lines], line_h
+    return min_size, lines[:max_lines], line_h
 
 
 def _cover_crop(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
@@ -155,27 +222,36 @@ def render_news_graphic(
         bg_img = Image.open(background_image_path).convert("RGBA")
         bg_cropped = _cover_crop(bg_img, width, height)
         base.paste(bg_cropped, (0, 0))
-        # Dark gradient scrim ensuring WCAG AA readability over photography
         scrim = Image.new("RGBA", (width, height), (0, 0, 0, 0))
         scrim_draw = ImageDraw.Draw(scrim)
         for y in range(height):
             ratio = y / max(1, height - 1)
-            alpha = int(min(235, 90 + (ratio ** 1.4) * 165))
+            alpha = int(min(238, 95 + (ratio ** 1.35) * 165))
             scrim_draw.line([(0, y), (width, y)], fill=primary_rgb + (alpha,))
         base = Image.alpha_composite(base, scrim)
     else:
-        # Subtle branded geometric background when no licensed news image is available
+        # Crisp multi-tone editorial vertical gradient background when no licensed photo is provided
+        grad = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        gdraw = ImageDraw.Draw(grad)
+        deep_rgb = (max(0, primary_rgb[0] - 4), max(0, primary_rgb[1] - 4), min(255, primary_rgb[2] + 18))
+        for y in range(height):
+            t = y / max(1, height - 1)
+            r = int(primary_rgb[0] * (1 - t) + deep_rgb[0] * t)
+            g = int(primary_rgb[1] * (1 - t) + deep_rgb[1] * t)
+            b = int(primary_rgb[2] * (1 - t) + deep_rgb[2] * t)
+            gdraw.line([(0, y), (width, y)], fill=(r, g, b, 255))
+        base = Image.alpha_composite(base, grad)
         deco = ImageDraw.Draw(base)
-        deco.rectangle([0, height - 420, width, height], fill=(15, 22, 36, 255))
-        deco.line([(48, 48), (width - 48, 48)], fill=(31, 42, 64, 255), width=2)
-        deco.rectangle([0, 0, width, 10], fill=accent_rgb + (255,))
+        deco.rectangle([0, 0, width, 14], fill=accent_rgb + (255,))
+        deco.rectangle([0, height - 380, width, height], fill=(15, 22, 36, 170))
+        deco.line([(76, height - 200), (width - 76, height - 200)], fill=(148, 163, 184, 65), width=2)
 
     draw = ImageDraw.Draw(base)
     margin = 76
     max_text_w = width - (margin * 2)
 
     # Top header area
-    kicker_y = 84
+    kicker_y = 92 if height >= 1900 else 84
     if logo_path and logo_path.exists():
         try:
             logo = Image.open(logo_path).convert("RGBA")
@@ -184,46 +260,86 @@ def render_news_graphic(
         except Exception:
             pass
 
-    draw.rectangle([margin, kicker_y + 52, margin + 104, kicker_y + 60], fill=accent_rgb + (255,))
+    draw.rectangle([margin, kicker_y + 52, margin + 120, kicker_y + 60], fill=accent_rgb + (255,))
     num_prefix = f"{headline_number:02d}  ·  " if headline_number else ""
-    kicker_font = load_unicode_font(language, 28, bold=True)
-    draw.text(
+    kicker_text = f"{num_prefix}{category.upper()}  ·  {date_label}"
+    _draw_text(
+        base,
+        draw,
         (margin, kicker_y),
-        f"{num_prefix}{category.upper()}  ·  {date_label}",
-        font=kicker_font,
+        kicker_text,
+        language=language,
+        size=28,
+        bold=True,
         fill=(148, 163, 184, 255),
     )
 
-    # Headline & Summary region positioned cleanly in lower-mid frame
+    # Headline & Summary region positioned cleanly above subtitle safe area (bottom ~280px)
     is_tall = height >= 1900
-    headline_top = int(height * (0.48 if is_tall else 0.30))
-    headline_max_h = int(height * 0.25)
-    h_font, h_lines, h_step = _fit_text_block(
-        draw, headline, language, max_text_w, headline_max_h, start_size=64 if width >= 1080 else 54, min_size=36, bold=True
+    headline_top = int(height * (0.34 if is_tall else 0.28))
+    headline_max_h = int(height * (0.24 if is_tall else 0.27))
+    h_start = 68 if is_tall else 64
+    h_size, h_lines, h_step = _fit_text_block(
+        draw, headline, language, max_text_w, headline_max_h, start_size=h_start, min_size=36, bold=True, line_spacing=1.28
     )
     y = headline_top
     for line in h_lines:
-        draw.text((margin, y), line, font=h_font, fill=(248, 250, 252, 255))
+        _draw_text(
+            base,
+            draw,
+            (margin, y),
+            line,
+            language=language,
+            size=h_size,
+            bold=True,
+            fill=(248, 250, 252, 255),
+        )
         y += h_step
 
-    y += 28
-    summary_max_h = max(140, height - y - 190)
-    s_font, s_lines, s_step = _fit_text_block(
-        draw, summary, language, max_text_w, summary_max_h, start_size=34, min_size=24, bold=False, line_spacing=1.35
+    y += 32
+    bottom_safe = 360 if is_tall else 190
+    summary_max_h = max(160, height - y - bottom_safe)
+    s_size, s_lines, s_step = _fit_text_block(
+        draw, summary, language, max_text_w, summary_max_h, start_size=36, min_size=24, bold=False, line_spacing=1.38
     )
     for line in s_lines:
-        draw.text((margin, y), line, font=s_font, fill=(203, 213, 225, 255))
+        _draw_text(
+            base,
+            draw,
+            (margin, y),
+            line,
+            language=language,
+            size=s_size,
+            bold=False,
+            fill=(203, 213, 225, 255),
+        )
         y += s_step
 
     # Footer attribution bar
     footer_y = height - 128
     draw.line([(margin, footer_y - 24), (width - margin, footer_y - 24)], fill=(148, 163, 184, 90), width=2)
-    meta_font = load_unicode_font(language, 24, bold=False)
-    label_suffix = " (Illustrative visual)" if is_illustrative else ""
-    draw.text((margin, footer_y), f"Source: {source_label}{label_suffix}", font=meta_font, fill=(148, 163, 184, 255))
-    brand_font = load_unicode_font("en", 26, bold=True)
-    bbox = draw.textbbox((0, 0), brand_name, font=brand_font)
-    draw.text((width - margin - (bbox[2] - bbox[0]), footer_y), brand_name, font=brand_font, fill=accent_rgb + (255,))
+    label_suffix = " (Editorial card)" if is_illustrative else ""
+    _draw_text(
+        base,
+        draw,
+        (margin, footer_y),
+        f"Source: {source_label}{label_suffix}",
+        language=language,
+        size=24,
+        bold=False,
+        fill=(148, 163, 184, 255),
+    )
+    bw = _measure_text_width(draw, brand_name, "en", 26, True)
+    _draw_text(
+        base,
+        draw,
+        (int(width - margin - bw), footer_y),
+        brand_name,
+        language="en",
+        size=26,
+        bold=True,
+        fill=accent_rgb + (255,),
+    )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     base.convert("RGB").save(output_path, format="PNG", optimize=True)

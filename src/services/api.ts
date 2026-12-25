@@ -305,12 +305,20 @@ export const newspilotApi = {
   },
   videos: {
     list: () => apiClient.get('/videos/'),
+    detail: (id: string) => apiClient.get(`/videos/${id}/`),
+    remove: (id: string) => apiClient.delete(`/videos/${id}/`),
     voices: () => apiClient.get('/videos/voices/'),
     voicePreview: (payload: { text: string; voice_id: string }) => apiClient.post('/videos/voice-preview/', payload),
-    generate: (payload: Record<string, unknown>) => apiClient.post('/videos/generate/', payload),
+    generate: (payload: Record<string, unknown>) => apiClient.post('/videos/generate/', payload, { timeout: 30000 }),
     update: (id: string, payload: Record<string, unknown>) => apiClient.patch(`/videos/${id}/`, payload),
+    createScene: (payload: Record<string, unknown>) => apiClient.post('/videos/scenes/', payload),
     updateScene: (sceneId: string, payload: Record<string, unknown>) => apiClient.patch(`/videos/scenes/${sceneId}/`, payload),
-    render: (id: string) => apiClient.post(`/videos/${id}/render/`),
+    deleteScene: (sceneId: string) => apiClient.delete(`/videos/scenes/${sceneId}/`),
+    generateSubtitles: (id: string) => apiClient.post(`/videos/${id}/generate-subtitles/`),
+    render: (id: string, payload: { dry_run?: boolean } = { dry_run: true }) =>
+      apiClient.post(`/videos/${id}/render/`, { dry_run: payload.dry_run ?? true, schedule: false }),
+    retry: (id: string, payload: { dry_run?: boolean } = { dry_run: true }) =>
+      apiClient.post(`/videos/${id}/retry/`, { dry_run: payload.dry_run ?? true, schedule: false }),
     status: (id: string) => apiClient.get(`/videos/${id}/status/`),
   },
   instagram: {

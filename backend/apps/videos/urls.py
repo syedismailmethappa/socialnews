@@ -9,9 +9,226 @@ from rest_framework.routers import DefaultRouter
 from rest_framework.views import APIView
 from apps.ai_agents.services import generate_video_script
 from apps.automation.models import AutomationJob
-from apps.news.models import NewsArticle
+from apps.news.models import NewsArticle, NewsSummary
 from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, WorkspaceScopedQuerySetMixin
 from .models import VideoProject, VideoScene, VoiceConfiguration
+
+DEFAULT_EDGE_VOICE_PRESETS = [
+    {"name": "Neerja — English Female (Edge TTS)", "language": "en", "voice_id": "en-IN-NeerjaNeural", "gender": "female"},
+    {"name": "Prabhat — English Male (Edge TTS)", "language": "en", "voice_id": "en-IN-PrabhatNeural", "gender": "male"},
+    {"name": "Pallavi — Tamil Female (Edge TTS)", "language": "ta", "voice_id": "ta-IN-PallaviNeural", "gender": "female"},
+    {"name": "Valluvar — Tamil Male (Edge TTS)", "language": "ta", "voice_id": "ta-IN-ValluvarNeural", "gender": "male"},
+    {"name": "Swara — Hindi Female (Edge TTS)", "language": "hi", "voice_id": "hi-IN-SwaraNeural", "gender": "female"},
+    {"name": "Madhur — Hindi Male (Edge TTS)", "language": "hi", "voice_id": "hi-IN-MadhurNeural", "gender": "male"},
+]
+
+ALLOWED_LANGUAGES = {"en", "ta", "hi"}
+
+
+def _ensure_workspace_default_voices(workspace) -> None:
+    """Idempotently seed standard Edge TTS voice presets for a workspace."""
+    existing_ids = set(
+        VoiceConfiguration.objects.filter(workspace=workspace).values_list("voice_id", flat=True)
+    )
+    to_create = [
+        VoiceConfiguration(
+            workspace=workspace,
+            name=preset["name"],
+            provider="edge_tts",
+            language=preset["language"],
+            voice_id=preset["voice_id"],
+            gender=preset["gender"],
+            speed=1.0,
+            pitch="+0Hz",
+        )
+        for preset in DEFAULT_EDGE_VOICE_PRESETS
+        if preset["voice_id"] not in existing_ids
+    ]
+    if to_create:
+        VoiceConfiguration.objects.bulk_create(to_create)
+
+
+def _find_latest_render_job(project: VideoProject) -> AutomationJob | None:
+    """SQLite- and PostgreSQL-safe lookup for the latest render_video job targeting this project."""
+    pid = str(project.id)
+    jobs = (
+        AutomationJob.objects.filter(
+            workspace_id=project.workspace_id,
+            job_type=AutomationJob.JobType.RENDER_VIDEO,
+        )
+        .order_by("-created_at")[:50]
+    )
+    for job in jobs:
+        if str((job.payload or {}).get("video_project_id") or "") == pid:
+            return job
+    return None
+
+
+def _find_active_render_job(project: VideoProject) -> AutomationJob | None:
+    """Return an active queued/leased render_video job for this project if one exists."""
+    pid = str(project.id)
+    jobs = (
+        AutomationJob.objects.filter(
+            workspace_id=project.workspace_id,
+            job_type=AutomationJob.JobType.RENDER_VIDEO,
+            status__in=[AutomationJob.Status.QUEUED, AutomationJob.Status.LEASED],
+        )
+        .order_by("-created_at")[:50]
+    )
+    for job in jobs:
+        if str((job.payload or {}).get("video_project_id") or "") == pid:
+            return job
+    return None
+
+
+def _serialize_job(job: AutomationJob | None) -> dict | None:
+    if not job:
+        return None
+    return {
+        "id": str(job.id),
+        "status": job.status,
+        "attempts": job.attempts,
+        "max_attempts": job.max_attempts,
+        "last_error": job.last_error,
+        "dry_run": bool((job.payload or {}).get("dry_run", True)),
+        "schedule": bool((job.payload or {}).get("schedule", False)),
+        "created_at": job.created_at.isoformat() if job.created_at else None,
+        "updated_at": job.updated_at.isoformat() if job.updated_at else None,
+    }
+
+
+def _validate_articles_for_reel(articles: list[NewsArticle]) -> str | None:
+    """Enforce editorial approval and sensitive-story safety checks before Reel creation or render."""
+    for art in articles:
+        if art.editorial_status == NewsArticle.EditorialStatus.REJECTED:
+            return f"Article '{art.title[:80]}' is rejected and cannot be used to generate a Reel."
+        if art.is_sensitive and art.editorial_status != NewsArticle.EditorialStatus.APPROVED:
+            return (
+                f"Sensitive article '{art.title[:80]}' requires explicit editorial approval "
+                "before generating or rendering a Reel."
+            )
+        if art.editorial_status != NewsArticle.EditorialStatus.APPROVED:
+            return (
+                f"Article '{art.title[:80]}' is not approved yet. "
+                "Approve it in Editorial Newsroom before generating a Reel."
+            )
+    return None
+
+
+def _build_deterministic_scenes(articles: list[NewsArticle], language: str, target_seconds: int) -> dict:
+    """
+    Build a strictly factual Reel script directly from saved article headlines,
+    summaries, key facts, and publisher attribution without inventing claims.
+    Used only when GEMINI_API_KEY is absent or Gemini fails/is rate-limited.
+    """
+    lang = language if language in ALLOWED_LANGUAGES else "en"
+    summaries = {
+        s.article_id: s
+        for s in NewsSummary.objects.filter(article_id__in=[a.id for a in articles], language=lang)
+    }
+    labels = {
+        "en": {"hook": "Verified News Update", "facts": "Key Facts", "closing": "Verified via"},
+        "ta": {"hook": "சரிபார்க்கப்பட்ட செய்தி", "facts": "முக்கிய விவரங்கள்", "closing": "ஆதாரம்"},
+        "hi": {"hook": "सत्यापित समाचार अपडेट", "facts": "मुख्य बिंदु", "closing": "स्रोत"},
+    }[lang]
+
+    scenes: list[dict] = []
+    narration_parts: list[str] = []
+    primary = articles[0]
+    primary_summary = summaries.get(primary.id)
+    primary_headline = (primary_summary.headline if primary_summary and primary_summary.headline else primary.title).strip()
+    opening_hook = primary_headline[:180]
+
+    for art in articles[:6]:
+        s = summaries.get(art.id)
+        headline = (s.headline if s and s.headline else art.title).strip()[:200]
+        summary_text = (s.summary if s and s.summary else art.excerpt or art.title).strip()
+        key_facts = [str(f).strip() for f in (s.key_facts if s and isinstance(s.key_facts, list) else []) if str(f).strip()]
+        credit = (art.publisher_name or "Verified Source")[:180]
+
+        if len(articles) == 1:
+            # Split single article into crisp 3-scene vertical Reel: Headline -> Summary/Facts -> Attribution
+            hook_narr = f"{headline}."
+            scenes.append({
+                "headline": headline,
+                "on_screen_text": f"{labels['hook']} · {art.category.replace('_', ' ').title()}",
+                "narration_text": hook_narr,
+                "visual_instruction": "Vertical headline plate with category accent and subtle slow zoom",
+                "duration_seconds": max(4.0, round(target_seconds * 0.28, 1)),
+                "source_credit": credit,
+            })
+            narration_parts.append(hook_narr)
+
+            detail_text = summary_text[:360] if summary_text else headline
+            if key_facts:
+                on_screen_detail = " • ".join(key_facts[:2])[:260]
+            else:
+                on_screen_detail = summary_text[:220]
+            scenes.append({
+                "headline": labels["facts"],
+                "on_screen_text": on_screen_detail,
+                "narration_text": detail_text,
+                "visual_instruction": "Vertical editorial summary plate with crisp wrapped Unicode text",
+                "duration_seconds": max(6.0, round(target_seconds * 0.48, 1)),
+                "source_credit": credit,
+            })
+            narration_parts.append(detail_text)
+
+            closing_narr = (
+                f"{labels['closing']} {credit}."
+                + (f" {key_facts[0]}" if key_facts and len(key_facts) > 2 else "")
+            ).strip()
+            scenes.append({
+                "headline": f"{labels['closing']} {credit}",
+                "on_screen_text": f"{art.category.replace('_', ' ').title()} · {credit}",
+                "narration_text": closing_narr,
+                "visual_instruction": "Branded attribution closing card with source credit",
+                "duration_seconds": max(4.0, round(target_seconds * 0.24, 1)),
+                "source_credit": credit,
+            })
+            narration_parts.append(closing_narr)
+        else:
+            per_dur = max(4.0, round(target_seconds / max(1, len(articles[:6])), 1))
+            narr = f"{headline}. {summary_text[:180]}".strip()
+            scenes.append({
+                "headline": headline,
+                "on_screen_text": summary_text[:180],
+                "narration_text": narr,
+                "visual_instruction": "Vertical multi-headline bulletin plate with slow zoom",
+                "duration_seconds": per_dur,
+                "source_credit": credit,
+            })
+            narration_parts.append(narr)
+
+    return {
+        "opening_hook": opening_hook,
+        "narration_script": " ".join(part for part in narration_parts if part).strip(),
+        "scenes": scenes,
+    }
+
+
+def _format_srt_timestamp(seconds: float) -> str:
+    ms_total = max(0, int(round(seconds * 1000)))
+    hours, rem = divmod(ms_total, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, ms = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
+
+
+def _build_draft_srt(narration_text: str, duration_seconds: float, words_per_cue: int = 8) -> str:
+    words = [w for w in narration_text.split() if w.strip()]
+    if not words:
+        return ""
+    chunks = [" ".join(words[i:i + words_per_cue]) for i in range(0, len(words), words_per_cue)]
+    total_chars = max(1, sum(len(c) for c in chunks))
+    cursor = 0.0
+    lines: list[str] = []
+    for idx, chunk in enumerate(chunks, start=1):
+        share = (len(chunk) / total_chars) * max(1.0, duration_seconds)
+        end = min(max(1.0, duration_seconds), cursor + max(0.8, share))
+        lines.append(f"{idx}\n{_format_srt_timestamp(cursor)} --> {_format_srt_timestamp(end)}\n{chunk}\n")
+        cursor = end
+    return "\n".join(lines)
 
 
 class VideoSceneSerializer(serializers.ModelSerializer):
@@ -24,11 +241,20 @@ class VideoProjectSerializer(serializers.ModelSerializer):
     scenes = VideoSceneSerializer(many=True, read_only=True)
     output_media_url = serializers.CharField(source="output_media.url", read_only=True, default="")
     voice_name = serializers.CharField(source="voice_config.name", read_only=True, default="")
+    voice_id = serializers.CharField(source="voice_config.voice_id", read_only=True, default="")
+    source_article_ids = serializers.SerializerMethodField()
+    active_job = serializers.SerializerMethodField()
 
     class Meta:
         model = VideoProject
         fields = "__all__"
         extra_kwargs = {"workspace": {"required": False}}
+
+    def get_source_article_ids(self, obj: VideoProject) -> list[str]:
+        return [str(aid) for aid in obj.source_articles.values_list("id", flat=True)]
+
+    def get_active_job(self, obj: VideoProject) -> dict | None:
+        return _serialize_job(_find_latest_render_job(obj))
 
 
 class VoiceConfigurationSerializer(serializers.ModelSerializer):
@@ -44,6 +270,15 @@ class VoiceConfigurationViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelView
 
     def get_queryset(self):
         return self.filter_by_workspace(VoiceConfiguration.objects.all()).order_by("language", "name")
+
+    def list(self, request, *args, **kwargs):
+        workspace = self.resolve_workspace(require_write_role=False)
+        _ensure_workspace_default_voices(workspace)
+        return super().list(request, *args, **kwargs)
+
+    def perform_create(self, serializer):
+        workspace = self.resolve_workspace(require_write_role=True)
+        serializer.save(workspace=workspace)
 
 
 class VideoSceneAccessPermission(permissions.BasePermission):
@@ -90,7 +325,7 @@ class VoicePreviewView(APIView):
             "preview_text": text,
             "notice": (
                 "Edge TTS is configured for development/testing preview only. "
-                "Run voice synthesis via local worker or GitHub Actions runner."
+                "Real voice synthesis and MP4 encoding run via workers/video_worker.py."
             ),
         })
 
@@ -101,21 +336,108 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
 
     def get_queryset(self):
         return self.filter_by_workspace(
-            VideoProject.objects.select_related("output_media", "voice_config").prefetch_related("scenes")
+            VideoProject.objects.select_related("output_media", "voice_config").prefetch_related(
+                "scenes", "source_articles"
+            )
         ).order_by("-created_at")
 
+    def perform_create(self, serializer):
+        workspace = self.resolve_workspace(require_write_role=True)
+        serializer.save(workspace=workspace)
+
     def perform_update(self, serializer):
+        voice_config = serializer.validated_data.get("voice_config")
+        if voice_config and voice_config.workspace_id != serializer.instance.workspace_id:
+            raise serializers.ValidationError({"voice_config": "Selected voice does not belong to this workspace."})
         serializer.save(workspace=serializer.instance.workspace)
+
+    def _enqueue_render(self, project: VideoProject, *, dry_run: bool = True) -> Response:
+        scenes = list(project.scenes.order_by("order_index"))
+        if not scenes:
+            return Response(
+                {"detail": "Add at least one scene before rendering a video."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        narration = (project.narration_script or "").strip()
+        if not narration:
+            narration = " ".join((s.narration_text or "").strip() for s in scenes if (s.narration_text or "").strip()).strip()
+            if not narration:
+                return Response(
+                    {"detail": "Narration script is empty. Enter narration text before rendering."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            project.narration_script = narration
+            project.save(update_fields=["narration_script", "updated_at"])
+
+        linked_articles = list(project.source_articles.all())
+        if linked_articles:
+            safety_error = _validate_articles_for_reel(linked_articles)
+            if safety_error:
+                return Response({"detail": safety_error}, status=status.HTTP_409_CONFLICT)
+
+        existing = _find_active_render_job(project)
+        if existing:
+            return Response(
+                {
+                    "detail": "A video render job is already queued or running for this project.",
+                    "already_queued": True,
+                    "job_id": str(existing.id),
+                    "job_status": existing.status,
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        job = AutomationJob.objects.create(
+            workspace=project.workspace,
+            job_type=AutomationJob.JobType.RENDER_VIDEO,
+            status=AutomationJob.Status.QUEUED,
+            payload={
+                "video_project_id": str(project.id),
+                "article_ids": [str(a.id) for a in linked_articles],
+                "language": project.language,
+                "dry_run": bool(dry_run),
+                "schedule": False,
+            },
+            idempotency_key=f"render-video-{project.id}-{uuid.uuid4().hex[:8]}",
+            run_after=timezone.now(),
+        )
+        project.status = VideoProject.Status.QUEUED
+        project.progress_percent = 0
+        project.error_message = ""
+        project.save(update_fields=["status", "progress_percent", "error_message", "updated_at"])
+        return Response(
+            {
+                "queued": True,
+                "job_id": str(job.id),
+                "project_status": project.status,
+                "progress_percent": project.progress_percent,
+                "dry_run": bool(dry_run),
+                "schedule": False,
+                "job": _serialize_job(job),
+            },
+            status=status.HTTP_202_ACCEPTED,
+        )
 
     @action(detail=False, methods=["post"])
     def generate(self, request):
         workspace = self.resolve_workspace(require_write_role=True)
-        article_ids = request.data.get("article_ids", [])
-        language = request.data.get("language", "en")
-        target_seconds = min(
-            int(request.data.get("target_duration_seconds", 30)),
-            settings.MAX_VIDEO_DURATION_SECONDS,
-        )
+        _ensure_workspace_default_voices(workspace)
+
+        article_ids = request.data.get("article_ids") or []
+        if not isinstance(article_ids, list) or not article_ids:
+            return Response({"detail": "Select at least one approved article."}, status=status.HTTP_400_BAD_REQUEST)
+
+        language = str(request.data.get("language") or "en").strip().lower()
+        if language not in ALLOWED_LANGUAGES:
+            return Response({"detail": "Language must be 'en', 'ta', or 'hi'."}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            raw_target = int(request.data.get("target_duration_seconds", 30))
+        except (TypeError, ValueError):
+            raw_target = 30
+        target_seconds = max(10, min(raw_target, settings.MAX_VIDEO_DURATION_SECONDS))
+
         today_count = VideoProject.objects.filter(
             workspace=workspace,
             created_at__date=timezone.now().date(),
@@ -125,57 +447,157 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                 {"detail": f"Daily free-tier video limit reached ({settings.MAX_VIDEOS_DAILY}/day)."},
                 status=status.HTTP_429_TOO_MANY_REQUESTS,
             )
+
         articles = list(NewsArticle.objects.filter(id__in=article_ids, workspace=workspace))
         if not articles:
-            return Response({"detail": "Select at least one approved article."}, status=status.HTTP_400_BAD_REQUEST)
-        script = generate_video_script(workspace, articles, language=language, target_seconds=target_seconds)
+            return Response(
+                {"detail": "No matching articles found in the active workspace."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        safety_error = _validate_articles_for_reel(articles)
+        if safety_error:
+            return Response({"detail": safety_error}, status=status.HTTP_409_CONFLICT)
+
+        voice_config = None
+        voice_config_id = request.data.get("voice_config")
+        if voice_config_id:
+            voice_config = VoiceConfiguration.objects.filter(id=voice_config_id, workspace=workspace).first()
+            if not voice_config:
+                return Response(
+                    {"detail": "Selected voice configuration not found in this workspace."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        else:
+            voice_id = str(request.data.get("voice_id") or "").strip()
+            if voice_id:
+                voice_config = VoiceConfiguration.objects.filter(workspace=workspace, voice_id=voice_id).first()
+            if not voice_config:
+                voice_config = VoiceConfiguration.objects.filter(workspace=workspace, language=language).first()
+
+        script_source = "gemini"
+        script_notice = ""
+        scenes_payload: list[dict] = []
+        opening_hook = ""
+        narration_script = ""
+
+        if getattr(settings, "GEMINI_API_KEY", "").strip():
+            try:
+                script = generate_video_script(workspace, articles, language=language, target_seconds=target_seconds)
+                opening_hook = script.opening_hook
+                narration_script = script.narration_script
+                scenes_payload = [
+                    {
+                        "headline": s.headline,
+                        "on_screen_text": s.on_screen_text,
+                        "narration_text": s.narration_text,
+                        "visual_instruction": s.visual_instruction,
+                        "duration_seconds": s.duration_seconds,
+                        "source_credit": s.source_credit or articles[0].publisher_name,
+                    }
+                    for s in script.scenes
+                ]
+            except Exception as exc:
+                script_source = "editorial_deterministic"
+                script_notice = f"Gemini script generation unavailable ({str(exc)[:140]}); built factual scenes from saved article summary."
+                built = _build_deterministic_scenes(articles, language=language, target_seconds=target_seconds)
+                opening_hook = built["opening_hook"]
+                narration_script = built["narration_script"]
+                scenes_payload = built["scenes"]
+        else:
+            script_source = "editorial_deterministic"
+            script_notice = "GEMINI_API_KEY is not configured; built factual scenes directly from the saved article headline, summary, and key facts."
+            built = _build_deterministic_scenes(articles, language=language, target_seconds=target_seconds)
+            opening_hook = built["opening_hook"]
+            narration_script = built["narration_script"]
+            scenes_payload = built["scenes"]
+
+        title = str(request.data.get("title") or articles[0].title).strip()[:200]
+        video_type = str(request.data.get("video_type") or "single").strip()
+        allowed_types = {"single", "top_10_recap", "morning_bulletin", "evening_bulletin", "breaking", "custom"}
+        if video_type not in allowed_types:
+            video_type = "single"
+
+        draft_srt = _build_draft_srt(narration_script, float(target_seconds))
         project = VideoProject.objects.create(
             workspace=workspace,
-            title=request.data.get("title") or articles[0].title[:180],
-            video_type=request.data.get("video_type", "single"),
+            title=title,
+            video_type=video_type,
             language=language,
             target_duration_seconds=target_seconds,
-            opening_hook=script.opening_hook,
-            narration_script=script.narration_script,
+            aspect_ratio="9:16",
+            fps=30,
+            voice_config=voice_config,
+            opening_hook=opening_hook,
+            narration_script=narration_script,
+            subtitles_srt=draft_srt,
             status=VideoProject.Status.QUEUED,
+            progress_percent=0,
         )
         project.source_articles.set(articles)
-        for idx, s in enumerate(script.scenes, start=1):
+        for idx, s in enumerate(scenes_payload, start=1):
             VideoScene.objects.create(
                 project=project,
                 order_index=idx,
-                headline=s.headline,
-                on_screen_text=s.on_screen_text,
-                narration_text=s.narration_text,
-                visual_instruction=s.visual_instruction,
-                duration_seconds=s.duration_seconds,
-                source_credit=s.source_credit,
+                headline=str(s.get("headline") or articles[0].title)[:200],
+                on_screen_text=str(s.get("on_screen_text") or ""),
+                narration_text=str(s.get("narration_text") or ""),
+                visual_instruction=str(s.get("visual_instruction") or "")[:255],
+                duration_seconds=float(s.get("duration_seconds") or 5.0),
+                source_credit=str(s.get("source_credit") or articles[0].publisher_name)[:180],
             )
-        return Response(VideoProjectSerializer(project).data, status=status.HTTP_201_CREATED)
+
+        data = VideoProjectSerializer(project).data
+        data["script_source"] = script_source
+        if script_notice:
+            data["script_notice"] = script_notice
+        return Response(data, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=["post"])
     def render(self, request, pk=None):
         project = self.get_object()
-        job = AutomationJob.objects.create(
-            workspace=project.workspace,
-            job_type=AutomationJob.JobType.RENDER_VIDEO,
-            payload={"video_project_id": str(project.id)},
-            idempotency_key=f"render-video-{project.id}-{uuid.uuid4().hex[:8]}",
-            run_after=timezone.now(),
-        )
-        project.status = VideoProject.Status.QUEUED
-        project.save(update_fields=["status", "updated_at"])
-        return Response({"queued": True, "job_id": str(job.id), "project_status": project.status})
+        dry_run = bool(request.data.get("dry_run", True))
+        return self._enqueue_render(project, dry_run=dry_run)
+
+    @action(detail=True, methods=["post"])
+    def retry(self, request, pk=None):
+        project = self.get_object()
+        dry_run = bool(request.data.get("dry_run", True))
+        return self._enqueue_render(project, dry_run=dry_run)
+
+    @action(detail=True, methods=["post"], url_path="generate-subtitles")
+    def generate_subtitles(self, request, pk=None):
+        project = self.get_object()
+        script = (project.narration_script or "").strip()
+        if not script:
+            script = " ".join(s.narration_text for s in project.scenes.order_by("order_index")).strip()
+        if not script:
+            return Response({"detail": "Narration script is empty."}, status=status.HTTP_400_BAD_REQUEST)
+        duration = float(project.actual_duration_seconds or project.target_duration_seconds or 30)
+        srt_text = _build_draft_srt(script, duration)
+        project.subtitles_srt = srt_text
+        project.save(update_fields=["subtitles_srt", "updated_at"])
+        return Response({
+            "subtitles_srt": srt_text,
+            "alignment_method": "proportional_draft_estimate",
+            "duration_seconds": duration,
+        })
 
     @action(detail=True, methods=["get"])
     def status(self, request, pk=None):
         project = self.get_object()
+        latest_job = _find_latest_render_job(project)
         return Response({
             "id": str(project.id),
             "status": project.status,
             "progress_percent": project.progress_percent,
             "error_message": project.error_message,
+            "output_media_url": project.output_media.url if project.output_media else "",
+            "actual_duration_seconds": project.actual_duration_seconds,
+            "subtitles_srt": project.subtitles_srt,
             "ffprobe_report": project.ffprobe_report,
+            "active_job": _serialize_job(latest_job),
+            "updated_at": project.updated_at.isoformat() if project.updated_at else None,
         })
 
 
@@ -187,4 +609,3 @@ urlpatterns = [
     path("voice-preview/", VoicePreviewView.as_view(), name="voice-preview"),
     path("", include(router.urls)),
 ]
-

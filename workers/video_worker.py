@@ -257,7 +257,7 @@ def _render_scene_clip(
 def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
     job_id = job["id"]
     payload = job.get("payload") or {}
-    dry_run = bool(payload.get("dry_run", False))
+    dry_run = bool(payload.get("dry_run", True))
 
     client.heartbeat(job_id, progress_percent=5, status_label="preparing_assets")
     _require_cloudinary_config()
@@ -292,7 +292,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
     else:
         if not articles:
             raise VideoWorkerError("No approved/selected articles or scenes available for video generation.")
-        client.heartbeat(job_id, progress_percent=12, status_label="generating_script")
+        client.heartbeat(job_id, progress_percent=12, status_label="preparing_assets")
         full_script, scenes = _generate_scenes_with_gemini(articles, language)
 
     if not full_script or not scenes:
@@ -386,11 +386,19 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             "concat_scenes",
         )
 
-        # Combine video + narration + optional low-volume BGM + burned-in SRT subtitles
+        # Combine video + narration + optional low-volume BGM + burned-in SRT subtitles using bundled Noto fonts
         final_mp4 = work_dir / f"newspilot_reel_{job_id}.mp4"
+        bundled_fonts_dir = Path(__file__).resolve().parents[1] / "backend" / "assets" / "fonts"
+        sub_font_name = {
+            "ta": "Noto Sans Tamil",
+            "hi": "Noto Sans Devanagari",
+            "en": "Noto Sans",
+        }.get(language, "Noto Sans")
+        fontsdir_opt = f":fontsdir='{_escape_ffmpeg_sub_path(bundled_fonts_dir)}'" if bundled_fonts_dir.exists() else ""
         sub_filter = (
-            f"subtitles='{_escape_ffmpeg_sub_path(srt_path)}':"
-            f"force_style='Alignment=2,MarginV=210,FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00090D16,BorderStyle=1,Outline=2'"
+            f"subtitles='{_escape_ffmpeg_sub_path(srt_path)}'{fontsdir_opt}:"
+            f"force_style='FontName={sub_font_name},Alignment=2,MarginV=210,FontSize=20,"
+            f"PrimaryColour=&H00FFFFFF,OutlineColour=&H00090D16,BorderStyle=1,Outline=2'"
         )
         if bgm_path and bgm_path.exists():
             _run_ffmpeg(
@@ -438,6 +446,13 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
         _verify_public_video_url(upload["secure_url"])
 
         # Register MediaAsset and create Instagram Reel draft (scheduled only if authorized and not dry-run)
+        source_credits = ", ".join(sorted({s.get("source_credit", "") for s in scenes if s.get("source_credit")}))
+        primary_article_id = articles[0]["id"] if articles and articles[0].get("id") else ""
+        attribution_parts = [p for p in [source_credits, f"Lang: {language.upper()}"] if p]
+        if primary_article_id:
+            attribution_parts.append(f"Article: {primary_article_id}")
+        media_attribution = " | ".join(attribution_parts)[:250]
+
         media_rec = client.register_media_asset(
             job_id,
             {
@@ -453,7 +468,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 "duration_seconds": ffprobe_report["duration"],
                 "is_ai_generated": True,
                 "license_name": f"Rendered video / TTS: {tts_result.provider_name}",
-                "attribution_text": ", ".join({s.get("source_credit", "") for s in scenes if s.get("source_credit")})[:250],
+                "attribution_text": media_attribution,
             },
         )
 
@@ -471,11 +486,11 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 "language": language,
                 "caption": reel_caption,
                 "hashtags": default_tags,
-                "source_attribution": ", ".join({s.get("source_credit", "") for s in scenes if s.get("source_credit")})[:250],
+                "source_attribution": source_credits[:250],
                 "article_ids": [a["id"] for a in articles if a.get("id")],
                 "media_asset_ids": [media_rec["id"]],
                 "dry_run": dry_run,
-                "schedule": bool(payload.get("schedule", not dry_run)),
+                "schedule": bool(payload.get("schedule", False)) and not dry_run,
                 "subtitles_srt": srt_text,
                 "actual_duration_seconds": ffprobe_report["duration"],
                 "ffprobe_report": ffprobe_report,
