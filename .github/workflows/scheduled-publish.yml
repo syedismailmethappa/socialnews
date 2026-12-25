@@ -1,0 +1,35 @@
+name: Scheduled Instagram Publishing
+
+on:
+  schedule:
+    # Every 15 minutes — note GitHub Actions cron may experience slight delays on free tier
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Verify queue without submitting live posts to Instagram Graph API"
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: newspilot-scheduled-publish
+  cancel-in-progress: false
+
+jobs:
+  publish-due-posts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install worker dependencies
+        run: pip install --no-cache-dir -r workers/requirements.txt
+      - name: Run publishing worker
+        env:
+          BACKEND_API_URL: ${{ secrets.BACKEND_API_URL }}
+          WORKER_SERVICE_TOKEN: ${{ secrets.WORKER_SERVICE_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: python workers/publishing_worker.py

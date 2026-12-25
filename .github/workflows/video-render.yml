@@ -1,0 +1,53 @@
+name: Video Rendering Worker
+
+on:
+  schedule:
+    # 6:45 AM IST = 01:15 UTC | 7:45 PM IST = 14:15 UTC
+    - cron: "15 1 * * *"
+    - cron: "15 14 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Render, validate, and upload Reel draft without live Instagram scheduling"
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: newspilot-video-render
+  cancel-in-progress: false
+
+jobs:
+  render-videos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install FFmpeg, HarfBuzz/FriBidi, and multilingual fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg libharfbuzz0b libfribidi0 fonts-noto-core fonts-noto-extra fonts-dejavu-core
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
+      - name: Install worker dependencies
+        run: pip install --no-cache-dir -r workers/requirements.txt
+      - name: Run video rendering worker
+        env:
+          BACKEND_API_URL: ${{ secrets.BACKEND_API_URL }}
+          WORKER_SERVICE_TOKEN: ${{ secrets.WORKER_SERVICE_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
+          CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+          CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+          CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+          TTS_PROVIDER: ${{ secrets.TTS_PROVIDER || 'edge_tts' }}
+          GOOGLE_TTS_CREDENTIALS_JSON: ${{ secrets.GOOGLE_TTS_CREDENTIALS_JSON }}
+          LICENSED_BGM_URL: ${{ secrets.LICENSED_BGM_URL }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: python workers/video_worker.py
+      - name: Clean temporary render files
+        if: always()
+        run: rm -rf /tmp/newspilot_vid_* /tmp/newspilot_render_*

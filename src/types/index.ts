@@ -1,0 +1,194 @@
+export type LanguageCode = 'en' | 'ta' | 'hi';
+
+export type VerificationStatus =
+  | 'unverified'
+  | 'single_source'
+  | 'multiple_sources'
+  | 'conflicting_reports'
+  | 'needs_human_review'
+  | 'approved';
+
+export type EditorialStatus = 'pending' | 'approved' | 'rejected' | 'flagged';
+
+export type AutomationMode = 'manual' | 'approval' | 'automatic';
+
+export type PostType = 'image' | 'carousel' | 'reel' | 'story';
+
+export type PostStatus =
+  | 'draft'
+  | 'awaiting_review'
+  | 'approved'
+  | 'scheduled'
+  | 'processing'
+  | 'published'
+  | 'failed'
+  | 'cancelled';
+
+export interface Workspace {
+  id: string;
+  name: string;
+  timezone: string;
+  automationMode: AutomationMode;
+  automationPaused: boolean;
+  dailyNewsLimit: number;
+  region: string;
+  role: 'owner' | 'admin' | 'editor' | 'viewer';
+}
+
+export interface BrandKit {
+  brandName: string;
+  instagramUsername: string;
+  primaryColor: string;
+  secondaryColor: string;
+  accentColor: string;
+  backgroundColor: string;
+  headlineFont: string;
+  bodyFont: string;
+  defaultHashtags: string[];
+  introAnimation: string;
+  outroAnimation: string;
+}
+
+export interface NewsSource {
+  id: string;
+  name: string;
+  type: 'rss' | 'official' | 'news_api' | 'gnews';
+  url: string;
+  category: string;
+  region: string;
+  language: LanguageCode;
+  reliabilityTier: 1 | 2 | 3;
+  enabled: boolean;
+  lastFetchedAt: string;
+  lastError?: string;
+  articlesCollected: number;
+  licenseNote: string;
+}
+
+export interface NewsSummary {
+  language: LanguageCode;
+  headline: string;
+  summary: string;
+  keyFacts: string[];
+  caption: string;
+  hashtags: string[];
+}
+
+export interface NewsArticle {
+  id: string;
+  title: string;
+  excerpt: string;
+  publisher: string;
+  url: string;
+  corroboratingSources: { publisher: string; url: string; supports: boolean }[];
+  category: string;
+  region: string;
+  language: LanguageCode;
+  publishedAt: string;
+  imageUrl?: string;
+  imageLicense: string;
+  verificationStatus: VerificationStatus;
+  editorialStatus: EditorialStatus;
+  isDuplicate: boolean;
+  isSensitive: boolean;
+  sensitiveReasons?: string[];
+  rankScore: number;
+  inTopTen: boolean;
+  summaries: Record<LanguageCode, NewsSummary>;
+}
+
+export interface ContentTemplate {
+  id: string;
+  name: string;
+  category: string;
+  format: '1080x1080' | '1080x1350' | '1080x1920';
+  language: LanguageCode;
+  accentColor: string;
+  bgColor: string;
+  textColor: string;
+  kickerText: string;
+  headlineSample: string;
+  summarySample: string;
+  isSystemPreset: boolean;
+  version: number;
+}
+
+export interface VideoScene {
+  id: string;
+  order: number;
+  headline: string;
+  onScreenText: string;
+  narrationText: string;
+  durationSeconds: number;
+  transition: 'crossfade' | 'slide' | 'cut';
+  sourceCredit: string;
+}
+
+export interface VideoProject {
+  id: string;
+  title: string;
+  videoType: 'single' | 'top_10_recap' | 'morning_bulletin' | 'evening_bulletin' | 'breaking';
+  language: LanguageCode;
+  targetDurationSeconds: number;
+  voiceName: string;
+  status:
+    | 'queued'
+    | 'preparing_assets'
+    | 'generating_voice'
+    | 'generating_subtitles'
+    | 'rendering'
+    | 'validating'
+    | 'uploading'
+    | 'completed'
+    | 'failed'
+    | 'cancelled';
+  progressPercent: number;
+  scenes: VideoScene[];
+  openingHook: string;
+  createdAt: string;
+}
+
+export interface ScheduledPost {
+  id: string;
+  title: string;
+  postType: PostType;
+  language: LanguageCode;
+  status: PostStatus;
+  scheduledFor: string; // ISO UTC
+  accountHandle: string;
+  category: string;
+  caption: string;
+  hashtags: string[];
+  errorMessage?: string;
+}
+
+export interface MediaAsset {
+  id: string;
+  title: string;
+  assetType: 'image' | 'video' | 'audio' | 'logo' | 'carousel_slide';
+  url?: string;
+  dimensions: string;
+  fileSize: string;
+  duration?: string;
+  isAiGenerated: boolean;
+  license: string;
+  attribution: string;
+  createdAt: string;
+}
+
+export interface NotificationItem {
+  id: string;
+  title: string;
+  message: string;
+  severity: 'info' | 'warning' | 'error' | 'success';
+  isRead: boolean;
+  timestamp: string;
+}
+
+export interface DailyScheduleSlot {
+  id: string;
+  timeIst: string;
+  task: string;
+  enabled: boolean;
+  agent: string;
+}

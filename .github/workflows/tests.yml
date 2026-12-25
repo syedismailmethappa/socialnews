@@ -1,0 +1,58 @@
+name: Continuous Integration
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  frontend-ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: TypeScript type check
+        run: npx tsc --noEmit
+      - name: Build production bundle
+        run: npm run build
+
+  backend-ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install system fonts, shaping libs, and FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg libharfbuzz0b libfribidi0 fonts-noto-core fonts-noto-extra fonts-dejavu-core
+      - name: Install backend and worker dependencies
+        run: |
+          pip install --no-cache-dir -r backend/requirements.txt
+          pip install --no-cache-dir -r workers/requirements.txt
+      - name: Python syntax compilation check
+        run: python -m compileall -q backend workers
+      - name: Django system check
+        working-directory: backend
+        env:
+          DJANGO_SETTINGS_MODULE: config.settings.local
+        run: python manage.py check
+      - name: Generate and verify migrations on SQLite
+        working-directory: backend
+        env:
+          DJANGO_SETTINGS_MODULE: config.settings.local
+        run: |
+          python manage.py makemigrations --noinput
+          python manage.py migrate --noinput
+      - name: Run pytest suite
+        working-directory: backend
+        env:
+          DJANGO_SETTINGS_MODULE: config.settings.local
+        run: pytest -v

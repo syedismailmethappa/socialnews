@@ -1,0 +1,73 @@
+"""
+Workflow validation and PostgreSQL transaction-locked job queue service.
+Uses SELECT ... FOR UPDATE SKIP LOCKED on PostgreSQL to prevent duplicate worker claims.
+"""
+from __future__ import annotations
+
+from datetime import timedelta
+from django.db import transaction
+from django.utils import timezone
+from apps.automation.models import AutomationJob
+
+
+def validate_workflow_dag(nodes: list[dict], edges: list[dict]) -> tuple[bool, str]:
+    """Verify workflow contains no cycles before saving or executing."""
+    node_ids = {n.get("id") for n in nodes if n.get("id")}
+    adjacency: dict[str, list[str]] = {nid: [] for nid in node_ids}
+    for edge in edges:
+        src = edge.get("source")
+        tgt = edge.get("target")
+        if src in adjacency and tgt in adjacency:
+            adjacency[src].append(tgt)
+
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def has_cycle(nid: str) -> bool:
+        if nid in visiting:
+            return True
+        if nid in visited:
+            return False
+        visiting.add(nid)
+        for nxt in adjacency.get(nid, []):
+            if has_cycle(nxt):
+                return True
+        visiting.remove(nid)
+        visited.add(nid)
+        return False
+
+    for nid in node_ids:
+        if has_cycle(nid):
+            return False, f"Cyclic dependency detected involving node '{nid}'."
+    return True, "Workflow graph is valid."
+
+
+def claim_next_job(worker_id: str, job_types: list[str] | None = None, lease_seconds: int = 300) -> AutomationJob | None:
+    """Atomically claim a due job or recover a stale leased job."""
+    now = timezone.now()
+    with transaction.atomic():
+        qs = AutomationJob.objects.select_for_update(skip_locked=True).filter(
+            status__in=[AutomationJob.Status.QUEUED, AutomationJob.Status.LEASED],
+            run_after__lte=now,
+        )
+        if job_types:
+            qs = qs.filter(job_type__in=job_types)
+        candidates = qs.order_by("priority", "run_after")
+        for job in candidates:
+            if job.status == AutomationJob.Status.LEASED and job.lease_expires_at and job.lease_expires_at > now:
+                continue
+            if job.attempts >= job.max_attempts:
+                job.status = AutomationJob.Status.FAILED
+                job.last_error = "Exceeded maximum retry attempts."
+                job.save(update_fields=["status", "last_error", "updated_at"])
+                continue
+            job.status = AutomationJob.Status.LEASED
+            job.worker_id = worker_id
+            job.attempts += 1
+            job.lease_expires_at = now + timedelta(seconds=lease_seconds)
+            job.heartbeat_at = now
+            job.save(
+                update_fields=["status", "worker_id", "attempts", "lease_expires_at", "heartbeat_at", "updated_at"]
+            )
+            return job
+    return None

@@ -1,0 +1,118 @@
+from django.urls import include, path
+from django.utils import timezone
+from rest_framework import permissions, serializers, status, viewsets
+from rest_framework.decorators import action
+from rest_framework.response import Response
+from rest_framework.routers import DefaultRouter
+from apps.ai_agents.services import (
+    collect_news_for_source,
+    rank_daily_headlines,
+    summarize_article_with_gemini,
+    verify_article,
+)
+from apps.sources.models import NewsSource
+from apps.workspaces.models import Workspace
+from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, WorkspaceScopedQuerySetMixin
+from .models import DailyNewsSelection, NewsArticle, NewsSummary, NewsVerification
+
+
+class NewsSummarySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = NewsSummary
+        fields = "__all__"
+
+
+class NewsVerificationSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = NewsVerification
+        fields = "__all__"
+
+
+class NewsArticleSerializer(serializers.ModelSerializer):
+    summaries = NewsSummarySerializer(many=True, read_only=True)
+    verification = NewsVerificationSerializer(read_only=True)
+
+    class Meta:
+        model = NewsArticle
+        fields = "__all__"
+        read_only_fields = ("id", "content_hash", "created_at", "updated_at")
+
+
+class NewsArticleViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
+    serializer_class = NewsArticleSerializer
+    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember, CanEditWorkspace]
+    filterset_fields = ("category", "language", "verification_status", "editorial_status", "is_duplicate", "is_sensitive")
+    search_fields = ("title", "excerpt", "publisher_name")
+    ordering_fields = ("published_at", "rank_score", "created_at")
+
+    def get_queryset(self):
+        return self.filter_by_workspace(
+            NewsArticle.objects.select_related("verification", "primary_source").prefetch_related("summaries")
+        ).order_by("-published_at")
+
+    @action(detail=False, methods=["post"])
+    def collect(self, request):
+        ws_id = request.headers.get("X-Workspace-Id") or request.data.get("workspace_id")
+        sources = NewsSource.objects.filter(workspace_id=ws_id, enabled=True)
+        totals = {"collected": 0, "duplicates": 0, "skipped_outdated": 0, "errors": 0}
+        for src in sources:
+            try:
+                stats = collect_news_for_source(src)
+                for k, v in stats.items():
+                    totals[k] += v
+            except Exception as exc:
+                src.last_error = str(exc)[:500]
+                src.save(update_fields=["last_error", "updated_at"])
+                totals["errors"] += 1
+        return Response({"status": "completed", "totals": totals})
+
+    @action(detail=False, methods=["get", "post"], url_path="top-headlines")
+    def top_headlines(self, request):
+        ws_id = request.headers.get("X-Workspace-Id") or request.query_params.get("workspace_id") or request.data.get("workspace_id")
+        workspace = Workspace.objects.filter(id=ws_id, members__user=request.user).first()
+        if not workspace:
+            return Response({"detail": "Workspace not found."}, status=status.HTTP_404_NOT_FOUND)
+        selected = rank_daily_headlines(workspace, limit=workspace.daily_news_limit)
+        today = timezone.now().date()
+        DailyNewsSelection.objects.filter(workspace=workspace, selection_date=today).delete()
+        for idx, art in enumerate(selected, start=1):
+            DailyNewsSelection.objects.create(workspace=workspace, selection_date=today, article=art, rank=idx)
+        return Response(NewsArticleSerializer(selected, many=True).data)
+
+    @action(detail=True, methods=["post"])
+    def verify(self, request, pk=None):
+        article = self.get_object()
+        verification = verify_article(article)
+        return Response(NewsVerificationSerializer(verification).data)
+
+    @action(detail=True, methods=["post"])
+    def summarize(self, request, pk=None):
+        article = self.get_object()
+        language = request.data.get("language", "en")
+        if language not in {"en", "ta", "hi"}:
+            return Response({"detail": "Language must be en, ta, or hi."}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            summary = summarize_article_with_gemini(article, language=language)
+            return Response(NewsSummarySerializer(summary).data)
+        except Exception as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+    @action(detail=True, methods=["post"])
+    def approve(self, request, pk=None):
+        article = self.get_object()
+        article.editorial_status = NewsArticle.EditorialStatus.APPROVED
+        article.verification_status = NewsArticle.VerificationStatus.APPROVED
+        article.save(update_fields=["editorial_status", "verification_status", "updated_at"])
+        return Response(NewsArticleSerializer(article).data)
+
+    @action(detail=True, methods=["post"])
+    def reject(self, request, pk=None):
+        article = self.get_object()
+        article.editorial_status = NewsArticle.EditorialStatus.REJECTED
+        article.save(update_fields=["editorial_status", "updated_at"])
+        return Response(NewsArticleSerializer(article).data)
+
+
+router = DefaultRouter()
+router.register(r"", NewsArticleViewSet, basename="news-article")
+urlpatterns = [path("", include(router.urls))]

@@ -1,0 +1,641 @@
+import hashlib
+import hmac
+from datetime import timedelta
+from django.conf import settings
+from django.urls import include, path
+from django.utils import timezone
+from rest_framework import permissions, serializers, status, viewsets
+from rest_framework.decorators import action
+from rest_framework.response import Response
+from rest_framework.routers import DefaultRouter
+from rest_framework.views import APIView
+from apps.ai_agents.services import collect_news_for_source, rank_daily_headlines, verify_article
+from apps.instagram.client import execute_scheduled_publish
+from apps.instagram.models import InstagramAccount
+from apps.media.models import MediaAsset
+from apps.news.models import DailyNewsSelection, NewsArticle, NewsSummary
+from apps.publishing.models import ContentDraft, ScheduledPost
+from apps.sources.models import NewsSource
+from apps.templates.models import ContentTemplate
+from apps.videos.models import VideoProject, VoiceConfiguration
+from apps.workspaces.models import BrandKit, Workspace
+from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, WorkspaceScopedQuerySetMixin
+from .models import AutomationExecution, AutomationJob, AutomationWorkflow
+from .services import claim_next_job, validate_workflow_dag
+
+
+class IsInternalWorker(permissions.BasePermission):
+    """Constant-time bearer token auth exclusively for GitHub Actions workers."""
+
+    def has_permission(self, request, view):
+        expected = settings.WORKER_SERVICE_TOKEN
+        if not expected:
+            return False
+        auth_header = request.headers.get("Authorization", "")
+        if not auth_header.startswith("Bearer "):
+            return False
+        supplied = auth_header[7:].strip()
+        return hmac.compare_digest(supplied, expected)
+
+
+class AutomationWorkflowSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = AutomationWorkflow
+        fields = "__all__"
+
+    def validate(self, attrs):
+        nodes = attrs.get("nodes_json", getattr(self.instance, "nodes_json", []))
+        edges = attrs.get("edges_json", getattr(self.instance, "edges_json", []))
+        ok, msg = validate_workflow_dag(nodes, edges)
+        if not ok:
+            raise serializers.ValidationError({"edges_json": msg})
+        return attrs
+
+
+class AutomationExecutionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = AutomationExecution
+        fields = "__all__"
+
+
+class AutomationWorkflowViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
+    serializer_class = AutomationWorkflowSerializer
+    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember, CanEditWorkspace]
+
+    def get_queryset(self):
+        return self.filter_by_workspace(AutomationWorkflow.objects.all()).order_by("-created_at")
+
+    @action(detail=True, methods=["post"])
+    def run(self, request, pk=None):
+        workflow = self.get_object()
+        if workflow.workspace.automation_paused:
+            return Response({"detail": "Automation is globally paused."}, status=status.HTTP_409_CONFLICT)
+        execution = AutomationExecution.objects.create(
+            workspace=workflow.workspace,
+            workflow=workflow,
+            trigger_type="manual",
+            status=AutomationExecution.Status.QUEUED,
+        )
+        return Response(AutomationExecutionSerializer(execution).data, status=status.HTTP_202_ACCEPTED)
+
+
+class AutomationExecutionViewSet(WorkspaceScopedQuerySetMixin, viewsets.ReadOnlyModelViewSet):
+    serializer_class = AutomationExecutionSerializer
+    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
+
+    def get_queryset(self):
+        return self.filter_by_workspace(AutomationExecution.objects.all()).order_by("-created_at")
+
+
+class AutomationPauseView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
+
+    def post(self, request):
+        ws_id = request.headers.get("X-Workspace-Id") or request.data.get("workspace_id")
+        ws = Workspace.objects.filter(id=ws_id, members__user=request.user).first()
+        if not ws:
+            return Response({"detail": "Workspace not found."}, status=status.HTTP_404_NOT_FOUND)
+        ws.automation_paused = True
+        ws.save(update_fields=["automation_paused", "updated_at"])
+        return Response({"automation_paused": True})
+
+
+class AutomationResumeView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
+
+    def post(self, request):
+        ws_id = request.headers.get("X-Workspace-Id") or request.data.get("workspace_id")
+        ws = Workspace.objects.filter(id=ws_id, members__user=request.user).first()
+        if not ws:
+            return Response({"detail": "Workspace not found."}, status=status.HTTP_404_NOT_FOUND)
+        ws.automation_paused = False
+        ws.save(update_fields=["automation_paused", "updated_at"])
+        return Response({"automation_paused": False})
+
+
+class DailyPipelineTriggerView(APIView):
+    """Queue a full daily news -> verify/rank -> images -> carousel -> video cycle (supports dry_run)."""
+
+    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember, CanEditWorkspace]
+
+    def post(self, request):
+        ws_id = request.headers.get("X-Workspace-Id") or request.data.get("workspace_id")
+        ws = Workspace.objects.filter(id=ws_id, members__user=request.user).first()
+        if not ws:
+            return Response({"detail": "Workspace not found."}, status=status.HTTP_404_NOT_FOUND)
+        dry_run = bool(request.data.get("dry_run", True))
+        if ws.automation_paused and not dry_run:
+            return Response({"detail": "Automation is paused. Resume or use dry_run=true."}, status=status.HTTP_409_CONFLICT)
+        language = str(request.data.get("language") or (ws.preferred_languages or ["en"])[0] or "en").lower()
+        now = timezone.now()
+        run_tag = now.strftime("%Y%m%d%H%M")
+        idem_key = f"daily_cycle:{ws.id}:{run_tag}:{'dry' if dry_run else 'live'}"
+        job, created = AutomationJob.objects.get_or_create(
+            idempotency_key=idem_key,
+            defaults={
+                "workspace": ws,
+                "job_type": AutomationJob.JobType.COLLECT_NEWS,
+                "payload": {
+                    "chain_pipeline": True,
+                    "dry_run": dry_run,
+                    "language": language,
+                    "schedule": not dry_run,
+                },
+                "status": AutomationJob.Status.QUEUED,
+                "priority": 3,
+                "run_after": now,
+            },
+        )
+        return Response(
+            {"job_id": str(job.id), "created": created, "dry_run": dry_run, "status": job.status},
+            status=status.HTTP_202_ACCEPTED if created else status.HTTP_200_OK,
+        )
+
+
+class WorkerClaimJobView(APIView):
+    permission_classes = [IsInternalWorker]
+    authentication_classes = []
+
+    def post(self, request):
+        worker_id = request.data.get("worker_id", "github-actions")
+        job_types = request.data.get("job_types")
+        job = claim_next_job(worker_id=worker_id, job_types=job_types)
+        if not job:
+            return Response({"job": None}, status=status.HTTP_200_OK)
+        return Response({
+            "job": {
+                "id": str(job.id),
+                "workspace_id": str(job.workspace_id),
+                "job_type": job.job_type,
+                "payload": job.payload,
+                "attempts": job.attempts,
+            }
+        })
+
+
+class WorkerJobContextView(APIView):
+    """Provide workspace brand kit, template metadata, eligible articles, and video scene data to workers."""
+
+    permission_classes = [IsInternalWorker]
+    authentication_classes = []
+
+    def get(self, request, job_id):
+        job = AutomationJob.objects.select_related("workspace").filter(id=job_id).first()
+        if not job:
+            return Response({"detail": "Job not found."}, status=status.HTTP_404_NOT_FOUND)
+        ws = job.workspace
+        payload = job.payload or {}
+        language = str(payload.get("language") or (ws.preferred_languages or ["en"])[0] or "en").lower()
+
+        brand = BrandKit.objects.filter(workspace=ws).first()
+        brand_data = (
+            {
+                "brand_name": brand.brand_name,
+                "instagram_username": brand.instagram_username,
+                "logo_url": brand.logo_url,
+                "watermark_url": brand.watermark_url,
+                "primary_color": brand.primary_color,
+                "secondary_color": brand.secondary_color,
+                "accent_color": brand.accent_color,
+                "background_color": brand.background_color,
+                "default_hashtags": brand.default_hashtags,
+            }
+            if brand
+            else {}
+        )
+
+        tpl_id = payload.get("template_id")
+        if not tpl_id and brand:
+            if job.job_type == AutomationJob.JobType.RENDER_CAROUSEL:
+                tpl_id = brand.default_carousel_template_id
+            elif job.job_type == AutomationJob.JobType.RENDER_VIDEO:
+                tpl_id = brand.default_video_template_id
+            else:
+                tpl_id = brand.default_image_template_id
+        tpl = ContentTemplate.objects.filter(id=tpl_id).first() if tpl_id else None
+        template_data = (
+            {
+                "id": str(tpl.id),
+                "name": tpl.name,
+                "format": tpl.format,
+                "canvas_json": tpl.canvas_json,
+            }
+            if tpl
+            else {}
+        )
+
+        # Fetch explicitly referenced articles, else today's ranked DailyNewsSelection, else top non-duplicate verified articles
+        limit = min(int(payload.get("limit") or ws.daily_news_limit or 10), 10)
+        article_ids = payload.get("article_ids") or []
+        if article_ids:
+            articles_qs = NewsArticle.objects.filter(workspace=ws, id__in=article_ids).exclude(
+                editorial_status=NewsArticle.EditorialStatus.REJECTED
+            )[:limit]
+            articles = list(articles_qs)
+        else:
+            today = timezone.now().date()
+            selections = (
+                DailyNewsSelection.objects.select_related("article")
+                .filter(workspace=ws, selection_date=today)
+                .order_by("rank")[:limit]
+            )
+            articles = [s.article for s in selections]
+            if not articles:
+                articles = list(
+                    NewsArticle.objects.filter(workspace=ws, is_duplicate=False)
+                    .exclude(editorial_status=NewsArticle.EditorialStatus.REJECTED)
+                    .order_by("-rank_score", "-published_at")[:limit]
+                )
+
+        summaries = {
+            s.article_id: s
+            for s in NewsSummary.objects.filter(article_id__in=[a.id for a in articles], language=language)
+        }
+        articles_data = []
+        for art in articles:
+            s = summaries.get(art.id)
+            articles_data.append(
+                {
+                    "id": str(art.id),
+                    "title": art.title,
+                    "headline": s.headline if s else art.title,
+                    "summary": s.summary if s else art.excerpt,
+                    "excerpt": art.excerpt,
+                    "caption": s.caption if s else "",
+                    "hashtags": s.hashtags if s else [],
+                    "category": art.category,
+                    "language": language if s else art.language,
+                    "publisher_name": art.publisher_name,
+                    "canonical_url": art.canonical_url,
+                    "image_url": art.image_url,
+                    "image_license": art.image_license,
+                    "verification_status": art.verification_status,
+                    "is_sensitive": art.is_sensitive,
+                }
+            )
+
+        video_project_data = {}
+        scenes_data = []
+        voice_data = {}
+        vp_id = payload.get("video_project_id")
+        if vp_id:
+            vp = VideoProject.objects.select_related("voice_config").filter(id=vp_id, workspace=ws).first()
+            if vp:
+                video_project_data = {
+                    "id": str(vp.id),
+                    "title": vp.title,
+                    "language": vp.language,
+                    "narration_script": vp.narration_script,
+                    "target_duration_seconds": vp.target_duration_seconds,
+                    "aspect_ratio": vp.aspect_ratio,
+                }
+                scenes_data = [
+                    {
+                        "order_index": sc.order_index,
+                        "headline": sc.headline,
+                        "on_screen_text": sc.on_screen_text,
+                        "narration_text": sc.narration_text,
+                        "visual_instruction": sc.visual_instruction,
+                        "source_credit": sc.source_credit,
+                        "duration_seconds": sc.duration_seconds,
+                        "transition": sc.transition,
+                        "image_url": sc.media_asset.url if sc.media_asset else "",
+                    }
+                    for sc in vp.scenes.select_related("media_asset").all().order_by("order_index")
+                ]
+                if vp.voice_config:
+                    vc = vp.voice_config
+                    voice_data = {
+                        "provider": vc.provider,
+                        "language": vc.language,
+                        "voice_id": vc.voice_id,
+                        "speed": vc.speed,
+                        "pitch": vc.pitch,
+                    }
+
+        if not voice_data:
+            vc = VoiceConfiguration.objects.filter(workspace=ws, language=language).first()
+            if vc:
+                voice_data = {
+                    "provider": vc.provider,
+                    "language": vc.language,
+                    "voice_id": vc.voice_id,
+                    "speed": vc.speed,
+                    "pitch": vc.pitch,
+                }
+
+        return Response(
+            {
+                "workspace": {
+                    "id": str(ws.id),
+                    "name": ws.name,
+                    "automation_mode": ws.automation_mode,
+                    "automation_paused": ws.automation_paused,
+                    "preferred_languages": ws.preferred_languages,
+                    "daily_news_limit": ws.daily_news_limit,
+                },
+                "brand_kit": brand_data,
+                "template": template_data,
+                "articles": articles_data,
+                "video_project": video_project_data,
+                "scenes": scenes_data,
+                "voice_config": voice_data,
+            }
+        )
+
+
+class WorkerRegisterMediaView(APIView):
+    """Persist a real uploaded Cloudinary MediaAsset created by an external worker."""
+
+    permission_classes = [IsInternalWorker]
+    authentication_classes = []
+
+    def post(self, request, job_id):
+        job = AutomationJob.objects.select_related("workspace").filter(id=job_id).first()
+        if not job:
+            return Response({"detail": "Job not found."}, status=status.HTTP_404_NOT_FOUND)
+        url = str(request.data.get("url") or "").strip()
+        if not url.startswith("https://"):
+            return Response({"detail": "Media asset URL must use HTTPS."}, status=status.HTTP_400_BAD_REQUEST)
+        asset = MediaAsset.objects.create(
+            workspace=job.workspace,
+            title=str(request.data.get("title") or "Generated asset")[:180],
+            asset_type=str(request.data.get("asset_type") or MediaAsset.AssetType.IMAGE),
+            url=url,
+            storage_provider=str(request.data.get("storage_provider") or "cloudinary")[:32],
+            storage_public_id=str(request.data.get("storage_public_id") or "")[:255],
+            mime_type=str(request.data.get("mime_type") or "")[:80],
+            file_size_bytes=int(request.data.get("file_size_bytes") or 0),
+            width=request.data.get("width"),
+            height=request.data.get("height"),
+            duration_seconds=request.data.get("duration_seconds"),
+            is_ai_generated=bool(request.data.get("is_ai_generated", False)),
+            license_name=str(request.data.get("license_name") or "")[:120],
+            attribution_text=str(request.data.get("attribution_text") or "")[:255],
+        )
+        vp_id = (job.payload or {}).get("video_project_id")
+        if vp_id and asset.asset_type == MediaAsset.AssetType.VIDEO:
+            VideoProject.objects.filter(id=vp_id, workspace=job.workspace).update(output_media=asset)
+        return Response({"id": str(asset.id), "url": asset.url}, status=status.HTTP_201_CREATED)
+
+
+class WorkerCreateDraftView(APIView):
+    """Create ContentDraft and optionally schedule when authorized and not in dry-run mode."""
+
+    permission_classes = [IsInternalWorker]
+    authentication_classes = []
+
+    def post(self, request, job_id):
+        job = AutomationJob.objects.select_related("workspace").filter(id=job_id).first()
+        if not job:
+            return Response({"detail": "Job not found."}, status=status.HTTP_404_NOT_FOUND)
+        ws = job.workspace
+        dry_run = bool(request.data.get("dry_run", (job.payload or {}).get("dry_run", False)))
+        want_schedule = bool(request.data.get("schedule", False)) and not dry_run
+
+        article_ids = request.data.get("article_ids") or []
+        media_asset_ids = request.data.get("media_asset_ids") or []
+        articles = list(NewsArticle.objects.filter(workspace=ws, id__in=article_ids))
+        assets = list(MediaAsset.objects.filter(workspace=ws, id__in=media_asset_ids))
+
+        has_sensitive_or_unverified = any(
+            a.is_sensitive or a.verification_status in {"unverified", "conflicting_reports", "needs_human_review"}
+            for a in articles
+        )
+        auto_eligible = (
+            want_schedule
+            and not ws.automation_paused
+            and ws.automation_mode == Workspace.AutomationMode.AUTOMATIC
+            and not has_sensitive_or_unverified
+        )
+
+        initial_status = (
+            ContentDraft.Status.DRAFT
+            if dry_run
+            else (ContentDraft.Status.SCHEDULED if auto_eligible else ContentDraft.Status.AWAITING_REVIEW)
+        )
+        draft = ContentDraft.objects.create(
+            workspace=ws,
+            title=str(request.data.get("title") or "Generated News Draft")[:200],
+            post_type=str(request.data.get("post_type") or ContentDraft.PostType.IMAGE),
+            language=str(request.data.get("language") or "en")[:8],
+            caption=str(request.data.get("caption") or ""),
+            hashtags=list(request.data.get("hashtags") or [])[:15],
+            source_attribution=str(request.data.get("source_attribution") or "")[:255],
+            status=initial_status,
+        )
+        if articles:
+            draft.articles.set(articles)
+        if assets:
+            draft.media_assets.set(assets)
+
+        vp_id = (job.payload or {}).get("video_project_id")
+        if vp_id:
+            update_fields: dict = {"status": VideoProject.Status.COMPLETED, "progress_percent": 100}
+            if request.data.get("subtitles_srt"):
+                update_fields["subtitles_srt"] = str(request.data["subtitles_srt"])
+            if request.data.get("actual_duration_seconds") is not None:
+                update_fields["actual_duration_seconds"] = float(request.data["actual_duration_seconds"])
+            if request.data.get("ffprobe_report"):
+                update_fields["ffprobe_report"] = request.data["ffprobe_report"]
+            VideoProject.objects.filter(id=vp_id, workspace=ws).update(**update_fields)
+
+        scheduled_id = None
+        if auto_eligible:
+            ig_account = InstagramAccount.objects.filter(
+                workspace=ws, status=InstagramAccount.Status.CONNECTED, can_publish=True
+            ).first()
+            if ig_account:
+                scheduled_for = timezone.now() + timedelta(minutes=15)
+                sched_key = hashlib.sha256(f"sched:{draft.id}".encode("utf-8")).hexdigest()[:48]
+                scheduled, _ = ScheduledPost.objects.get_or_create(
+                    idempotency_key=sched_key,
+                    defaults={
+                        "workspace": ws,
+                        "draft": draft,
+                        "instagram_account": ig_account,
+                        "scheduled_for": scheduled_for,
+                        "status": ContentDraft.Status.SCHEDULED,
+                    },
+                )
+                scheduled_id = str(scheduled.id)
+                AutomationJob.objects.get_or_create(
+                    idempotency_key=f"pub:{scheduled.id}",
+                    defaults={
+                        "workspace": ws,
+                        "job_type": AutomationJob.JobType.PUBLISH_POST,
+                        "payload": {"scheduled_post_id": str(scheduled.id), "dry_run": False},
+                        "status": AutomationJob.Status.QUEUED,
+                        "priority": 4,
+                        "run_after": scheduled_for,
+                    },
+                )
+            else:
+                draft.status = ContentDraft.Status.AWAITING_REVIEW
+                draft.save(update_fields=["status", "updated_at"])
+
+        return Response(
+            {
+                "draft_id": str(draft.id),
+                "status": draft.status,
+                "scheduled_post_id": scheduled_id,
+                "dry_run": dry_run,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class WorkerEnqueueNextView(APIView):
+    """Idempotently enqueue a downstream dependency job in the daily automation pipeline."""
+
+    permission_classes = [IsInternalWorker]
+    authentication_classes = []
+
+    def post(self, request, job_id):
+        parent = AutomationJob.objects.select_related("workspace").filter(id=job_id).first()
+        if not parent:
+            return Response({"detail": "Parent job not found."}, status=status.HTTP_404_NOT_FOUND)
+        job_type = str(request.data.get("job_type") or "").strip()
+        if job_type not in dict(AutomationJob.JobType.choices):
+            return Response({"detail": f"Invalid job_type '{job_type}'."}, status=status.HTTP_400_BAD_REQUEST)
+        payload = dict(request.data.get("payload") or {})
+        dry_run = bool(request.data.get("dry_run", payload.get("dry_run", False)))
+        payload["dry_run"] = dry_run
+        idem_key = hashlib.sha256(f"chain:{parent.id}:{job_type}".encode("utf-8")).hexdigest()[:64]
+        nxt, created = AutomationJob.objects.get_or_create(
+            idempotency_key=idem_key,
+            defaults={
+                "workspace": parent.workspace,
+                "job_type": job_type,
+                "payload": payload,
+                "status": AutomationJob.Status.QUEUED,
+                "priority": parent.priority,
+                "run_after": timezone.now(),
+            },
+        )
+        return Response({"job_id": str(nxt.id), "created": created, "job_type": nxt.job_type, "dry_run": dry_run})
+
+
+class WorkerExecuteJobView(APIView):
+    """Executes real Django backend logic for leased news, verification, and publish jobs."""
+
+    permission_classes = [IsInternalWorker]
+    authentication_classes = []
+
+    def post(self, request, job_id):
+        job = AutomationJob.objects.select_related("workspace").filter(id=job_id).first()
+        if not job:
+            return Response({"detail": "Job not found."}, status=status.HTTP_404_NOT_FOUND)
+        if job.workspace.automation_paused and job.job_type == AutomationJob.JobType.PUBLISH_POST:
+            return Response({"succeeded": False, "error": "Workspace automation paused."}, status=status.HTTP_409_CONFLICT)
+
+        if job.job_type == AutomationJob.JobType.COLLECT_NEWS:
+            totals = {"collected": 0, "duplicates": 0, "skipped_outdated": 0, "errors": 0}
+            for src in NewsSource.objects.filter(workspace=job.workspace, enabled=True):
+                try:
+                    stats = collect_news_for_source(src)
+                    for k, v in stats.items():
+                        totals[k] += v
+                except Exception as exc:
+                    src.last_error = str(exc)[:500]
+                    src.save(update_fields=["last_error", "updated_at"])
+                    totals["errors"] += 1
+            return Response({"succeeded": True, "result": totals})
+
+        if job.job_type == AutomationJob.JobType.VERIFY_AND_RANK:
+            articles = NewsArticle.objects.filter(workspace=job.workspace, is_duplicate=False)[:60]
+            for art in articles:
+                verify_article(art)
+            selected = rank_daily_headlines(job.workspace, limit=job.workspace.daily_news_limit)
+            today = timezone.now().date()
+            DailyNewsSelection.objects.filter(workspace=job.workspace, selection_date=today).delete()
+            for idx, art in enumerate(selected, start=1):
+                DailyNewsSelection.objects.create(workspace=job.workspace, selection_date=today, article=art, rank=idx)
+            return Response({"succeeded": True, "result": {"selected_count": len(selected)}})
+
+        if job.job_type == AutomationJob.JobType.PUBLISH_POST:
+            if (job.payload or {}).get("dry_run"):
+                return Response({"succeeded": True, "result": {"dry_run": True, "skipped_publish": True}})
+            scheduled_id = job.payload.get("scheduled_post_id")
+            scheduled = ScheduledPost.objects.filter(id=scheduled_id, workspace=job.workspace).first()
+            if not scheduled:
+                return Response({"succeeded": False, "error": "Scheduled post not found."}, status=status.HTTP_404_NOT_FOUND)
+            published = execute_scheduled_publish(scheduled)
+            return Response({"succeeded": True, "result": {"ig_media_id": published.ig_media_id}})
+
+        return Response({"succeeded": False, "error": f"Job type {job.job_type} runs in dedicated media worker."})
+
+
+class WorkerHeartbeatView(APIView):
+    permission_classes = [IsInternalWorker]
+    authentication_classes = []
+
+    def post(self, request, job_id):
+        now = timezone.now()
+        job = AutomationJob.objects.filter(id=job_id, status=AutomationJob.Status.LEASED).first()
+        if not job:
+            return Response({"ok": False})
+        job.heartbeat_at = now
+        job.lease_expires_at = now + timedelta(seconds=300)
+        job.save(update_fields=["heartbeat_at", "lease_expires_at", "updated_at"])
+
+        vp_id = (job.payload or {}).get("video_project_id")
+        progress = request.data.get("progress_percent")
+        status_label = request.data.get("status_label")
+        if vp_id and (progress is not None or status_label):
+            updates: dict = {}
+            if progress is not None:
+                updates["progress_percent"] = max(0, min(100, int(progress)))
+            if status_label in dict(VideoProject.Status.choices):
+                updates["status"] = status_label
+            if updates:
+                VideoProject.objects.filter(id=vp_id, workspace_id=job.workspace_id).update(**updates)
+        return Response({"ok": True})
+
+
+class WorkerCompleteJobView(APIView):
+    permission_classes = [IsInternalWorker]
+    authentication_classes = []
+
+    def post(self, request, job_id):
+        job = AutomationJob.objects.filter(id=job_id).first()
+        if not job:
+            return Response({"detail": "Job not found."}, status=status.HTTP_404_NOT_FOUND)
+        succeeded = bool(request.data.get("succeeded", False))
+        job.result = request.data.get("result", {})
+        if succeeded:
+            job.status = AutomationJob.Status.COMPLETED
+            job.last_error = ""
+        else:
+            job.last_error = str(request.data.get("error", "Worker reported failure"))[:1000]
+            job.status = (
+                AutomationJob.Status.FAILED if job.attempts >= job.max_attempts else AutomationJob.Status.QUEUED
+            )
+            vp_id = (job.payload or {}).get("video_project_id")
+            if vp_id and job.status == AutomationJob.Status.FAILED:
+                VideoProject.objects.filter(id=vp_id, workspace_id=job.workspace_id).update(
+                    status=VideoProject.Status.FAILED,
+                    error_message=job.last_error,
+                )
+        job.save(update_fields=["status", "result", "last_error", "updated_at"])
+        return Response({"status": job.status})
+
+
+router = DefaultRouter()
+router.register(r"workflows", AutomationWorkflowViewSet, basename="workflow")
+router.register(r"executions", AutomationExecutionViewSet, basename="execution")
+
+urlpatterns = [
+    path("pause/", AutomationPauseView.as_view(), name="automation-pause"),
+    path("resume/", AutomationResumeView.as_view(), name="automation-resume"),
+    path("daily-cycle/", DailyPipelineTriggerView.as_view(), name="automation-daily-cycle"),
+    path("internal/claim/", WorkerClaimJobView.as_view(), name="worker-claim"),
+    path("internal/jobs/<uuid:job_id>/context/", WorkerJobContextView.as_view(), name="worker-context"),
+    path("internal/jobs/<uuid:job_id>/register-media/", WorkerRegisterMediaView.as_view(), name="worker-register-media"),
+    path("internal/jobs/<uuid:job_id>/create-draft/", WorkerCreateDraftView.as_view(), name="worker-create-draft"),
+    path("internal/jobs/<uuid:job_id>/enqueue-next/", WorkerEnqueueNextView.as_view(), name="worker-enqueue-next"),
+    path("internal/jobs/<uuid:job_id>/execute/", WorkerExecuteJobView.as_view(), name="worker-execute"),
+    path("internal/jobs/<uuid:job_id>/heartbeat/", WorkerHeartbeatView.as_view(), name="worker-heartbeat"),
+    path("internal/jobs/<uuid:job_id>/complete/", WorkerCompleteJobView.as_view(), name="worker-complete"),
+    path("", include(router.urls)),
+]

@@ -1,0 +1,54 @@
+name: Daily News Collection & Graphic Rendering
+
+on:
+  schedule:
+    # 6:00 AM IST = 00:30 UTC | 6:00 PM IST = 12:30 UTC
+    - cron: "30 0 * * *"
+    - cron: "30 12 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run collection, verification, and image rendering without live Instagram scheduling"
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: newspilot-daily-news
+  cancel-in-progress: false
+
+jobs:
+  collect-and-render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Unicode fonts and HarfBuzz/FriBidi shaping libs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libharfbuzz0b libfribidi0 fonts-noto-core fonts-noto-extra fonts-dejavu-core
+      - name: Install worker dependencies
+        run: pip install --no-cache-dir -r workers/requirements.txt
+      - name: Run news collection & verification worker
+        env:
+          BACKEND_API_URL: ${{ secrets.BACKEND_API_URL }}
+          WORKER_SERVICE_TOKEN: ${{ secrets.WORKER_SERVICE_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: python workers/news_worker.py
+      - name: Run branded image & carousel rendering worker
+        env:
+          BACKEND_API_URL: ${{ secrets.BACKEND_API_URL }}
+          WORKER_SERVICE_TOKEN: ${{ secrets.WORKER_SERVICE_TOKEN }}
+          CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+          CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+          CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: python workers/image_worker.py
+      - name: Clean temporary render files
+        if: always()
+        run: rm -rf /tmp/newspilot_img_* /tmp/newspilot_render_*
