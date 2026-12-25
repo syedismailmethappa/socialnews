@@ -21,6 +21,7 @@ class WorkspaceMemberSerializer(serializers.ModelSerializer):
 
 class WorkspaceSerializer(serializers.ModelSerializer):
     brand_kit = BrandKitSerializer(read_only=True)
+    role = serializers.SerializerMethodField()
 
     class Meta:
         model = Workspace
@@ -28,6 +29,7 @@ class WorkspaceSerializer(serializers.ModelSerializer):
             "id",
             "name",
             "owner",
+            "role",
             "timezone",
             "automation_mode",
             "automation_paused",
@@ -39,4 +41,11 @@ class WorkspaceSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         )
-        read_only_fields = ("id", "owner", "created_at", "updated_at")
+        read_only_fields = ("id", "owner", "role", "created_at", "updated_at")
+
+    def get_role(self, obj) -> str:
+        request = self.context.get("request")
+        if not request or not request.user.is_authenticated:
+            return "viewer"
+        member = WorkspaceMember.objects.filter(workspace=obj, user=request.user).first()
+        return member.role if member else "viewer"

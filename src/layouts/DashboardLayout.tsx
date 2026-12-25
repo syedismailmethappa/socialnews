@@ -13,6 +13,7 @@ import {
   Instagram,
   Layers,
   LayoutDashboard,
+  LogOut,
   Menu,
   Moon,
   Palette,
@@ -21,14 +22,15 @@ import {
   Rss,
   Settings,
   Sun,
+  User as UserIcon,
   Workflow,
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAppStore } from '../stores/useAppStore';
+import { newspilotApi, extractApiError } from '../services/api';
 import { PreviewBanner } from '../components/ui/PreviewBanner';
 import { cn } from '../utils/cn';
-import { DEMO_IMAGES } from '../data/demoData';
 
 const NAV_ITEMS = [
   { to: '/app', label: 'Overview', icon: LayoutDashboard, end: true },
@@ -45,6 +47,15 @@ const NAV_ITEMS = [
   { to: '/app/settings', label: 'Settings', icon: Settings },
 ];
 
+function getInitials(name: string, email: string): string {
+  const source = name.trim() || email.split('@')[0] || 'U';
+  const parts = source.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return source.slice(0, 2).toUpperCase();
+}
+
 export function DashboardLayout() {
   const {
     theme,
@@ -52,6 +63,10 @@ export function DashboardLayout() {
     sidebarCollapsed,
     setSidebarCollapsed,
     setCommandPaletteOpen,
+    authStatus,
+    isDemoMode,
+    user,
+    logout,
     workspaces,
     activeWorkspaceId,
     setActiveWorkspace,
@@ -62,18 +77,53 @@ export function DashboardLayout() {
 
   const [mobileOpen, setMobileOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
   const navigate = useNavigate();
 
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0];
   const unreadCount = notifications.filter((n) => !n.isRead).length;
 
-  const handlePauseToggle = () => {
+  const displayName = isDemoMode
+    ? 'Demo Visitor'
+    : user?.fullName || user?.email?.split('@')[0] || 'Account';
+  const displayEmail = isDemoMode ? 'Isolated sample workspace' : user?.email || '';
+  const avatarUrl = !isDemoMode ? user?.profile?.avatarUrl : '';
+  const initials = isDemoMode ? 'DM' : getInitials(user?.fullName || '', user?.email || '');
+
+  const handlePauseToggle = async () => {
+    if (!activeWorkspace) return;
+    if (authStatus === 'authenticated') {
+      try {
+        if (activeWorkspace.automationPaused) {
+          await newspilotApi.automation.resume(activeWorkspace.id);
+        } else {
+          await newspilotApi.automation.pause(activeWorkspace.id);
+        }
+      } catch (err) {
+        toast.error(extractApiError(err, 'Unable to update automation pause state.').message);
+        return;
+      }
+    }
     toggleAutomationPaused();
     toast.success(
       activeWorkspace.automationPaused
         ? 'Automation resumed for this workspace.'
         : 'Emergency pause activated. New publishing submissions are blocked.'
     );
+  };
+
+  const handleLogout = async () => {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    setAccountOpen(false);
+    setMobileOpen(false);
+    try {
+      await logout();
+      navigate(isDemoMode ? '/' : '/login', { replace: true });
+    } finally {
+      setLoggingOut(false);
+    }
   };
 
   return (
@@ -104,14 +154,14 @@ export function DashboardLayout() {
             </button>
           </div>
 
-          {!sidebarCollapsed && (
+          {!sidebarCollapsed && workspaces.length > 0 && (
             <div className="p-3 border-b border-slate-200 dark:border-[#1F2A40]">
               <label htmlFor="ws-select" className="block text-[11px] font-medium text-slate-500 mb-1.5">
                 Active workspace
               </label>
               <select
                 id="ws-select"
-                value={activeWorkspaceId}
+                value={activeWorkspace?.id || ''}
                 onChange={(e) => {
                   setActiveWorkspace(e.target.value);
                   toast.message('Switched active workspace.');
@@ -152,29 +202,31 @@ export function DashboardLayout() {
             })}
           </nav>
 
-          <div className="p-3 border-t border-slate-200 dark:border-[#1F2A40]">
-            <button
-              onClick={handlePauseToggle}
-              className={cn(
-                'w-full flex items-center justify-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap',
-                activeWorkspace.automationPaused
-                  ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                  : 'bg-red-500/10 text-red-600 dark:text-red-400 border border-red-500/25 hover:bg-red-500/20'
-              )}
-            >
-              {activeWorkspace.automationPaused ? (
-                <>
-                  <PlayCircle className="w-4 h-4 shrink-0" />
-                  {!sidebarCollapsed && <span>Resume automation</span>}
-                </>
-              ) : (
-                <>
-                  <PauseCircle className="w-4 h-4 shrink-0" />
-                  {!sidebarCollapsed && <span>Pause automation</span>}
-                </>
-              )}
-            </button>
-          </div>
+          {activeWorkspace && (
+            <div className="p-3 border-t border-slate-200 dark:border-[#1F2A40] space-y-2">
+              <button
+                onClick={handlePauseToggle}
+                className={cn(
+                  'w-full flex items-center justify-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap',
+                  activeWorkspace.automationPaused
+                    ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                    : 'bg-red-500/10 text-red-600 dark:text-red-400 border border-red-500/25 hover:bg-red-500/20'
+                )}
+              >
+                {activeWorkspace.automationPaused ? (
+                  <>
+                    <PlayCircle className="w-4 h-4 shrink-0" />
+                    {!sidebarCollapsed && <span>Resume automation</span>}
+                  </>
+                ) : (
+                  <>
+                    <PauseCircle className="w-4 h-4 shrink-0" />
+                    {!sidebarCollapsed && <span>Pause automation</span>}
+                  </>
+                )}
+              </button>
+            </div>
+          )}
         </aside>
 
         {/* Mobile Drawer */}
@@ -212,6 +264,20 @@ export function DashboardLayout() {
                   );
                 })}
               </nav>
+              <div className="p-3 border-t border-slate-200 dark:border-[#1F2A40] space-y-2">
+                <div className="px-2 py-1 text-xs">
+                  <p className="font-medium text-slate-900 dark:text-white truncate">{displayName}</p>
+                  <p className="text-slate-500 truncate">{displayEmail}</p>
+                </div>
+                <button
+                  onClick={handleLogout}
+                  disabled={loggingOut}
+                  className="w-full flex items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#151E30]"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>{isDemoMode ? 'Exit Demo' : 'Log out'}</span>
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -229,16 +295,20 @@ export function DashboardLayout() {
               </button>
               <div className="flex items-center gap-2 text-sm text-slate-500 dark:text-slate-400 truncate">
                 <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
-                  {activeWorkspace.name}
+                  {activeWorkspace?.name ?? 'No workspace selected'}
                 </span>
-                <span aria-hidden="true">/</span>
-                <span className="capitalize whitespace-nowrap">
-                  {activeWorkspace.automationPaused ? 'Paused' : `${activeWorkspace.automationMode} mode`}
-                </span>
-                <span aria-hidden="true" className="hidden sm:inline">·</span>
-                <span className="hidden sm:inline font-mono text-xs tabular-nums whitespace-nowrap">
-                  {activeWorkspace.timezone}
-                </span>
+                {activeWorkspace && (
+                  <>
+                    <span aria-hidden="true">/</span>
+                    <span className="capitalize whitespace-nowrap">
+                      {activeWorkspace.automationPaused ? 'Paused' : `${activeWorkspace.automationMode} mode`}
+                    </span>
+                    <span aria-hidden="true" className="hidden sm:inline">·</span>
+                    <span className="hidden sm:inline font-mono text-xs tabular-nums whitespace-nowrap">
+                      {activeWorkspace.timezone}
+                    </span>
+                  </>
+                )}
               </div>
             </div>
 
@@ -262,7 +332,10 @@ export function DashboardLayout() {
 
               <div className="relative">
                 <button
-                  onClick={() => setNotifOpen((v) => !v)}
+                  onClick={() => {
+                    setNotifOpen((v) => !v);
+                    setAccountOpen(false);
+                  }}
                   className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-[#151E30] transition-colors relative"
                   aria-label="Notifications"
                 >
@@ -280,38 +353,93 @@ export function DashboardLayout() {
                       <span className="text-[11px] text-slate-500 tabular-nums">{unreadCount} unread</span>
                     </div>
                     <div className="divide-y divide-slate-100 dark:divide-[#1F2A40] max-h-72 overflow-y-auto">
-                      {notifications.map((n) => (
-                        <button
-                          key={n.id}
-                          onClick={() => markNotificationRead(n.id)}
-                          className="w-full text-left py-2.5 px-1 hover:bg-slate-50 dark:hover:bg-[#151E30] rounded transition-colors"
-                        >
-                          <div className="flex items-center justify-between gap-2 text-xs">
-                            <span className={cn('font-medium', n.isRead ? 'text-slate-500' : 'text-slate-900 dark:text-slate-100')}>
-                              {n.title}
-                            </span>
-                            <span className="text-[10px] uppercase text-slate-400">{n.severity}</span>
-                          </div>
-                          <p className="text-xs text-slate-500 mt-0.5 line-clamp-2">{n.message}</p>
-                        </button>
-                      ))}
+                      {notifications.length === 0 ? (
+                        <p className="text-xs text-slate-500 py-4 px-1 text-center">No notifications yet.</p>
+                      ) : (
+                        notifications.map((n) => (
+                          <button
+                            key={n.id}
+                            onClick={() => markNotificationRead(n.id)}
+                            className="w-full text-left py-2.5 px-1 hover:bg-slate-50 dark:hover:bg-[#151E30] rounded transition-colors"
+                          >
+                            <div className="flex items-center justify-between gap-2 text-xs">
+                              <span className={cn('font-medium', n.isRead ? 'text-slate-500' : 'text-slate-900 dark:text-slate-100')}>
+                                {n.title}
+                              </span>
+                              <span className="text-[10px] uppercase text-slate-400">{n.severity}</span>
+                            </div>
+                            <p className="text-xs text-slate-500 mt-0.5 line-clamp-2">{n.message}</p>
+                          </button>
+                        ))
+                      )}
                     </div>
                   </div>
                 )}
               </div>
 
-              <button
-                onClick={() => navigate('/app/settings')}
-                className="w-8 h-8 rounded-full overflow-hidden border border-slate-200 dark:border-[#1F2A40] shrink-0"
-                title="Account & workspace settings"
-              >
-                <img
-                  src={DEMO_IMAGES.editorAvatar}
-                  alt="Newsroom managing editor"
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover"
-                />
-              </button>
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAccountOpen((v) => !v);
+                    setNotifOpen(false);
+                  }}
+                  className="flex items-center gap-2.5 pl-1 pr-2 py-1 rounded-full hover:bg-slate-100 dark:hover:bg-[#151E30] transition-colors shrink-0"
+                  aria-label="Account menu"
+                >
+                  <div className="w-8 h-8 rounded-full overflow-hidden border border-slate-200 dark:border-[#1F2A40] bg-[#3B82F6]/15 text-[#1D4ED8] dark:text-[#60A5FA] flex items-center justify-center text-xs font-semibold shrink-0">
+                    {avatarUrl ? (
+                      <img
+                        src={avatarUrl}
+                        alt={displayName}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <span>{initials}</span>
+                    )}
+                  </div>
+                  <span className="hidden md:block text-xs font-medium text-slate-700 dark:text-slate-200 max-w-[140px] truncate">
+                    {displayName}
+                  </span>
+                </button>
+
+                {accountOpen && (
+                  <div className="absolute right-0 mt-2 w-64 rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] shadow-xl p-2 z-50">
+                    <div className="px-3 py-2.5 border-b border-slate-100 dark:border-[#1F2A40]">
+                      <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">{displayName}</p>
+                      <p className="text-[11px] text-slate-500 truncate mt-0.5">{displayEmail}</p>
+                      {activeWorkspace && (
+                        <p className="text-[10px] font-mono text-slate-400 mt-1 truncate">
+                          {activeWorkspace.name} · {activeWorkspace.role}
+                        </p>
+                      )}
+                    </div>
+                    <div className="pt-1.5 space-y-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAccountOpen(false);
+                          navigate('/app/settings');
+                        }}
+                        className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#151E30] transition-colors"
+                      >
+                        <UserIcon className="w-3.5 h-3.5 text-slate-400" />
+                        <span>Account &amp; Workspace Settings</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleLogout}
+                        disabled={loggingOut}
+                        className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-500/10 transition-colors disabled:opacity-60"
+                      >
+                        <LogOut className="w-3.5 h-3.5" />
+                        <span>{isDemoMode ? 'Exit Demo Mode' : 'Log out'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           </header>
 

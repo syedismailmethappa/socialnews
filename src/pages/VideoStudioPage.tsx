@@ -14,13 +14,35 @@ const VOICE_OPTIONS = [
 ];
 
 export function VideoStudioPage() {
-  const { videoProjects, brandKit, backendConnected } = useAppStore();
+  const { videoProjects, brandKit, backendConnected, isDemoMode } = useAppStore();
   const project = videoProjects[0];
 
-  const [scenes, setScenes] = useState(project.scenes);
+  const [scenes, setScenes] = useState(project?.scenes ?? []);
   const [activeSceneIndex, setActiveSceneIndex] = useState(0);
   const [selectedVoice, setSelectedVoice] = useState(VOICE_OPTIONS[0]);
   const [isPlayingPreview, setIsPlayingPreview] = useState(false);
+
+  if (!project || scenes.length === 0) {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h1 className="font-display text-2xl font-bold tracking-tight">Video Studio</h1>
+          <p className="text-sm text-slate-500 mt-1">
+            Compose 9:16 H.264/AAC vertical news Reels with synchronized subtitles, lower-third credits, and multilingual voice-over.
+          </p>
+        </div>
+        <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-10 text-center space-y-2">
+          <Film className="w-8 h-8 mx-auto text-slate-400" />
+          <p className="text-sm font-semibold">No video projects yet</p>
+          <p className="text-xs text-slate-500 max-w-md mx-auto">
+            {isDemoMode
+              ? 'Switch back to Demo Mode sample data or sign in to create a real Reel project.'
+              : 'Approve daily news stories to generate a narrated 9:16 recap Reel via your Django backend and FFmpeg worker.'}
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   const activeScene = scenes[activeSceneIndex] ?? scenes[0];
   const totalSeconds = scenes.reduce((sum, s) => sum + s.durationSeconds, 0);

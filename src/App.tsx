@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Toaster } from 'sonner';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
 import { CommandPalette } from './components/ui/CommandPalette';
+import { ProtectedRoute, PublicAuthRoute } from './components/auth/ProtectedRoute';
 import { DashboardLayout } from './layouts/DashboardLayout';
 import { LandingPage } from './pages/LandingPage';
 import { AuthPage } from './pages/AuthPage';
@@ -20,7 +21,6 @@ import { InstagramPage } from './pages/InstagramPage';
 import { BrandKitPage } from './pages/BrandKitPage';
 import { AnalyticsPage } from './pages/AnalyticsPage';
 import { SettingsPage } from './pages/SettingsPage';
-import { probeDjangoHealth } from './services/api';
 import { useAppStore } from './stores/useAppStore';
 
 const queryClient = new QueryClient({
@@ -33,37 +33,53 @@ const queryClient = new QueryClient({
 });
 
 function AppShell() {
-  const setBackendConnected = useAppStore((s) => s.setBackendConnected);
+  const initializeAuth = useAppStore((s) => s.initializeAuth);
 
   useEffect(() => {
-    probeDjangoHealth().then((ok) => setBackendConnected(ok));
-  }, [setBackendConnected]);
+    initializeAuth();
+  }, [initializeAuth]);
 
   return (
     <BrowserRouter>
       <CommandPalette />
       <Routes>
         <Route path="/" element={<LandingPage />} />
-        <Route path="/login" element={<AuthPage mode="login" />} />
-        <Route path="/signup" element={<AuthPage mode="signup" />} />
+        <Route
+          path="/login"
+          element={
+            <PublicAuthRoute>
+              <AuthPage mode="login" />
+            </PublicAuthRoute>
+          }
+        />
+        <Route
+          path="/signup"
+          element={
+            <PublicAuthRoute>
+              <AuthPage mode="signup" />
+            </PublicAuthRoute>
+          }
+        />
         <Route path="/privacy" element={<LegalPage type="privacy" />} />
         <Route path="/terms" element={<LegalPage type="terms" />} />
         <Route path="/data-deletion" element={<LegalPage type="deletion" />} />
         <Route path="/contact" element={<LegalPage type="contact" />} />
 
-        <Route path="/app" element={<DashboardLayout />}>
-          <Route index element={<DashboardOverview />} />
-          <Route path="news" element={<NewsEditorialPage />} />
-          <Route path="sources" element={<SourcesPage />} />
-          <Route path="templates" element={<TemplateStudioPage />} />
-          <Route path="videos" element={<VideoStudioPage />} />
-          <Route path="media" element={<MediaLibraryPage />} />
-          <Route path="calendar" element={<CalendarPage />} />
-          <Route path="automation" element={<AutomationBuilderPage />} />
-          <Route path="instagram" element={<InstagramPage />} />
-          <Route path="brand-kit" element={<BrandKitPage />} />
-          <Route path="analytics" element={<AnalyticsPage />} />
-          <Route path="settings" element={<SettingsPage />} />
+        <Route element={<ProtectedRoute />}>
+          <Route path="/app" element={<DashboardLayout />}>
+            <Route index element={<DashboardOverview />} />
+            <Route path="news" element={<NewsEditorialPage />} />
+            <Route path="sources" element={<SourcesPage />} />
+            <Route path="templates" element={<TemplateStudioPage />} />
+            <Route path="videos" element={<VideoStudioPage />} />
+            <Route path="media" element={<MediaLibraryPage />} />
+            <Route path="calendar" element={<CalendarPage />} />
+            <Route path="automation" element={<AutomationBuilderPage />} />
+            <Route path="instagram" element={<InstagramPage />} />
+            <Route path="brand-kit" element={<BrandKitPage />} />
+            <Route path="analytics" element={<AnalyticsPage />} />
+            <Route path="settings" element={<SettingsPage />} />
+          </Route>
         </Route>
 
         <Route path="*" element={<Navigate to="/" replace />} />

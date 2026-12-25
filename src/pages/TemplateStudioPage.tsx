@@ -5,10 +5,27 @@ import { toast } from 'sonner';
 import { useAppStore } from '../stores/useAppStore';
 import type { ContentTemplate } from '../types';
 
+const FALLBACK_TEMPLATE: ContentTemplate = {
+  id: 'blank-portrait',
+  name: 'Blank News Card',
+  category: 'daily_headline',
+  format: '1080x1350',
+  language: 'en',
+  accentColor: '#3B82F6',
+  bgColor: '#090D16',
+  textColor: '#F8FAFC',
+  kickerText: 'DAILY BRIEF',
+  headlineSample: 'Enter your headline here',
+  summarySample: 'Connect or select a news story to populate this branded graphic.',
+  isSystemPreset: false,
+  version: 1,
+};
+
 export function TemplateStudioPage() {
   const { templates, saveTemplate, brandKit } = useAppStore();
-  const [selectedId, setSelectedId] = useState<string>(templates[0]?.id ?? 'tpl-1');
-  const activeTemplate: ContentTemplate = templates.find((t) => t.id === selectedId) ?? templates[0];
+  const [selectedId, setSelectedId] = useState<string>(templates[0]?.id ?? FALLBACK_TEMPLATE.id);
+  const activeTemplate: ContentTemplate =
+    templates.find((t) => t.id === selectedId) ?? templates[0] ?? FALLBACK_TEMPLATE;
 
   const [headlineText, setHeadlineText] = useState(activeTemplate.headlineSample);
   const [summaryText, setSummaryText] = useState(activeTemplate.summarySample);

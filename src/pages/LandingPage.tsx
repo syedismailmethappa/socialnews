@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
-import { ArrowRight, Check, ChevronDown } from 'lucide-react';
+import { ArrowRight, Check, ChevronDown, Menu, X } from 'lucide-react';
 import { DEMO_IMAGES, DEMO_TEMPLATES } from '../data/demoData';
+import { useAppStore } from '../stores/useAppStore';
 
 const WORKFLOW_STEPS = [
   {
@@ -53,7 +54,17 @@ const FAQS = [
 export function LandingPage() {
   const [activeStep, setActiveStep] = useState(0);
   const [openFaq, setOpenFaq] = useState<number | null>(0);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const authStatus = useAppStore((s) => s.authStatus);
+  const enterDemoMode = useAppStore((s) => s.enterDemoMode);
+  const navigate = useNavigate();
   const currentStep = WORKFLOW_STEPS[activeStep];
+
+  const handleExploreDemo = () => {
+    setMobileMenuOpen(false);
+    enterDemoMode();
+    navigate('/app');
+  };
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#090D16] text-slate-900 dark:text-slate-100">
@@ -79,15 +90,103 @@ export function LandingPage() {
             </a>
           </nav>
 
-          <div className="flex items-center shrink-0">
-            <Link
-              to="/app"
-              className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#3B82F6] text-white hover:bg-[#2563EB] transition-colors whitespace-nowrap shrink-0"
-            >
-              Open Newsroom
-            </Link>
+          <div className="hidden md:flex items-center gap-3 shrink-0">
+            {authStatus === 'authenticated' ? (
+              <Link
+                to="/app"
+                className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#3B82F6] text-white hover:bg-[#2563EB] transition-colors whitespace-nowrap shrink-0"
+              >
+                Open Dashboard
+              </Link>
+            ) : (
+              <>
+                <Link
+                  to="/login"
+                  className="px-3.5 py-2 text-xs font-medium rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#151E30] transition-colors whitespace-nowrap shrink-0"
+                >
+                  Sign In
+                </Link>
+                <Link
+                  to="/signup"
+                  className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-[#1F2A40] text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-[#151E30] transition-colors whitespace-nowrap shrink-0"
+                >
+                  Sign Up
+                </Link>
+                <Link
+                  to="/signup"
+                  className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#3B82F6] text-white hover:bg-[#2563EB] transition-colors whitespace-nowrap shrink-0"
+                >
+                  Get Started
+                </Link>
+              </>
+            )}
           </div>
+
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen((v) => !v)}
+            className="md:hidden p-2 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#151E30]"
+            aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
+          >
+            {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+          </button>
         </div>
+
+        {/* Mobile navigation drawer */}
+        {mobileMenuOpen && (
+          <div className="md:hidden border-t border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] px-6 py-4 space-y-4">
+            <nav className="flex flex-col space-y-2.5 text-sm font-medium text-slate-700 dark:text-slate-200">
+              <a href="#workflow" onClick={() => setMobileMenuOpen(false)} className="py-1">Workflow</a>
+              <a href="#templates" onClick={() => setMobileMenuOpen(false)} className="py-1">Templates</a>
+              <a href="#pricing" onClick={() => setMobileMenuOpen(false)} className="py-1">Pricing</a>
+              <a href="#faq" onClick={() => setMobileMenuOpen(false)} className="py-1">FAQ</a>
+            </nav>
+            <div className="pt-3 border-t border-slate-200 dark:border-[#1F2A40] flex flex-col gap-2.5">
+              {authStatus === 'authenticated' ? (
+                <Link
+                  to="/app"
+                  onClick={() => setMobileMenuOpen(false)}
+                  className="w-full text-center px-4 py-2.5 text-sm font-semibold rounded-lg bg-[#3B82F6] text-white"
+                >
+                  Open Dashboard
+                </Link>
+              ) : (
+                <>
+                  <Link
+                    to="/signup"
+                    onClick={() => setMobileMenuOpen(false)}
+                    className="w-full text-center px-4 py-2.5 text-sm font-semibold rounded-lg bg-[#3B82F6] text-white"
+                  >
+                    Get Started
+                  </Link>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <Link
+                      to="/login"
+                      onClick={() => setMobileMenuOpen(false)}
+                      className="text-center px-4 py-2 text-sm font-medium rounded-lg border border-slate-300 dark:border-[#1F2A40]"
+                    >
+                      Sign In
+                    </Link>
+                    <Link
+                      to="/signup"
+                      onClick={() => setMobileMenuOpen(false)}
+                      className="text-center px-4 py-2 text-sm font-medium rounded-lg border border-slate-300 dark:border-[#1F2A40]"
+                    >
+                      Sign Up
+                    </Link>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleExploreDemo}
+                    className="w-full text-center px-4 py-2 text-xs font-medium text-slate-500 hover:text-slate-900 dark:hover:text-white"
+                  >
+                    Explore Demo (sample data)
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
       </header>
 
       {/* Hero Section */}
@@ -108,20 +207,29 @@ export function LandingPage() {
             <p className="text-base text-slate-600 dark:text-slate-400 max-w-xl leading-relaxed">
               Collect verified news from trusted RSS feeds, rank your top 10 daily headlines, design multilingual graphics in English, Tamil, and Hindi, render narrated 9:16 Reels, and publish through the official Instagram Graph API.
             </p>
-            <div className="flex flex-wrap items-center gap-4 pt-2">
+            <div className="flex flex-wrap items-center gap-3 pt-2">
               <Link
-                to="/app"
+                to={authStatus === 'authenticated' ? '/app' : '/signup'}
                 className="inline-flex items-center gap-2 px-5 py-3 rounded-lg bg-[#3B82F6] text-white text-sm font-semibold hover:bg-[#2563EB] transition-colors whitespace-nowrap"
               >
-                <span>Launch interactive demo</span>
+                <span>{authStatus === 'authenticated' ? 'Open Dashboard' : 'Get Started'}</span>
                 <ArrowRight className="w-4 h-4" />
               </Link>
-              <Link
-                to="/login"
-                className="px-5 py-3 rounded-lg border border-slate-300 dark:border-[#1F2A40] text-sm font-medium hover:bg-slate-100 dark:hover:bg-[#151E30] transition-colors whitespace-nowrap"
+              {authStatus !== 'authenticated' && (
+                <Link
+                  to="/login"
+                  className="px-5 py-3 rounded-lg border border-slate-300 dark:border-[#1F2A40] text-sm font-medium hover:bg-slate-100 dark:hover:bg-[#151E30] transition-colors whitespace-nowrap"
+                >
+                  Sign In
+                </Link>
+              )}
+              <button
+                type="button"
+                onClick={handleExploreDemo}
+                className="px-4 py-3 rounded-lg text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-[#151E30] transition-colors whitespace-nowrap"
               >
-                Sign in
-              </Link>
+                Explore Demo
+              </button>
             </div>
             <p className="text-xs text-slate-500">
               Django 5.2 LTS · Neon PostgreSQL · Google Gemini · Official Meta Graph API

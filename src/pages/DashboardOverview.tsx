@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAppStore } from '../stores/useAppStore';
+import { extractApiError, newspilotApi } from '../services/api';
 import { formatIstTime } from '../utils/cn';
 
 const PIPELINE_DATA = [
@@ -41,6 +42,8 @@ export function DashboardOverview() {
     workspaces,
     activeWorkspaceId,
     backendConnected,
+    isDemoMode,
+    authStatus,
     toggleAutomationPaused,
   } = useAppStore();
   const navigate = useNavigate();
@@ -54,12 +57,21 @@ export function DashboardOverview() {
   const failedCount = scheduledPosts.filter((p) => p.status === 'failed').length;
   const activeSources = sources.filter((s) => s.enabled).length;
 
-  const notifyPreviewAction = (action: string) => {
-    if (!backendConnected) {
-      toast.info(`${action} requires the connected Django backend (Preview Mode).`);
+  const notifyAction = async (action: string) => {
+    if (isDemoMode) {
+      toast.info(`${action} is disabled in Demo Mode. Sign in to run real pipelines.`);
       return;
     }
-    toast.success(`${action} queued.`);
+    if (!backendConnected || !activeWorkspace) {
+      toast.error(`${action} requires a connected Django backend and workspace.`);
+      return;
+    }
+    try {
+      await newspilotApi.news.collect(activeWorkspace.id);
+      toast.success(`${action} queued.`);
+    } catch (err) {
+      toast.error(extractApiError(err, `Failed to queue ${action.toLowerCase()}.`).message);
+    }
   };
 
   return (
@@ -69,15 +81,17 @@ export function DashboardOverview() {
         <div>
           <h1 className="font-display text-2xl font-bold tracking-tight">Newsroom Overview</h1>
           <p className="text-sm text-slate-500 mt-1">
-            {backendConnected
-              ? 'Live metrics from Django & Neon PostgreSQL.'
-              : 'Showing clearly labeled demo dataset until the Django backend is connected.'}
+            {isDemoMode
+              ? 'Isolated sample dataset (Demo Mode).'
+              : activeWorkspace
+              ? `Live workspace: ${activeWorkspace.name} (${activeWorkspace.timezone}).`
+              : 'Live metrics from Django & Neon PostgreSQL.'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
-            onClick={() => notifyPreviewAction('News collection')}
+            onClick={() => void notifyAction('News collection')}
             className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold hover:bg-[#2563EB] transition-colors whitespace-nowrap"
           >
             <RefreshCw className="w-3.5 h-3.5" />
@@ -97,16 +111,30 @@ export function DashboardOverview() {
             <Film className="w-3.5 h-3.5" />
             <span>Video studio</span>
           </button>
-          <button
-            onClick={() => {
-              toggleAutomationPaused();
-              toast.success(activeWorkspace.automationPaused ? 'Automation resumed.' : 'Automation paused.');
-            }}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-xs font-medium hover:bg-slate-50 dark:hover:bg-[#151E30] transition-colors whitespace-nowrap"
-          >
-            {activeWorkspace.automationPaused ? <PlayCircle className="w-3.5 h-3.5 text-emerald-500" /> : <PauseCircle className="w-3.5 h-3.5 text-red-500" />}
-            <span>{activeWorkspace.automationPaused ? 'Resume' : 'Pause'}</span>
-          </button>
+          {activeWorkspace && (
+            <button
+              onClick={async () => {
+                if (authStatus === 'authenticated') {
+                  try {
+                    if (activeWorkspace.automationPaused) {
+                      await newspilotApi.automation.resume(activeWorkspace.id);
+                    } else {
+                      await newspilotApi.automation.pause(activeWorkspace.id);
+                    }
+                  } catch (err) {
+                    toast.error(extractApiError(err, 'Could not update pause state.').message);
+                    return;
+                  }
+                }
+                toggleAutomationPaused();
+                toast.success(activeWorkspace.automationPaused ? 'Automation resumed.' : 'Automation paused.');
+              }}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-xs font-medium hover:bg-slate-50 dark:hover:bg-[#151E30] transition-colors whitespace-nowrap"
+            >
+              {activeWorkspace.automationPaused ? <PlayCircle className="w-3.5 h-3.5 text-emerald-500" /> : <PauseCircle className="w-3.5 h-3.5 text-red-500" />}
+              <span>{activeWorkspace.automationPaused ? 'Resume' : 'Pause'}</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -115,7 +143,7 @@ export function DashboardOverview() {
         {[
           { label: 'Collected stories', value: articles.length, sub: `${activeSources} active feeds` },
           { label: 'Verified stories', value: verifiedCount, sub: 'Multi-source / approved' },
-          { label: 'Top 10 selected', value: topTenCount, sub: `Limit ${activeWorkspace.dailyNewsLimit}/day` },
+          { label: 'Top 10 selected', value: topTenCount, sub: `Limit ${activeWorkspace?.dailyNewsLimit ?? 10}/day` },
           { label: 'Templates ready', value: templates.length, sub: 'EN / TA / HI presets' },
           { label: 'Video projects', value: videoProjects.length, sub: '9:16 H.264 Reels' },
           { label: 'Published / Failed', value: `${publishedCount} / ${failedCount}`, sub: 'Official Graph API' },
@@ -219,7 +247,7 @@ export function DashboardOverview() {
                       {post.postType}
                     </td>
                     <td className="py-3.5 px-4 font-mono text-xs tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                      {formatIstTime(post.scheduledFor, activeWorkspace.timezone)}
+                      {formatIstTime(post.scheduledFor, activeWorkspace?.timezone || 'Asia/Kolkata')}
                     </td>
                     <td className="py-3.5 px-6 text-right text-xs font-medium capitalize">
                       <span

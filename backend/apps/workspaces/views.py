@@ -14,7 +14,11 @@ class WorkspaceViewSet(viewsets.ModelViewSet):
         return Workspace.objects.filter(members__user=self.request.user).distinct()
 
     def perform_create(self, serializer):
-        ws = serializer.save(owner=self.request.user)
+        ws = serializer.save(
+            owner=self.request.user,
+            timezone=serializer.validated_data.get("timezone") or "Asia/Kolkata",
+            automation_mode=serializer.validated_data.get("automation_mode") or Workspace.AutomationMode.APPROVAL,
+        )
         WorkspaceMember.objects.create(workspace=ws, user=self.request.user, role=WorkspaceMember.Role.OWNER)
         BrandKit.objects.create(workspace=ws, brand_name=ws.name)
 

@@ -64,20 +64,24 @@ export function CommandPalette() {
       { id: 'brand', label: 'Brand kit', group: 'Navigate', icon: Palette, run: () => navigate('/app/brand-kit') },
       { id: 'analytics', label: 'Analytics', group: 'Navigate', icon: BarChart3, run: () => navigate('/app/analytics') },
       { id: 'settings', label: 'Workspace settings', group: 'Navigate', icon: Settings, run: () => navigate('/app/settings') },
-      {
-        id: 'pause',
-        label: activeWorkspace.automationPaused ? 'Resume automation' : 'Emergency pause automation',
-        group: 'Actions',
-        icon: activeWorkspace.automationPaused ? PlayCircle : PauseCircle,
-        run: () => {
-          toggleAutomationPaused();
-          toast.success(
-            activeWorkspace.automationPaused
-              ? 'Automation resumed (preview state).'
-              : 'Emergency pause activated — publishing blocked.'
-          );
-        },
-      },
+      ...(activeWorkspace
+        ? [
+            {
+              id: 'pause',
+              label: activeWorkspace.automationPaused ? 'Resume automation' : 'Emergency pause automation',
+              group: 'Actions',
+              icon: activeWorkspace.automationPaused ? PlayCircle : PauseCircle,
+              run: () => {
+                toggleAutomationPaused();
+                toast.success(
+                  activeWorkspace.automationPaused
+                    ? 'Automation resumed.'
+                    : 'Emergency pause activated — publishing blocked.'
+                );
+              },
+            },
+          ]
+        : []),
       {
         id: 'theme',
         label: `Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`,
@@ -86,7 +90,7 @@ export function CommandPalette() {
         run: toggleTheme,
       },
     ],
-    [activeWorkspace.automationPaused, navigate, theme, toggleAutomationPaused, toggleTheme]
+    [activeWorkspace, navigate, theme, toggleAutomationPaused, toggleTheme]
   );
 
   const filtered = actions.filter((a) =>

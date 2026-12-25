@@ -24,6 +24,24 @@ export type PostStatus =
   | 'failed'
   | 'cancelled';
 
+export type AuthStatus = 'initializing' | 'authenticated' | 'demo' | 'unauthenticated';
+
+export interface AuthUserProfile {
+  avatarUrl: string;
+  jobTitle: string;
+  preferredLanguage: LanguageCode;
+  timezone: string;
+  theme: 'dark' | 'light';
+}
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  fullName: string;
+  dateJoined?: string;
+  profile: AuthUserProfile;
+}
+
 export interface Workspace {
   id: string;
   name: string;

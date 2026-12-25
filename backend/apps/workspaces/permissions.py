@@ -1,6 +1,16 @@
 """Workspace authorization and tenant isolation helpers."""
+import uuid
 from rest_framework import permissions
 from apps.workspaces.models import WorkspaceMember
+
+
+def _parse_uuid(value):
+    if not value:
+        return None
+    try:
+        return uuid.UUID(str(value))
+    except (ValueError, TypeError, AttributeError):
+        return None
 
 
 class IsWorkspaceMember(permissions.BasePermission):
@@ -9,18 +19,24 @@ class IsWorkspaceMember(permissions.BasePermission):
     def has_permission(self, request, view):
         if not request.user or not request.user.is_authenticated:
             return False
-        ws_id = (
+        raw_ws_id = (
             request.headers.get("X-Workspace-Id")
             or request.query_params.get("workspace_id")
             or (request.data.get("workspace") if isinstance(request.data, dict) else None)
         )
-        if not ws_id:
+        if not raw_ws_id:
             return True  # Queryset filtering restricts results to user's workspaces
+        ws_id = _parse_uuid(raw_ws_id)
+        if not ws_id:
+            return False
         return WorkspaceMember.objects.filter(workspace_id=ws_id, user=request.user).exists()
 
     def has_object_permission(self, request, view, obj):
         workspace_id = getattr(obj, "workspace_id", None) or getattr(obj, "id", None)
-        return WorkspaceMember.objects.filter(workspace_id=workspace_id, user=request.user).exists()
+        ws_id = _parse_uuid(workspace_id)
+        if not ws_id:
+            return False
+        return WorkspaceMember.objects.filter(workspace_id=ws_id, user=request.user).exists()
 
 
 class CanEditWorkspace(permissions.BasePermission):
@@ -33,14 +49,14 @@ class CanEditWorkspace(permissions.BasePermission):
     }
 
     def has_object_permission(self, request, view, obj):
+        workspace_id = getattr(obj, "workspace_id", None) or getattr(obj, "id", None)
+        ws_id = _parse_uuid(workspace_id)
+        if not ws_id:
+            return False
         if request.method in permissions.SAFE_METHODS:
-            return WorkspaceMember.objects.filter(
-                workspace_id=getattr(obj, "workspace_id", getattr(obj, "id", None)),
-                user=request.user,
-            ).exists()
-        workspace_id = getattr(obj, "workspace_id", getattr(obj, "id", None))
+            return WorkspaceMember.objects.filter(workspace_id=ws_id, user=request.user).exists()
         return WorkspaceMember.objects.filter(
-            workspace_id=workspace_id,
+            workspace_id=ws_id,
             user=request.user,
             role__in=self.ALLOWED_WRITE_ROLES,
         ).exists()
@@ -55,7 +71,10 @@ class WorkspaceScopedQuerySetMixin:
     def filter_by_workspace(self, queryset):
         ws_ids = list(self.get_workspace_ids())
         queryset = queryset.filter(workspace_id__in=ws_ids)
-        requested_ws = self.request.headers.get("X-Workspace-Id") or self.request.query_params.get("workspace_id")
-        if requested_ws:
+        raw_requested_ws = self.request.headers.get("X-Workspace-Id") or self.request.query_params.get("workspace_id")
+        if raw_requested_ws:
+            requested_ws = _parse_uuid(raw_requested_ws)
+            if not requested_ws:
+                return queryset.none()
             queryset = queryset.filter(workspace_id=requested_ws)
         return queryset

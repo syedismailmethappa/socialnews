@@ -1,9 +1,13 @@
-import { Info } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import { Info, LogIn } from 'lucide-react';
 import { useAppStore } from '../../stores/useAppStore';
 
 export function PreviewBanner() {
-  const backendConnected = useAppStore((s) => s.backendConnected);
-  if (backendConnected) return null;
+  const authStatus = useAppStore((s) => s.authStatus);
+  const exitDemoMode = useAppStore((s) => s.exitDemoMode);
+  const navigate = useNavigate();
+
+  if (authStatus !== 'demo') return null;
 
   return (
     <div className="w-full border-b border-amber-500/25 bg-amber-50 dark:bg-amber-500/10 px-4 py-2">
@@ -11,12 +15,20 @@ export function PreviewBanner() {
         <div className="flex items-center gap-2">
           <Info className="w-3.5 h-3.5 shrink-0" />
           <span>
-            <strong className="font-semibold">Preview Mode</strong> — Showing clearly labeled demo data. Live Instagram publishing, OAuth, and FFmpeg video rendering require connecting the Django backend.
+            <strong className="font-semibold">Demo Mode</strong> — Isolated sample workspace. Real credentials, Instagram publishing, and AI execution are disabled.
           </span>
         </div>
-        <span className="font-mono text-[11px] opacity-80 whitespace-nowrap">
-          Django 5.2 + Neon PostgreSQL + GitHub Actions
-        </span>
+        <button
+          type="button"
+          onClick={() => {
+            exitDemoMode();
+            navigate('/login');
+          }}
+          className="inline-flex items-center gap-1.5 font-semibold underline-offset-2 hover:underline whitespace-nowrap"
+        >
+          <LogIn className="w-3.5 h-3.5" />
+          <span>Exit demo &amp; sign in</span>
+        </button>
       </div>
     </div>
   );
