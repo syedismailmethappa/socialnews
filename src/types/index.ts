@@ -132,6 +132,7 @@ export interface ContentTemplate {
   accentColor: string;
   secondaryColor?: string;
   bgColor: string;
+  bgGradientEnd?: string;
   textColor: string;
   mutedColor?: string;
   headlineFontSize?: number;

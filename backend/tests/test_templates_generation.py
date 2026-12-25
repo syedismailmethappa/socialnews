@@ -199,3 +199,97 @@ class TemplateAndGraphicGenerationTests(TestCase):
         ids_b = {row["id"] for row in (list_b.json().get("results", list_b.json()))}
         self.assertNotIn(tpl_id, ids_b)
         self.assertEqual(ContentTemplate.objects.filter(is_system_preset=True).count(), 10)
+
+    def test_bundled_noto_fonts_and_glyph_coverage_en_ta_hi_mixed(self):
+        from apps.templates.font_engine import get_font_diagnostics, segment_script_runs, verify_text_glyph_coverage
+
+        diag = get_font_diagnostics()
+        self.assertTrue(diag["all_bundled_fonts_present"], f"Missing bundled fonts: {diag}")
+        for script in ("en", "ta", "hi"):
+            for weight in ("regular", "bold"):
+                self.assertGreater(diag["files"][script][weight]["glyph_count"], 100)
+
+        self.assertEqual(verify_text_glyph_coverage("Breaking News 2026", "en", "bold"), [])
+        self.assertEqual(verify_text_glyph_coverage("தமிழ்நாடு செய்தி சுருக்கம் முக்கிய அறிவிப்பு", "ta", "bold"), [])
+        self.assertEqual(verify_text_glyph_coverage("भारत मुख्य समाचार विवरण", "hi", "bold"), [])
+        self.assertEqual(verify_text_glyph_coverage("AI மற்றும் தமிழ்நாடு 2026", "ta", "bold"), [])
+
+        runs = segment_script_runs("AI மற்றும் தமிழ்நாடு 2026", default_script="ta")
+        self.assertTrue(any(r.script == "en" for r in runs))
+        self.assertTrue(any(r.script == "ta" for r in runs))
+
+    def test_bbc_world_south_africa_not_classified_as_india(self):
+        from apps.news.classifier import classify_article
+
+        res = classify_article(
+            title="South Africa parliament debates new energy grid plan",
+            excerpt="Lawmakers in Cape Town reviewed utility reforms for Johannesburg and Durban.",
+            canonical_url="https://www.bbc.co.uk/news/world-africa-123456",
+            source_name="BBC World",
+            source_url="https://feeds.bbci.co.uk/news/world/rss.xml",
+            source_category="india",  # Even with stale source metadata
+            source_region="India",
+        )
+        self.assertEqual(res["category"], "world")
+        self.assertEqual(res["region"], "South Africa")
+
+        # Reclassify endpoint updates existing misclassified DB row
+        bad_art = NewsArticle.objects.create(
+            workspace=self.ws_a,
+            title="South Africa flood recovery continues in Durban",
+            canonical_url="https://www.bbc.co.uk/news/world-africa-999999",
+            content_hash="hash-za-1",
+            publisher_name="BBC World",
+            excerpt="Officials in Pretoria coordinate emergency assistance.",
+            category="india",
+            region="India",
+            language="en",
+            published_at=timezone.now(),
+        )
+        self.client.force_authenticate(user=self.user_a)
+        resp = self.client.post("/api/v1/news/reclassify/", format="json", HTTP_X_WORKSPACE_ID=str(self.ws_a.id))
+        self.assertEqual(resp.status_code, 200)
+        bad_art.refresh_from_db()
+        self.assertEqual(bad_art.category, "world")
+        self.assertEqual(bad_art.region, "South Africa")
+
+    def test_honest_verification_kicker_prevents_false_verified_label(self):
+        from apps.news.classifier import get_verification_kicker, is_article_genuinely_verified
+
+        single = NewsArticle.objects.create(
+            workspace=self.ws_a,
+            title="Single source international update",
+            canonical_url="https://example.com/single-1",
+            content_hash="hash-s1",
+            publisher_name="BBC World",
+            excerpt="Initial report awaiting corroboration.",
+            category="world",
+            region="Global",
+            verification_status=NewsArticle.VerificationStatus.SINGLE_SOURCE,
+            editorial_status=NewsArticle.EditorialStatus.PENDING,
+            published_at=timezone.now(),
+        )
+        self.assertFalse(is_article_genuinely_verified(single))
+        self.assertEqual(get_verification_kicker(single), "SINGLE SOURCE")
+        self.assertFalse(is_article_genuinely_verified(self.sensitive_article))
+        self.assertEqual(get_verification_kicker(self.sensitive_article), "NEEDS REVIEW")
+        self.assertTrue(is_article_genuinely_verified(self.article_ta))
+        self.assertEqual(get_verification_kicker(self.article_ta), "VERIFIED BRIEF")
+
+    @patch("apps.templates.font_engine.detect_shaping_engine", return_value="none")
+    def test_missing_shaping_engine_returns_422_never_tofu_boxes(self, _mock_engine):
+        from apps.templates.font_engine import FontRenderingError, ensure_renderable
+
+        with self.assertRaises(FontRenderingError):
+            ensure_renderable("தமிழ்நாடு செய்தி", language="ta", weight="bold")
+
+        self.client.force_authenticate(user=self.user_a)
+        resp = self.client.post(
+            "/api/v1/templates/generate/",
+            {"article_id": str(self.article_ta.id), "language": "ta", "upload_to_cloudinary": False},
+            format="json",
+            HTTP_X_WORKSPACE_ID=str(self.ws_a.id),
+        )
+        self.assertEqual(resp.status_code, 422)
+        self.assertIn("shaping", resp.json()["detail"].lower())
+

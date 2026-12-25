@@ -15,11 +15,13 @@ from rest_framework.routers import DefaultRouter
 
 from apps.media.models import MediaAsset
 from apps.media.urls import MediaAssetSerializer, _configure_cloudinary
+from apps.news.classifier import classify_article, get_verification_kicker
 from apps.news.models import NewsArticle, NewsSummary
 from apps.publishing.models import ContentDraft
 from apps.workspaces.models import BrandKit, WorkspaceMember
 from apps.workspaces.permissions import WorkspaceScopedQuerySetMixin
 
+from .font_engine import FontRenderingError, get_font_diagnostics
 from .models import ContentTemplate, TemplateVersion
 from .presets import ensure_system_presets, select_preset_for_category
 from .renderer import render_news_graphic
@@ -147,19 +149,33 @@ def _build_article_graphic_context(
         )
 
     bk = _brand_kit_dict(workspace)
+    source_obj = article.primary_source
+    classification = classify_article(
+        title=article.title,
+        excerpt=article.excerpt,
+        canonical_url=article.canonical_url,
+        source_name=article.publisher_name or (source_obj.name if source_obj else ""),
+        source_url=source_obj.url if source_obj else "",
+        source_category=article.category,
+        source_region=article.region,
+    )
+    resolved_category = classification["category"]
+    resolved_region = classification["region"]
+
     context = {
         "headline": (summary_obj.headline if summary_obj and summary_obj.headline else article.title),
         "summary": (summary_obj.summary if summary_obj and summary_obj.summary else article.excerpt),
-        "category": (article.category or "Daily News").replace("_", " ").title(),
-        "badge": (article.category or "Daily News").replace("_", " ").upper(),
-        "kicker": "VERIFIED BRIEF" if article.verification_status in {"multiple_sources", "approved"} else "EDITORIAL DRAFT",
+        "category": resolved_category,
+        "region": resolved_region,
+        "badge": resolved_category.replace("_", " ").upper(),
+        "kicker": get_verification_kicker(article),
         "date": _format_ist_date(article.published_at, workspace.timezone),
         "source": article.publisher_name or "Verified Source",
         "brand_name": bk["brand_name"],
         "logo_url": bk["logo_url"],
     }
     if overrides and isinstance(overrides, dict):
-        for key in ("headline", "summary", "category", "badge", "kicker", "date", "source", "brand_name", "logo_url"):
+        for key in ("headline", "summary", "category", "region", "badge", "kicker", "date", "source", "brand_name", "logo_url"):
             if key in overrides and overrides[key] is not None and str(overrides[key]).strip() != "":
                 context[key] = str(overrides[key]).strip()
     return context, warnings
@@ -222,6 +238,10 @@ class ContentTemplateViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet
         qs = template.versions.select_related("created_by").order_by("-version_number")
         return Response(TemplateVersionSerializer(qs, many=True).data)
 
+    @action(detail=False, methods=["get"], url_path="font-status")
+    def font_status(self, request):
+        return Response(get_font_diagnostics())
+
     @action(detail=True, methods=["post"])
     def render(self, request, pk=None):
         template = self.get_object()
@@ -235,20 +255,25 @@ class ContentTemplateViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet
         format_key = str(request.data.get("format") or template.format or "1080x1350")
         language = str(request.data.get("language") or template.language or "en")
 
-        png_bytes, meta = render_news_graphic(
-            format_key=format_key,
-            context=context,
-            language=language,
-            brand_accent=str(request.data.get("brand_accent") or merged_canvas.get("accentColor") or "#3B82F6"),
-            canvas_json=merged_canvas,
-            brand_kit=brand_kit,
-        )
+        try:
+            png_bytes, meta = render_news_graphic(
+                format_key=format_key,
+                context=context,
+                language=language,
+                brand_accent=str(request.data.get("brand_accent") or merged_canvas.get("accentColor") or "#3B82F6"),
+                canvas_json=merged_canvas,
+                brand_kit=brand_kit,
+            )
+        except FontRenderingError as exc:
+            return Response({"detail": str(exc), "font_diagnostics": get_font_diagnostics()}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
+
         resp = HttpResponse(png_bytes, content_type="image/png")
         resp["X-Image-Width"] = str(meta["width"])
         resp["X-Image-Height"] = str(meta["height"])
         resp["X-Layout-Variant"] = meta["layout_variant"]
+        resp["X-Shaping-Engine"] = meta["shaping_engine"]
         resp["X-Overflow-Warning"] = "true" if meta["overflow_detected"] else "false"
-        resp["Access-Control-Expose-Headers"] = "X-Image-Width, X-Image-Height, X-Layout-Variant, X-Overflow-Warning"
+        resp["Access-Control-Expose-Headers"] = "X-Image-Width, X-Image-Height, X-Layout-Variant, X-Shaping-Engine, X-Overflow-Warning"
         return resp
 
     @action(detail=True, methods=["post"])
@@ -281,6 +306,16 @@ class ContentTemplateViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet
         if language not in {"en", "ta", "hi"}:
             language = "en"
 
+        brand_kit = _brand_kit_dict(workspace)
+        overrides = request.data.get("overrides") if isinstance(request.data.get("overrides"), dict) else {}
+        context, warnings = _build_article_graphic_context(article, language, workspace, overrides=overrides)
+
+        # Persist corrected classification if the article was previously misclassified (e.g., BBC World -> India)
+        if context["category"] != article.category or context["region"] != article.region:
+            article.category = context["category"]
+            article.region = context["region"]
+            article.save(update_fields=["category", "region", "updated_at"])
+
         template = explicit_template
         template_id = request.data.get("template_id")
         if template is None and template_id:
@@ -288,7 +323,7 @@ class ContentTemplateViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet
                 Q(id=template_id) & (Q(workspace=workspace) | Q(is_system_preset=True))
             ).first()
         if template is None:
-            template = select_preset_for_category(article.category)
+            template = select_preset_for_category(context["category"])
         if template is None:
             return Response({"detail": "No news template available."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
@@ -297,19 +332,21 @@ class ContentTemplateViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet
         if isinstance(incoming_canvas, dict):
             merged_canvas.update(incoming_canvas)
 
-        brand_kit = _brand_kit_dict(workspace)
-        overrides = request.data.get("overrides") if isinstance(request.data.get("overrides"), dict) else {}
-        context, warnings = _build_article_graphic_context(article, language, workspace, overrides=overrides)
-
         format_key = str(request.data.get("format") or template.format or "1080x1350")
-        png_bytes, meta = render_news_graphic(
-            format_key=format_key,
-            context=context,
-            language=language,
-            brand_accent=str(merged_canvas.get("accentColor") or brand_kit.get("accent_color") or "#3B82F6"),
-            canvas_json=merged_canvas,
-            brand_kit=brand_kit,
-        )
+        try:
+            png_bytes, meta = render_news_graphic(
+                format_key=format_key,
+                context=context,
+                language=language,
+                brand_accent=str(merged_canvas.get("accentColor") or brand_kit.get("accent_color") or "#3B82F6"),
+                canvas_json=merged_canvas,
+                brand_kit=brand_kit,
+            )
+        except FontRenderingError as exc:
+            return Response(
+                {"detail": str(exc), "font_diagnostics": get_font_diagnostics()},
+                status=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            )
         if meta["overflow_detected"]:
             warnings.append("Long headline or summary was auto-fitted and clipped with ellipsis inside safe margins.")
 
@@ -386,6 +423,10 @@ class ContentTemplateViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet
                 "article_id": str(article.id),
                 "template_id": str(template.id),
                 "template_name": template.name,
+                "classified_category": context["category"],
+                "classified_region": context["region"],
+                "kicker": context["kicker"],
+                "shaping_engine": meta["shaping_engine"],
                 "dimensions": {"width": meta["width"], "height": meta["height"]},
                 "overflow_detected": meta["overflow_detected"],
                 "warnings": warnings,

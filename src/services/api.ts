@@ -273,6 +273,7 @@ export const newspilotApi = {
     detail: (id: string) => apiClient.get(`/news/${id}/`),
     update: (id: string, payload: Record<string, unknown>) => apiClient.patch(`/news/${id}/`, payload),
     collect: (workspace_id: string) => apiClient.post('/news/collect/', { workspace_id }),
+    reclassify: () => apiClient.post('/news/reclassify/'),
     topHeadlines: (workspace_id: string) => apiClient.get('/news/top-headlines/', { params: { workspace_id } }),
     verify: (id: string) => apiClient.post(`/news/${id}/verify/`),
     summarize: (id: string, language: 'en' | 'ta' | 'hi') => apiClient.post(`/news/${id}/summarize/`, { language }),
@@ -281,6 +282,7 @@ export const newspilotApi = {
   },
   templates: {
     list: () => apiClient.get('/templates/'),
+    fontStatus: () => apiClient.get('/templates/font-status/'),
     create: (payload: Record<string, unknown>) => apiClient.post('/templates/', payload),
     update: (id: string, payload: Record<string, unknown>) => apiClient.patch(`/templates/${id}/`, payload),
     remove: (id: string) => apiClient.delete(`/templates/${id}/`),

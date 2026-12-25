@@ -1,12 +1,12 @@
 """
-Professional news template presets (10 system layouts) shared between Template Studio
-and the server-side Pillow graphic renderer.
+10 redesigned professional news graphic presets shared between Template Studio
+and the server-side Pillow graphic renderer (1080x1350 Instagram portrait).
 """
 from __future__ import annotations
 
 from typing import Any
 
-SAFE_MARGIN_PX = 72
+SAFE_MARGIN_PX = 68
 
 SYSTEM_NEWS_PRESETS: list[dict[str, Any]] = [
     {
@@ -19,18 +19,19 @@ SYSTEM_NEWS_PRESETS: list[dict[str, Any]] = [
             "badgeText": "BREAKING NEWS",
             "kickerText": "DEVELOPING STORY",
             "accentColor": "#EF4444",
-            "secondaryColor": "#991B1B",
+            "secondaryColor": "#7F1D1D",
             "bgColor": "#090D16",
-            "textColor": "#F8FAFC",
-            "mutedColor": "#CBD5E1",
-            "headlineFontSize": 66,
-            "summaryFontSize": 32,
+            "bgGradientEnd": "#1F0A10",
+            "textColor": "#FFFFFF",
+            "mutedColor": "#FECACA",
+            "headlineFontSize": 84,
+            "summaryFontSize": 38,
             "showLogo": True,
             "showDate": True,
             "showSource": True,
             "safeMargin": SAFE_MARGIN_PX,
             "headlineSample": "Major development confirmed across multiple verified sources",
-            "summarySample": "Key verified facts, official statement details, and regional impact summarized for readers.",
+            "summarySample": "Key verified facts, official statement details, and regional impact summarized clearly for readers.",
         },
     },
     {
@@ -44,16 +45,17 @@ SYSTEM_NEWS_PRESETS: list[dict[str, Any]] = [
             "kickerText": "TOP HEADLINE",
             "accentColor": "#3B82F6",
             "secondaryColor": "#1E3A8A",
-            "bgColor": "#0F1624",
-            "textColor": "#F1F5F9",
-            "mutedColor": "#94A3B8",
-            "headlineFontSize": 62,
-            "summaryFontSize": 32,
+            "bgColor": "#0A1020",
+            "bgGradientEnd": "#12213F",
+            "textColor": "#F8FAFC",
+            "mutedColor": "#CBD5E1",
+            "headlineFontSize": 80,
+            "summaryFontSize": 37,
             "showLogo": True,
             "showDate": True,
             "showSource": True,
             "safeMargin": SAFE_MARGIN_PX,
-            "headlineSample": "Today's top verified briefing across policy, economy, and technology",
+            "headlineSample": "Today's top briefing across policy, economy, and technology",
             "summarySample": "Concise editorial context drawn from primary reporting and corroborated news sources.",
         },
     },
@@ -64,21 +66,22 @@ SYSTEM_NEWS_PRESETS: list[dict[str, Any]] = [
         "language": "en",
         "canvas_json": {
             "layoutVariant": "world",
-            "badgeText": "WORLD",
+            "badgeText": "WORLD NEWS",
             "kickerText": "GLOBAL AFFAIRS",
             "accentColor": "#0EA5E9",
             "secondaryColor": "#0C4A6E",
-            "bgColor": "#0B1220",
-            "textColor": "#F1F5F9",
-            "mutedColor": "#94A3B8",
-            "headlineFontSize": 60,
-            "summaryFontSize": 31,
+            "bgColor": "#071324",
+            "bgGradientEnd": "#0F2942",
+            "textColor": "#F8FAFC",
+            "mutedColor": "#BAE6FD",
+            "headlineFontSize": 80,
+            "summaryFontSize": 37,
             "showLogo": True,
             "showDate": True,
             "showSource": True,
             "safeMargin": SAFE_MARGIN_PX,
             "headlineSample": "Global leaders outline joint framework on energy and trade resilience",
-            "summarySample": "International correspondents report on policy commitments and timeline announced at the summit.",
+            "summarySample": "International correspondents report on policy commitments and timelines announced at the summit.",
         },
     },
     {
@@ -88,15 +91,16 @@ SYSTEM_NEWS_PRESETS: list[dict[str, Any]] = [
         "language": "en",
         "canvas_json": {
             "layoutVariant": "india",
-            "badgeText": "INDIA",
+            "badgeText": "INDIA NEWS",
             "kickerText": "NATIONAL DESK",
             "accentColor": "#F97316",
             "secondaryColor": "#16A34A",
             "bgColor": "#0B1120",
-            "textColor": "#F8FAFC",
-            "mutedColor": "#CBD5E1",
-            "headlineFontSize": 60,
-            "summaryFontSize": 32,
+            "bgGradientEnd": "#1A192D",
+            "textColor": "#FFFFFF",
+            "mutedColor": "#FED7AA",
+            "headlineFontSize": 80,
+            "summaryFontSize": 37,
             "showLogo": True,
             "showDate": True,
             "showSource": True,
@@ -116,11 +120,12 @@ SYSTEM_NEWS_PRESETS: list[dict[str, Any]] = [
             "kickerText": "STATE DESK",
             "accentColor": "#14B8A6",
             "secondaryColor": "#0F766E",
-            "bgColor": "#08141A",
+            "bgColor": "#05191F",
+            "bgGradientEnd": "#0B2F35",
             "textColor": "#F0FDFA",
             "mutedColor": "#99F6E4",
-            "headlineFontSize": 56,
-            "summaryFontSize": 30,
+            "headlineFontSize": 70,
+            "summaryFontSize": 35,
             "showLogo": True,
             "showDate": True,
             "showSource": True,
@@ -137,20 +142,21 @@ SYSTEM_NEWS_PRESETS: list[dict[str, Any]] = [
         "canvas_json": {
             "layoutVariant": "technology",
             "badgeText": "TECH & AI",
-            "kickerText": "INNOVATION",
+            "kickerText": "INNOVATION DESK",
             "accentColor": "#8B5CF6",
             "secondaryColor": "#3B82F6",
-            "bgColor": "#0A0D18",
+            "bgColor": "#0A0B1A",
+            "bgGradientEnd": "#1A1336",
             "textColor": "#F5F3FF",
-            "mutedColor": "#CBD5E1",
-            "headlineFontSize": 60,
-            "summaryFontSize": 31,
+            "mutedColor": "#DDD6FE",
+            "headlineFontSize": 80,
+            "summaryFontSize": 37,
             "showLogo": True,
             "showDate": True,
             "showSource": True,
             "safeMargin": SAFE_MARGIN_PX,
             "headlineSample": "Next-generation AI systems set new benchmarks in safety and speed",
-            "summarySample": "What researchers and engineering teams announced, and how it affects real-world workflows.",
+            "summarySample": "What researchers and engineering teams announced, and how it changes real-world workflows.",
         },
     },
     {
@@ -164,11 +170,12 @@ SYSTEM_NEWS_PRESETS: list[dict[str, Any]] = [
             "kickerText": "MARKETS & ECONOMY",
             "accentColor": "#1D4ED8",
             "secondaryColor": "#0F172A",
-            "bgColor": "#F8FAFC",
+            "bgColor": "#FFFFFF",
+            "bgGradientEnd": "#E8EEF7",
             "textColor": "#0F172A",
             "mutedColor": "#475569",
-            "headlineFontSize": 58,
-            "summaryFontSize": 31,
+            "headlineFontSize": 78,
+            "summaryFontSize": 36,
             "showLogo": True,
             "showDate": True,
             "showSource": True,
@@ -188,16 +195,17 @@ SYSTEM_NEWS_PRESETS: list[dict[str, Any]] = [
             "kickerText": "MATCH REPORT",
             "accentColor": "#DC2626",
             "secondaryColor": "#F59E0B",
-            "bgColor": "#111827",
+            "bgColor": "#0F1218",
+            "bgGradientEnd": "#211014",
             "textColor": "#FFFFFF",
-            "mutedColor": "#D1D5DB",
-            "headlineFontSize": 64,
-            "summaryFontSize": 31,
+            "mutedColor": "#FDE68A",
+            "headlineFontSize": 84,
+            "summaryFontSize": 37,
             "showLogo": True,
             "showDate": True,
             "showSource": True,
             "safeMargin": SAFE_MARGIN_PX,
-            "headlineSample": "Thrilling final over seals decisive series victory in front of packed crowd",
+            "headlineSample": "Thrilling final over seals decisive series victory before packed crowd",
             "summarySample": "Standout performances, turning points, and updated tournament standings.",
         },
     },
@@ -212,11 +220,12 @@ SYSTEM_NEWS_PRESETS: list[dict[str, Any]] = [
             "kickerText": "RESEARCH & SPACE",
             "accentColor": "#06B6D4",
             "secondaryColor": "#0E7490",
-            "bgColor": "#07111E",
+            "bgColor": "#06101E",
+            "bgGradientEnd": "#0A283A",
             "textColor": "#ECFEFF",
             "mutedColor": "#A5F3FC",
-            "headlineFontSize": 58,
-            "summaryFontSize": 31,
+            "headlineFontSize": 78,
+            "summaryFontSize": 37,
             "showLogo": True,
             "showDate": True,
             "showSource": True,
@@ -236,16 +245,17 @@ SYSTEM_NEWS_PRESETS: list[dict[str, Any]] = [
             "kickerText": "NEWSROOM NOTE",
             "accentColor": "#18181B",
             "secondaryColor": "#52525B",
-            "bgColor": "#FFFFFF",
+            "bgColor": "#FDFBF7",
+            "bgGradientEnd": "#F3EEE4",
             "textColor": "#0F172A",
             "mutedColor": "#475569",
-            "headlineFontSize": 58,
-            "summaryFontSize": 30,
+            "headlineFontSize": 76,
+            "summaryFontSize": 35,
             "showLogo": True,
             "showDate": True,
             "showSource": True,
             "safeMargin": SAFE_MARGIN_PX,
-            "headlineSample": "Clarity over noise: why verified multi-source reporting matters more today",
+            "headlineSample": "Clarity over noise: why multi-source reporting matters more today",
             "summarySample": "A calm editorial format built for analysis, explainers, and long-form headlines.",
         },
     },
@@ -263,6 +273,12 @@ CATEGORY_TO_PRESET_NAME: dict[str, str] = {
     "world": "World News",
     "international": "World News",
     "global": "World News",
+    "africa": "World News",
+    "south_africa": "World News",
+    "europe": "World News",
+    "americas": "World News",
+    "middle_east": "World News",
+    "asia_pacific": "World News",
     "india": "India News",
     "national": "India News",
     "tamil_nadu": "Tamil Nadu News",
@@ -293,7 +309,7 @@ CATEGORY_TO_PRESET_NAME: dict[str, str] = {
 
 def resolve_preset_name_for_category(category: str | None) -> str:
     if not category:
-        return "Daily News Brief"
+        return "World News"
     normalized = category.strip().lower().replace("-", "_").replace(" ", "_")
     if normalized in CATEGORY_TO_PRESET_NAME:
         return CATEGORY_TO_PRESET_NAME[normalized]
@@ -304,7 +320,7 @@ def resolve_preset_name_for_category(category: str | None) -> str:
 
 
 def ensure_system_presets() -> list:
-    """Idempotently ensure the 10 built-in news template presets exist in the database."""
+    """Idempotently ensure and refresh the 10 built-in news template presets."""
     from .models import ContentTemplate
 
     ensured = []
@@ -321,11 +337,14 @@ def ensure_system_presets() -> list:
                 "version": 1,
             },
         )
-        if not created and not (obj.canvas_json or {}).get("layoutVariant"):
-            obj.canvas_json = preset["canvas_json"]
-            obj.category = preset["category"]
-            obj.format = preset["format"]
-            obj.save(update_fields=["canvas_json", "category", "format", "updated_at"])
+        if not created:
+            cj = obj.canvas_json or {}
+            # Upgrade older v1 presets lacking gradient/new typography scale without touching user copies
+            if not cj.get("bgGradientEnd") or int(cj.get("headlineFontSize") or 0) < 68:
+                obj.canvas_json = preset["canvas_json"]
+                obj.category = preset["category"]
+                obj.format = preset["format"]
+                obj.save(update_fields=["canvas_json", "category", "format", "updated_at"])
         ensured.append(obj)
     return ensured
 

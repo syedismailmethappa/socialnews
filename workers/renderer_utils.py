@@ -12,28 +12,38 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
+_BUNDLED_FONTS = Path(__file__).resolve().parents[1] / "backend" / "assets" / "fonts"
+
 FONT_CANDIDATES = {
     "en": [
+        str(_BUNDLED_FONTS / "NotoSans-Bold.ttf"),
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "C:\\Windows\\Fonts\\arialbd.ttf",
+        "C:\\Windows\\Fonts\\segoeuib.ttf",
     ],
     "en_reg": [
+        str(_BUNDLED_FONTS / "NotoSans-Regular.ttf"),
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "C:\\Windows\\Fonts\\arial.ttf",
+        "C:\\Windows\\Fonts\\segoeui.ttf",
     ],
     "ta": [
+        str(_BUNDLED_FONTS / "NotoSansTamil-Bold.ttf"),
         "/usr/share/fonts/truetype/noto/NotoSansTamil-Bold.ttf",
         "C:\\Windows\\Fonts\\NirmalaB.ttf",
     ],
     "ta_reg": [
+        str(_BUNDLED_FONTS / "NotoSansTamil-Regular.ttf"),
         "/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf",
         "C:\\Windows\\Fonts\\Nirmala.ttf",
     ],
     "hi": [
+        str(_BUNDLED_FONTS / "NotoSansDevanagari-Bold.ttf"),
         "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
         "C:\\Windows\\Fonts\\NirmalaB.ttf",
     ],
     "hi_reg": [
+        str(_BUNDLED_FONTS / "NotoSansDevanagari-Regular.ttf"),
         "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
         "C:\\Windows\\Fonts\\Nirmala.ttf",
     ],

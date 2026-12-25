@@ -20,9 +20,9 @@ export function SourcesPage() {
 
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
-  const [category, setCategory] = useState('india');
+  const [category, setCategory] = useState('world');
   const [language, setLanguage] = useState<LanguageCode>('en');
-  const region = 'India';
+  const [region, setRegion] = useState('Global');
   const [submitting, setSubmitting] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -30,7 +30,8 @@ export function SourcesPage() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
   const [editUrl, setEditUrl] = useState('');
-  const [editCategory, setEditCategory] = useState('india');
+  const [editCategory, setEditCategory] = useState('world');
+  const [editRegion, setEditRegion] = useState('Global');
   const [editLanguage, setEditLanguage] = useState<LanguageCode>('en');
 
   const isAuth = authStatus === 'authenticated';
@@ -78,7 +79,7 @@ export function SourcesPage() {
         url: trimmedUrl,
         source_type: 'rss',
         category,
-        region: region.trim() || 'India',
+        region: region.trim() || 'Global',
         language,
         reliability_tier: 2,
         enabled: true,
@@ -101,6 +102,7 @@ export function SourcesPage() {
     setEditName(src.name);
     setEditUrl(src.url);
     setEditCategory(src.category);
+    setEditRegion(src.region || 'Global');
     setEditLanguage(src.language);
   };
 
@@ -124,6 +126,7 @@ export function SourcesPage() {
         name: editName.trim(),
         url: editUrl.trim(),
         category: editCategory,
+        region: editRegion.trim() || 'Global',
         language: editLanguage,
       });
       if (!res.ok) {
@@ -227,14 +230,21 @@ export function SourcesPage() {
             className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm"
           />
         </div>
-        <div className="md:col-span-4">
+        <div className="md:col-span-3">
           <label className="block text-xs font-medium text-slate-500 mb-1.5">HTTPS RSS feed URL</label>
           <input
             required
             type="url"
             value={url}
-            onChange={(e) => setUrl(e.target.value)}
-            placeholder="https://example.org/rss.xml"
+            onChange={(e) => {
+              const nextUrl = e.target.value;
+              setUrl(nextUrl);
+              if (/world|bbc\.co|bbci\.co|reuters\.com\/world|aljazeera/i.test(nextUrl) && region === 'India') {
+                setRegion('Global');
+                setCategory('world');
+              }
+            }}
+            placeholder="https://feeds.bbci.co.uk/news/world/rss.xml"
             disabled={submitting}
             className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 font-mono text-xs"
           />
@@ -245,16 +255,28 @@ export function SourcesPage() {
             value={category}
             onChange={(e) => setCategory(e.target.value)}
             disabled={submitting}
-            className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-sm"
+            className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-2.5 py-2 text-sm"
           >
+            <option value="world">World</option>
+            <option value="breaking">Breaking</option>
             <option value="india">India</option>
             <option value="tamil_nadu">Tamil Nadu</option>
-            <option value="chennai">Chennai</option>
-            <option value="ai">AI & Tech</option>
+            <option value="technology">AI & Tech</option>
             <option value="business">Business</option>
             <option value="science">Science</option>
             <option value="sports">Sports</option>
+            <option value="editorial">Editorial</option>
           </select>
+        </div>
+        <div className="md:col-span-1">
+          <label className="block text-xs font-medium text-slate-500 mb-1.5">Region</label>
+          <input
+            value={region}
+            onChange={(e) => setRegion(e.target.value)}
+            placeholder="Global"
+            disabled={submitting}
+            className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2 py-2 text-xs"
+          />
         </div>
         <div className="md:col-span-1">
           <label className="block text-xs font-medium text-slate-500 mb-1.5">Lang</label>
@@ -331,20 +353,28 @@ export function SourcesPage() {
                       </td>
                       <td className="py-4 px-4 text-xs text-slate-600 dark:text-slate-400">
                         {isEditing ? (
-                          <div className="flex gap-1.5">
+                          <div className="flex flex-wrap gap-1.5">
                             <select
                               value={editCategory}
                               onChange={(e) => setEditCategory(e.target.value)}
                               className="rounded border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-1.5 py-1 text-xs"
                             >
+                              <option value="world">World</option>
+                              <option value="breaking">Breaking</option>
                               <option value="india">India</option>
                               <option value="tamil_nadu">Tamil Nadu</option>
-                              <option value="chennai">Chennai</option>
-                              <option value="ai">AI & Tech</option>
+                              <option value="technology">AI & Tech</option>
                               <option value="business">Business</option>
                               <option value="science">Science</option>
                               <option value="sports">Sports</option>
+                              <option value="editorial">Editorial</option>
                             </select>
+                            <input
+                              value={editRegion}
+                              onChange={(e) => setEditRegion(e.target.value)}
+                              placeholder="Region"
+                              className="w-24 rounded border border-slate-300 dark:border-[#1F2A40] bg-transparent px-1.5 py-1 text-xs"
+                            />
                             <select
                               value={editLanguage}
                               onChange={(e) => setEditLanguage(e.target.value as LanguageCode)}

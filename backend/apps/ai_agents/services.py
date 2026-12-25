@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from apps.ai_agents.models import AIUsageLog
 from apps.core.security import safe_http_get, sanitize_untrusted_text
+from apps.news.classifier import classify_article
 from apps.news.models import NewsArticle, NewsArticleSource, NewsSummary, NewsVerification
 from apps.sources.models import NewsSource
 from apps.workspaces.models import Workspace
@@ -179,6 +180,21 @@ def collect_news_for_source(source: NewsSource, max_age_hours: int = 36) -> dict
             continue
 
         sensitive_hits = _detect_sensitive(f"{title} {excerpt}")
+        entry_tags = [
+            str(t.get("term", ""))
+            for t in (entry.get("tags") or [])
+            if isinstance(t, dict) and t.get("term")
+        ]
+        classification = classify_article(
+            title=title,
+            excerpt=excerpt,
+            canonical_url=url,
+            source_name=source.name,
+            source_url=source.url,
+            source_category=source.category,
+            source_region=source.region,
+            entry_tags=entry_tags,
+        )
         article = NewsArticle.objects.create(
             workspace=source.workspace,
             primary_source=source,
@@ -187,8 +203,8 @@ def collect_news_for_source(source: NewsSource, max_age_hours: int = 36) -> dict
             content_hash=content_hash,
             publisher_name=source.name,
             excerpt=excerpt,
-            category=source.category,
-            region=source.region,
+            category=classification["category"],
+            region=classification["region"],
             language=source.language,
             published_at=published_at,
             is_duplicate=existing_dup is not None,

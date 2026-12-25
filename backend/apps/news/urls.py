@@ -128,6 +128,31 @@ class NewsArticleViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         article.save(update_fields=["editorial_status", "verification_status", "updated_at"])
         return Response(NewsArticleSerializer(article).data)
 
+    @action(detail=False, methods=["post"])
+    def reclassify(self, request):
+        from apps.news.classifier import classify_article
+
+        workspace = self.resolve_workspace(require_write_role=True)
+        articles = NewsArticle.objects.filter(workspace=workspace).select_related("primary_source")
+        updated = 0
+        for art in articles:
+            src = art.primary_source
+            res = classify_article(
+                title=art.title,
+                excerpt=art.excerpt,
+                canonical_url=art.canonical_url,
+                source_name=art.publisher_name or (src.name if src else ""),
+                source_url=src.url if src else "",
+                source_category=art.category,
+                source_region=art.region,
+            )
+            if res["category"] != art.category or res["region"] != art.region:
+                art.category = res["category"]
+                art.region = res["region"]
+                art.save(update_fields=["category", "region", "updated_at"])
+                updated += 1
+        return Response({"status": "completed", "updated": updated})
+
     @action(detail=True, methods=["post"])
     def reject(self, request, pk=None):
         article = self.get_object()

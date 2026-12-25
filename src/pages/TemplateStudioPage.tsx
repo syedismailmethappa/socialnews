@@ -66,6 +66,20 @@ function formatIstDateOnly(iso?: string): string {
   }).format(date);
 }
 
+function getHonestKicker(article: NewsArticle): string {
+  const isVerified =
+    (article.editorialStatus === 'approved' && !article.isSensitive) ||
+    (article.verificationStatus === 'multiple_sources' &&
+      !article.isSensitive &&
+      article.corroboratingSources.filter((s) => s.supports).length >= 2);
+  if (isVerified) return 'VERIFIED BRIEF';
+  if (article.isSensitive && article.editorialStatus !== 'approved') return 'NEEDS REVIEW';
+  if (article.verificationStatus === 'conflicting_reports') return 'DEVELOPING · CONFLICTING';
+  if (article.verificationStatus === 'needs_human_review') return 'NEEDS REVIEW';
+  if (article.verificationStatus === 'single_source') return 'SINGLE SOURCE';
+  return 'EDITORIAL DRAFT';
+}
+
 function buildContentFromArticle(
   article: NewsArticle,
   lang: LanguageCode,
@@ -79,19 +93,17 @@ function buildContentFromArticle(
   } else if (!chosenSummary) {
     warning = `No saved ${lang.toUpperCase()} AI summary yet; populated directly from article title and excerpt.`;
   }
-  const catLabel = (article.category || 'Daily News').replace(/_/g, ' ');
+  const catLabel = (article.category || 'world').replace(/_/g, ' ');
   return {
     content: {
       headline: chosenSummary?.headline?.trim() || article.title,
       summary: chosenSummary?.summary?.trim() || article.excerpt,
       category: catLabel,
+      region: article.region || 'Global',
       badge: catLabel.toUpperCase(),
-      kicker:
-        article.verificationStatus === 'multiple_sources' || article.verificationStatus === 'approved'
-          ? 'VERIFIED BRIEF'
-          : 'EDITORIAL DRAFT',
+      kicker: getHonestKicker(article),
       date: formatIstDateOnly(article.publishedAt),
-      source: article.publisher || 'Verified Source',
+      source: article.publisher || 'Source',
       brandName: brandName || 'NewsPilot AI',
       logoUrl: logoUrl || '',
     },
@@ -146,10 +158,12 @@ export function TemplateStudioPage() {
   const [accentColor, setAccentColor] = useState(activeTemplate.accentColor);
   const [secondaryColor, setSecondaryColor] = useState(activeTemplate.secondaryColor || activeTemplate.accentColor);
   const [bgColor, setBgColor] = useState(activeTemplate.bgColor);
+  const [bgGradientEnd, setBgGradientEnd] = useState(activeTemplate.bgGradientEnd || '');
   const [textColor, setTextColor] = useState(activeTemplate.textColor);
   const [mutedColor, setMutedColor] = useState(activeTemplate.mutedColor || (isLightHex(activeTemplate.bgColor) ? '#475569' : '#94A3B8'));
-  const [headlineFontSize, setHeadlineFontSize] = useState(activeTemplate.headlineFontSize || 60);
-  const [summaryFontSize, setSummaryFontSize] = useState(activeTemplate.summaryFontSize || 32);
+  const [headlineFontSize, setHeadlineFontSize] = useState(activeTemplate.headlineFontSize || 80);
+  const [summaryFontSize, setSummaryFontSize] = useState(activeTemplate.summaryFontSize || 36);
+  const [regionText, setRegionText] = useState('');
   const [showLogo, setShowLogo] = useState(activeTemplate.showLogo ?? true);
   const [showDate, setShowDate] = useState(activeTemplate.showDate ?? true);
   const [showSource, setShowSource] = useState(activeTemplate.showSource ?? true);
@@ -225,10 +239,11 @@ export function TemplateStudioPage() {
       setAccentColor(tpl.accentColor);
       setSecondaryColor(tpl.secondaryColor || tpl.accentColor);
       setBgColor(tpl.bgColor);
+      setBgGradientEnd(tpl.bgGradientEnd || '');
       setTextColor(tpl.textColor);
       setMutedColor(tpl.mutedColor || (isLightHex(tpl.bgColor) ? '#475569' : '#94A3B8'));
-      setHeadlineFontSize(tpl.headlineFontSize || 60);
-      setSummaryFontSize(tpl.summaryFontSize || 32);
+      setHeadlineFontSize(tpl.headlineFontSize || 80);
+      setSummaryFontSize(tpl.summaryFontSize || 36);
       setShowLogo(tpl.showLogo ?? true);
       setShowDate(tpl.showDate ?? true);
       setShowSource(tpl.showSource ?? true);
@@ -278,6 +293,7 @@ export function TemplateStudioPage() {
       setSummaryText(populated.content.summary);
       setBadgeText(populated.content.badge);
       setKickerText(populated.content.kicker);
+      setRegionText(populated.content.region || '');
       setDateText(populated.content.date);
       setSourceText(populated.content.source);
       setBrandNameText(populated.content.brandName);
@@ -424,6 +440,7 @@ export function TemplateStudioPage() {
       headline: headlineText,
       summary: summaryText,
       category: activeTemplate.category,
+      region: regionText,
       badge: badgeText,
       kicker: kickerText,
       date: dateText,
@@ -436,6 +453,7 @@ export function TemplateStudioPage() {
       format,
       language,
       bgColor,
+      bgGradientEnd: bgGradientEnd || undefined,
       accentColor,
       secondaryColor,
       textColor,
@@ -484,6 +502,8 @@ export function TemplateStudioPage() {
     format,
     language,
     bgColor,
+    bgGradientEnd,
+    regionText,
     accentColor,
     secondaryColor,
     textColor,
@@ -657,6 +677,7 @@ export function TemplateStudioPage() {
     accentColor,
     secondaryColor,
     bgColor,
+    bgGradientEnd: bgGradientEnd || undefined,
     textColor,
     mutedColor,
     headlineFontSize,
@@ -692,6 +713,7 @@ export function TemplateStudioPage() {
         accentColor,
         secondaryColor,
         bgColor,
+        bgGradientEnd: bgGradientEnd || undefined,
         textColor,
         mutedColor,
         headlineFontSize,
@@ -774,6 +796,7 @@ export function TemplateStudioPage() {
           headline: headlineText,
           summary: summaryText,
           category: activeTemplate.category,
+          region: regionText,
           badge: badgeText,
           kicker: kickerText,
           date: dateText,
@@ -829,6 +852,7 @@ export function TemplateStudioPage() {
           headline: headlineText,
           summary: summaryText,
           badge: badgeText,
+          region: regionText,
           kicker: kickerText,
           date: dateText,
           source: sourceText,

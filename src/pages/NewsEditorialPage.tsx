@@ -175,6 +175,25 @@ export function NewsEditorialPage() {
               </button>
             ))}
           </div>
+          <button
+            disabled={busyAction === 'reclassify' || isDemoMode}
+            onClick={async () => {
+              setBusyAction('reclassify');
+              try {
+                const resp = await newspilotApi.news.reclassify();
+                const updated = (resp.data as { updated?: number }).updated ?? 0;
+                await useAppStore.getState().hydrateWorkspaceData();
+                toast.success(`Reclassified ${updated} article${updated === 1 ? '' : 's'} using source & content rules.`);
+              } catch (err) {
+                toast.error(extractApiError(err, 'Failed to reclassify articles.').message);
+              } finally {
+                setBusyAction(null);
+              }
+            }}
+            className="px-3 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#151E30] disabled:opacity-50"
+          >
+            {busyAction === 'reclassify' ? 'Reclassifying…' : 'Fix categories'}
+          </button>
         </div>
       </div>
 
