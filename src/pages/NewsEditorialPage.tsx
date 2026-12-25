@@ -416,7 +416,7 @@ export function NewsEditorialPage() {
                     <span>{busyAction === 'reject' ? 'Rejecting…' : 'Reject'}</span>
                   </button>
                   <button
-                    onClick={() => navigate('/app/templates')}
+                    onClick={() => navigate(`/app/templates?articleId=${encodeURIComponent(selected.id)}&lang=${summaryLang}`)}
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#151E30]"
                   >
                     <Layers className="w-3.5 h-3.5" />

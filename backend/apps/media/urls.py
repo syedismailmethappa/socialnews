@@ -27,11 +27,32 @@ def _configure_cloudinary() -> bool:
 
 
 class MediaAssetSerializer(serializers.ModelSerializer):
+    linked_article_ids = serializers.SerializerMethodField()
+    linked_draft_ids = serializers.SerializerMethodField()
+    source_attribution = serializers.SerializerMethodField()
+
     class Meta:
         model = MediaAsset
         fields = "__all__"
         read_only_fields = ("id", "uploaded_by", "created_at", "updated_at")
         extra_kwargs = {"workspace": {"required": False}}
+
+    def get_linked_article_ids(self, obj) -> list[str]:
+        ids: list[str] = []
+        seen: set[str] = set()
+        for draft in obj.drafts.all():
+            for art in draft.articles.all():
+                aid = str(art.id)
+                if aid not in seen:
+                    seen.add(aid)
+                    ids.append(aid)
+        return ids
+
+    def get_linked_draft_ids(self, obj) -> list[str]:
+        return [str(d.id) for d in obj.drafts.all()]
+
+    def get_source_attribution(self, obj) -> str:
+        return obj.attribution_text or ""
 
 
 class MediaAssetViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
@@ -41,7 +62,11 @@ class MediaAssetViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
     search_fields = ("title", "attribution_text")
 
     def get_queryset(self):
-        return self.filter_by_workspace(MediaAsset.objects.all()).order_by("-created_at")
+        return (
+            self.filter_by_workspace(MediaAsset.objects.all())
+            .prefetch_related("drafts__articles")
+            .order_by("-created_at")
+        )
 
     def perform_create(self, serializer):
         explicit_ws = serializer.validated_data.get("workspace")

@@ -1,13 +1,28 @@
+from __future__ import annotations
+
+import io
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import cloudinary.uploader
 from django.db.models import Q
 from django.http import HttpResponse
 from django.urls import include, path
-from rest_framework import permissions, serializers, viewsets
+from rest_framework import permissions, serializers, status, viewsets
 from rest_framework.decorators import action
+from rest_framework.response import Response
 from rest_framework.routers import DefaultRouter
-from apps.workspaces.models import WorkspaceMember
+
+from apps.media.models import MediaAsset
+from apps.media.urls import MediaAssetSerializer, _configure_cloudinary
+from apps.news.models import NewsArticle, NewsSummary
+from apps.publishing.models import ContentDraft
+from apps.workspaces.models import BrandKit, WorkspaceMember
 from apps.workspaces.permissions import WorkspaceScopedQuerySetMixin
+
 from .models import ContentTemplate, TemplateVersion
-from .renderer import render_template_png
+from .presets import ensure_system_presets, select_preset_for_category
+from .renderer import render_news_graphic
 
 
 class TemplateAccessPermission(permissions.BasePermission):
@@ -19,6 +34,7 @@ class TemplateAccessPermission(permissions.BasePermission):
         if request.method in permissions.SAFE_METHODS:
             return True
         from apps.workspaces.permissions import _extract_request_workspaces, _parse_uuid
+
         raw_header, raw_body = _extract_request_workspaces(request)
         header_ws = _parse_uuid(raw_header) if raw_header else None
         body_ws = _parse_uuid(raw_body) if raw_body else None
@@ -30,7 +46,7 @@ class TemplateAccessPermission(permissions.BasePermission):
             return False
         target_ws = body_ws or header_ws
         if not target_ws:
-            return True  # Object permission / perform_create validates workspace
+            return True
         return WorkspaceMember.objects.filter(
             workspace_id=target_ws,
             user=request.user,
@@ -39,6 +55,8 @@ class TemplateAccessPermission(permissions.BasePermission):
 
     def has_object_permission(self, request, view, obj):
         if request.method in permissions.SAFE_METHODS and obj.is_system_preset:
+            return True
+        if getattr(view, "action", None) in {"render", "preview", "generate", "generate_with_template", "versions"} and obj.is_system_preset:
             return True
         if obj.workspace_id is None:
             return False
@@ -62,24 +80,111 @@ class ContentTemplateSerializer(serializers.ModelSerializer):
         extra_kwargs = {"workspace": {"required": False}}
 
 
+class TemplateVersionSerializer(serializers.ModelSerializer):
+    created_by_email = serializers.CharField(source="created_by.email", read_only=True, default="")
+
+    class Meta:
+        model = TemplateVersion
+        fields = ("id", "version_number", "canvas_json", "change_note", "created_by", "created_by_email", "created_at")
+
+
+def _format_ist_date(dt: datetime | None, timezone_name: str = "Asia/Kolkata") -> str:
+    if dt is None:
+        return datetime.now(ZoneInfo(timezone_name)).strftime("%d %b %Y")
+    try:
+        tz = ZoneInfo(timezone_name)
+    except Exception:
+        tz = ZoneInfo("Asia/Kolkata")
+    return dt.astimezone(tz).strftime("%d %b %Y")
+
+
+def _brand_kit_dict(workspace) -> dict:
+    bk = BrandKit.objects.filter(workspace=workspace).first()
+    if not bk:
+        return {
+            "brand_name": workspace.name,
+            "instagram_username": "",
+            "logo_url": "",
+            "primary_color": "#090D16",
+            "secondary_color": "#151E30",
+            "accent_color": "#3B82F6",
+            "background_color": "#0F1624",
+            "headline_font": "Plus Jakarta Sans",
+            "body_font": "DM Sans",
+        }
+    return {
+        "brand_name": bk.brand_name or workspace.name,
+        "instagram_username": bk.instagram_username,
+        "logo_url": bk.logo_url,
+        "primary_color": bk.primary_color,
+        "secondary_color": bk.secondary_color,
+        "accent_color": bk.accent_color,
+        "background_color": bk.background_color,
+        "headline_font": bk.headline_font,
+        "body_font": bk.body_font,
+    }
+
+
+def _build_article_graphic_context(
+    article: NewsArticle,
+    language: str,
+    workspace,
+    overrides: dict | None = None,
+) -> tuple[dict, list[str]]:
+    """Build real graphic text context from NewsArticle + NewsSummary + BrandKit (never placeholders)."""
+    warnings: list[str] = []
+    summary_obj = (
+        NewsSummary.objects.filter(article=article, language=language).first()
+        or NewsSummary.objects.filter(article=article, language="en").first()
+    )
+    if summary_obj and summary_obj.language != language:
+        warnings.append(
+            f"No saved {language.upper()} AI summary found; fell back to saved {summary_obj.language.upper()} summary."
+        )
+    elif not summary_obj:
+        warnings.append(
+            f"No saved {language.upper()} AI summary found; populated directly from article title and excerpt."
+        )
+
+    bk = _brand_kit_dict(workspace)
+    context = {
+        "headline": (summary_obj.headline if summary_obj and summary_obj.headline else article.title),
+        "summary": (summary_obj.summary if summary_obj and summary_obj.summary else article.excerpt),
+        "category": (article.category or "Daily News").replace("_", " ").title(),
+        "badge": (article.category or "Daily News").replace("_", " ").upper(),
+        "kicker": "VERIFIED BRIEF" if article.verification_status in {"multiple_sources", "approved"} else "EDITORIAL DRAFT",
+        "date": _format_ist_date(article.published_at, workspace.timezone),
+        "source": article.publisher_name or "Verified Source",
+        "brand_name": bk["brand_name"],
+        "logo_url": bk["logo_url"],
+    }
+    if overrides and isinstance(overrides, dict):
+        for key in ("headline", "summary", "category", "badge", "kicker", "date", "source", "brand_name", "logo_url"):
+            if key in overrides and overrides[key] is not None and str(overrides[key]).strip() != "":
+                context[key] = str(overrides[key]).strip()
+    return context, warnings
+
+
 class ContentTemplateViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
     serializer_class = ContentTemplateSerializer
     permission_classes = [permissions.IsAuthenticated, TemplateAccessPermission]
 
     def get_queryset(self):
+        ensure_system_presets()
         ws_ids = list(self.get_workspace_ids())
         raw_ws = self.request.headers.get("X-Workspace-Id") or self.request.query_params.get("workspace_id")
         if raw_ws:
             from apps.workspaces.permissions import _parse_uuid
+
             requested_ws = _parse_uuid(raw_ws)
             if not requested_ws or requested_ws not in ws_ids:
                 return ContentTemplate.objects.none()
             return ContentTemplate.objects.filter(
                 Q(workspace_id=requested_ws) | Q(is_system_preset=True)
-            ).distinct().order_by("name")
+            ).distinct().order_by("-is_system_preset", "name")
         return ContentTemplate.objects.filter(
             Q(workspace_id__in=ws_ids) | Q(is_system_preset=True)
-        ).distinct().order_by("name")
+        ).distinct().order_by("-is_system_preset", "name")
 
     def perform_create(self, serializer):
         explicit_ws = serializer.validated_data.get("workspace")
@@ -94,9 +199,13 @@ class ContentTemplateViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet
         )
 
     def perform_update(self, serializer):
+        if serializer.instance.is_system_preset:
+            from rest_framework.exceptions import PermissionDenied
+
+            raise PermissionDenied("System presets cannot be modified directly. Save a workspace copy instead.")
         instance = serializer.save(
             workspace=serializer.instance.workspace,
-            is_system_preset=serializer.instance.is_system_preset,
+            is_system_preset=False,
             version=serializer.instance.version + 1,
         )
         TemplateVersion.objects.create(
@@ -107,21 +216,192 @@ class ContentTemplateViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet
             created_by=self.request.user,
         )
 
+    @action(detail=True, methods=["get"])
+    def versions(self, request, pk=None):
+        template = self.get_object()
+        qs = template.versions.select_related("created_by").order_by("-version_number")
+        return Response(TemplateVersionSerializer(qs, many=True).data)
 
     @action(detail=True, methods=["post"])
     def render(self, request, pk=None):
         template = self.get_object()
-        png_bytes = render_template_png(
-            format_key=template.format,
-            context=request.data.get("context", {}),
-            language=request.data.get("language", template.language),
-            brand_accent=request.data.get("brand_accent", "#3B82F6"),
+        merged_canvas = dict(template.canvas_json or {})
+        incoming_canvas = request.data.get("canvas_json")
+        if isinstance(incoming_canvas, dict):
+            merged_canvas.update(incoming_canvas)
+
+        brand_kit = request.data.get("brand_kit") if isinstance(request.data.get("brand_kit"), dict) else {}
+        context = request.data.get("context") if isinstance(request.data.get("context"), dict) else {}
+        format_key = str(request.data.get("format") or template.format or "1080x1350")
+        language = str(request.data.get("language") or template.language or "en")
+
+        png_bytes, meta = render_news_graphic(
+            format_key=format_key,
+            context=context,
+            language=language,
+            brand_accent=str(request.data.get("brand_accent") or merged_canvas.get("accentColor") or "#3B82F6"),
+            canvas_json=merged_canvas,
+            brand_kit=brand_kit,
         )
-        return HttpResponse(png_bytes, content_type="image/png")
+        resp = HttpResponse(png_bytes, content_type="image/png")
+        resp["X-Image-Width"] = str(meta["width"])
+        resp["X-Image-Height"] = str(meta["height"])
+        resp["X-Layout-Variant"] = meta["layout_variant"]
+        resp["X-Overflow-Warning"] = "true" if meta["overflow_detected"] else "false"
+        resp["Access-Control-Expose-Headers"] = "X-Image-Width, X-Image-Height, X-Layout-Variant, X-Overflow-Warning"
+        return resp
 
     @action(detail=True, methods=["post"])
     def preview(self, request, pk=None):
         return self.render(request, pk=pk)
+
+    def _run_generate(self, request, explicit_template: ContentTemplate | None = None):
+        workspace = self.resolve_workspace(require_write_role=True)
+        article_id = request.data.get("article_id")
+        if not article_id:
+            return Response({"detail": "article_id is required to generate a news graphic."}, status=status.HTTP_400_BAD_REQUEST)
+
+        article = NewsArticle.objects.filter(id=article_id, workspace=workspace).first()
+        if not article:
+            return Response({"detail": "Article not found in this workspace."}, status=status.HTTP_404_NOT_FOUND)
+
+        # Editorial safety rule: sensitive unapproved articles require explicit human approval
+        if article.is_sensitive and article.editorial_status != NewsArticle.EditorialStatus.APPROVED:
+            return Response(
+                {
+                    "detail": (
+                        "Sensitive news story requires explicit human editor approval before "
+                        "generating a graphic. Approve the article in Editorial Newsroom first."
+                    )
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        language = str(request.data.get("language") or article.language or "en").lower()
+        if language not in {"en", "ta", "hi"}:
+            language = "en"
+
+        template = explicit_template
+        template_id = request.data.get("template_id")
+        if template is None and template_id:
+            template = ContentTemplate.objects.filter(
+                Q(id=template_id) & (Q(workspace=workspace) | Q(is_system_preset=True))
+            ).first()
+        if template is None:
+            template = select_preset_for_category(article.category)
+        if template is None:
+            return Response({"detail": "No news template available."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+        merged_canvas = dict(template.canvas_json or {})
+        incoming_canvas = request.data.get("canvas_json")
+        if isinstance(incoming_canvas, dict):
+            merged_canvas.update(incoming_canvas)
+
+        brand_kit = _brand_kit_dict(workspace)
+        overrides = request.data.get("overrides") if isinstance(request.data.get("overrides"), dict) else {}
+        context, warnings = _build_article_graphic_context(article, language, workspace, overrides=overrides)
+
+        format_key = str(request.data.get("format") or template.format or "1080x1350")
+        png_bytes, meta = render_news_graphic(
+            format_key=format_key,
+            context=context,
+            language=language,
+            brand_accent=str(merged_canvas.get("accentColor") or brand_kit.get("accent_color") or "#3B82F6"),
+            canvas_json=merged_canvas,
+            brand_kit=brand_kit,
+        )
+        if meta["overflow_detected"]:
+            warnings.append("Long headline or summary was auto-fitted and clipped with ellipsis inside safe margins.")
+
+        upload_requested = bool(request.data.get("upload_to_cloudinary", True))
+        if not upload_requested:
+            resp = HttpResponse(png_bytes, content_type="image/png")
+            resp["X-Image-Width"] = str(meta["width"])
+            resp["X-Image-Height"] = str(meta["height"])
+            resp["X-Template-Name"] = template.name
+            resp["X-Overflow-Warning"] = "true" if meta["overflow_detected"] else "false"
+            resp["Access-Control-Expose-Headers"] = "X-Image-Width, X-Image-Height, X-Template-Name, X-Overflow-Warning"
+            return resp
+
+        if not _configure_cloudinary():
+            return Response(
+                {
+                    "detail": (
+                        "Cloudinary credentials (CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET) "
+                        "are not configured on the backend. Graphic was rendered successfully but not uploaded."
+                    ),
+                    "rendered_dimensions": {"width": meta["width"], "height": meta["height"]},
+                    "template_id": str(template.id),
+                    "template_name": template.name,
+                    "warnings": warnings,
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        upload_buf = io.BytesIO(png_bytes)
+        upload_buf.name = f"newspilot-{article.id}-{language}.png"
+        result = cloudinary.uploader.upload(
+            upload_buf,
+            resource_type="image",
+            folder=f"newspilot_ai/{workspace.id}/graphics",
+            format="png",
+        )
+
+        attribution = f"Source: {context['source']} | Article: {article.id} | Lang: {language.upper()} | Template: {template.name}"
+        asset = MediaAsset.objects.create(
+            workspace=workspace,
+            title=f"{context['headline'][:120]} ({language.upper()})",
+            asset_type=MediaAsset.AssetType.IMAGE,
+            url=result["secure_url"],
+            storage_provider="cloudinary",
+            storage_public_id=result.get("public_id", ""),
+            mime_type="image/png",
+            file_size_bytes=len(png_bytes),
+            width=int(result.get("width") or meta["width"]),
+            height=int(result.get("height") or meta["height"]),
+            is_ai_generated=True,
+            license_name="Generated Editorial Graphic",
+            attribution_text=attribution,
+            uploaded_by=request.user,
+        )
+
+        # Link MediaAsset to NewsArticle via a DRAFT ContentDraft (never auto-published!)
+        draft = ContentDraft.objects.create(
+            workspace=workspace,
+            title=f"Graphic: {context['headline'][:150]}",
+            post_type=ContentDraft.PostType.IMAGE,
+            language=language,
+            caption=context["summary"],
+            hashtags=[],
+            source_attribution=f"Source: {context['source']}",
+            status=ContentDraft.Status.DRAFT,
+        )
+        draft.articles.add(article)
+        draft.media_assets.add(asset)
+
+        return Response(
+            {
+                "media_asset": MediaAssetSerializer(asset).data,
+                "draft_id": str(draft.id),
+                "article_id": str(article.id),
+                "template_id": str(template.id),
+                "template_name": template.name,
+                "dimensions": {"width": meta["width"], "height": meta["height"]},
+                "overflow_detected": meta["overflow_detected"],
+                "warnings": warnings,
+                "auto_published": False,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+    @action(detail=False, methods=["post"])
+    def generate(self, request):
+        return self._run_generate(request, explicit_template=None)
+
+    @action(detail=True, methods=["post"], url_path="generate")
+    def generate_with_template(self, request, pk=None):
+        template = self.get_object()
+        return self._run_generate(request, explicit_template=template)
 
 
 router = DefaultRouter()
