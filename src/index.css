@@ -1,6 +1,7 @@
-@import "tailwindcss";
-@custom-variant dark (&:where(.dark, .dark *));
+﻿@import "tailwindcss";
 @import "@xyflow/react/dist/style.css";
+@custom-variant dark (&:where(.dark, .dark *));
+
 
 @theme {
   --font-display: "Plus Jakarta Sans", "Noto Sans Tamil", "Noto Sans Devanagari", system-ui, sans-serif;
@@ -124,3 +125,4 @@ h1, h2, h3, h4, .font-display {
     transition-duration: 0.01ms !important;
   }
 }
+
