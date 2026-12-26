@@ -260,7 +260,7 @@ def sanitize_design_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
         if vol is not None:
             clean["background_music_volume"] = vol
 
-    for bool_key in ("subtitle_highlight_enabled", "include_closing_card"):
+    for bool_key in ("subtitle_highlight_enabled", "include_closing_card", "text_only_approved"):
         if bool_key in raw:
             clean[bool_key] = bool(raw[bool_key])
 

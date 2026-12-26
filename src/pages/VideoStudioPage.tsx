@@ -802,7 +802,7 @@ export function VideoStudioPage() {
       formData.append('file', file);
       formData.append('target', target);
       if (target === 'scene' && sceneId) formData.append('scene_id', sceneId);
-      formData.append('license_name', uploadLicense.trim() || 'Manual Upload (Licensed)');
+      formData.append('license_name', uploadLicense.trim());
       formData.append('attribution_text', uploadCredit.trim());
       const resp = await newspilotApi.videos.uploadImage(project.id, formData);
       const data = resp.data as Record<string, unknown>;
@@ -846,9 +846,15 @@ export function VideoStudioPage() {
         upsertVideoProject(mapApiVideoProject(data.project as Record<string, unknown>));
       }
       if (updatedCount > 0) {
-        toast.success(`Fetched ${updatedCount} Open Graph article photo${updatedCount === 1 ? '' : 's'}.`);
+        toast.success(`Fetched ${updatedCount} verified article photo${updatedCount === 1 ? '' : 's'}.`);
       } else {
-        toast.info('No additional Open Graph photos were found on the linked article pages.');
+        const resList = Array.isArray(data.results) ? (data.results as Array<{ status?: string }>) : [];
+        const hasRestricted = resList.some((r) => r.status === 'restricted');
+        toast.info(
+          hasRestricted
+            ? 'Linked aggregator URLs restrict publisher metadata. Upload a licensed photo manually.'
+            : 'No additional photos were found on the linked article pages.'
+        );
       }
     } catch (err) {
       toast.error(extractApiError(err, 'Could not fetch article Open Graph photos.').message);
@@ -903,6 +909,38 @@ export function VideoStudioPage() {
     '';
   const articleImgStatus = project?.articleImageStatus || [];
   const imageDiags = project?.imageDiagnostics || [];
+  const needsPhotoOrRightsApproval = useMemo(() => {
+    const missingArticle = articleImgStatus.some((item) => !item.has_image || item.diagnostic_status === 'missing' || item.diagnostic_status === 'restricted');
+    const pendingArticle = articleImgStatus.some((item) => item.rights_status === 'rights_pending' || item.diagnostic_status === 'rights_pending');
+    const pendingDiag = imageDiags.some((d) => d.rights_status === 'rights_pending');
+    const noneRendered = imageDiags.length > 0 && !imageDiags.some((d) => d.rendered || d.status === 'rendered' || d.status === 'downloaded');
+    return missingArticle || pendingArticle || pendingDiag || noneRendered;
+  }, [articleImgStatus, imageDiags]);
+
+  const formatImageDiagnosticBadge = (rawStatus: string, rendered?: boolean): { label: string; tone: string } => {
+    const st = (rawStatus || '').toLowerCase();
+    if (rendered || st === 'rendered' || st === 'downloaded') {
+      return { label: 'Image rendered successfully', tone: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' };
+    }
+    if (st === 'rights_pending') {
+      return { label: 'Image rights pending', tone: 'bg-amber-500/15 text-amber-600 dark:text-amber-400' };
+    }
+    if (st === 'found' || st === 'available') {
+      return { label: 'Image found', tone: 'bg-blue-500/15 text-blue-600 dark:text-blue-400' };
+    }
+    if (
+      st === 'download_failed' ||
+      st === 'insecure_url' ||
+      st === 'fallback_timeout' ||
+      st === 'fallback_download_failed' ||
+      st === 'fallback_invalid_format' ||
+      st === 'fallback_ineligible_url' ||
+      st.startsWith('fallback_http_')
+    ) {
+      return { label: 'Image download failed', tone: 'bg-red-500/15 text-red-600 dark:text-red-400' };
+    }
+    return { label: 'Image missing', tone: 'bg-amber-500/15 text-amber-600 dark:text-amber-400' };
+  };
 
   const isJobActive = Boolean(
     project?.activeJob && (project.activeJob.status === 'queued' || project.activeJob.status === 'leased')
@@ -1812,6 +1850,11 @@ export function VideoStudioPage() {
                         className="rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-1.5 text-xs"
                       />
                     </div>
+                    {!uploadLicense.trim() && (
+                      <p className="text-[10px] text-amber-600 dark:text-amber-400">
+                        Leave license blank only for review — images without verified licensing are marked as &ldquo;Image rights pending&rdquo; and block automatic publishing.
+                      </p>
+                    )}
 
                     {availableImages.length > 0 && (
                       <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
@@ -1868,21 +1911,24 @@ export function VideoStudioPage() {
                             </button>
                           )}
                         </div>
-                        {articleImgStatus.map((item) => (
-                          <div key={item.article_id} className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                            <span className="truncate max-w-[260px] text-slate-600 dark:text-slate-300">{item.title}</span>
-                            <span
-                              className={`font-mono text-[10px] px-2 py-0.5 rounded ${
-                                item.has_image
-                                  ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                                  : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-                              }`}
-                            >
-                              {item.has_image ? 'Available (HTTPS)' : item.status === 'insecure_url' ? 'Blocked (non-HTTPS)' : 'Missing from RSS/OG'}
-                            </span>
-                            {item.reason && <p className="w-full text-[10px] text-slate-500">{item.reason}</p>}
-                          </div>
-                        ))}
+                        {articleImgStatus.map((item) => {
+                          const badge = formatImageDiagnosticBadge(
+                            item.diagnostic_status || (item.has_image ? 'found' : item.status),
+                            item.rendered
+                          );
+                          return (
+                            <div key={item.article_id} className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                              <span className="truncate max-w-[260px] text-slate-600 dark:text-slate-300">{item.title}</span>
+                              <span className={`font-mono text-[10px] px-2 py-0.5 rounded ${badge.tone}`}>
+                                {badge.label}
+                              </span>
+                              {item.image_license && (
+                                <p className="w-full text-[10px] text-slate-500">Rights / License: {item.image_license}</p>
+                              )}
+                              {item.reason && <p className="w-full text-[10px] text-slate-500">{item.reason}</p>}
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
 
@@ -1893,28 +1939,54 @@ export function VideoStudioPage() {
                           Last Render Photo Diagnostics
                         </p>
                         {imageDiags.map((d) => {
-                          const ok = d.status === 'downloaded';
+                          const badge = formatImageDiagnosticBadge(
+                            d.status,
+                            Boolean(d.rendered || d.status === 'rendered' || d.status === 'downloaded')
+                          );
                           return (
                             <div key={`${d.scene_id}-${d.scene_index}`} className="text-[11px] space-y-0.5 border-b last:border-b-0 border-slate-200/70 dark:border-[#1F2A40] pb-1.5 last:pb-0">
                               <div className="flex flex-wrap items-center justify-between gap-2">
                                 <span className="font-medium">
                                   Scene {d.scene_index} · {d.origin || 'none'}
                                 </span>
-                                <span
-                                  className={`font-mono text-[10px] px-2 py-0.5 rounded ${
-                                    ok
-                                      ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                                      : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-                                  }`}
-                                >
-                                  {d.status}{d.dimensions ? ` · ${d.dimensions}` : ''}
-                                </span>
+                                <div className="flex items-center gap-1.5">
+                                  {d.rights_status === 'rights_pending' && (
+                                    <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400">
+                                      Image rights pending
+                                    </span>
+                                  )}
+                                  <span className={`font-mono text-[10px] px-2 py-0.5 rounded ${badge.tone}`}>
+                                    {badge.label}{d.dimensions ? ` · ${d.dimensions}` : ''}
+                                  </span>
+                                </div>
                               </div>
-                              {d.reason && <p className="text-[10px] text-slate-500">Fallback reason: {d.reason}</p>}
+                              {d.reason && <p className="text-[10px] text-slate-500">Diagnostic: {d.reason}</p>}
                               {d.photo_credit && <p className="text-[10px] text-slate-500">Credit: {d.photo_credit}</p>}
                             </div>
                           );
                         })}
+                      </div>
+                    )}
+
+                    {/* Auto-publish Image & Rights Safety Guard */}
+                    {needsPhotoOrRightsApproval && (
+                      <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 space-y-2">
+                        <div className="flex items-start gap-2 text-[11px] text-amber-700 dark:text-amber-300">
+                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                          <span>
+                            Automatic publishing is paused when required news photos are missing or rights are pending.
+                            Select or upload a licensed photo above, or explicitly approve a text-only design below (click Save Settings to persist).
+                          </span>
+                        </div>
+                        <label className="inline-flex items-center gap-2 text-[11px] font-medium text-slate-700 dark:text-slate-200 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(design.text_only_approved)}
+                            onChange={(e) => updateDesign({ text_only_approved: e.target.checked })}
+                            className="rounded border-amber-500"
+                          />
+                          <span>Approve text-only design (allow publishing without news photo)</span>
+                        </label>
                       </div>
                     )}
                   </div>

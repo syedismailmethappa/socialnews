@@ -129,49 +129,114 @@ def _detect_sensitive(text: str) -> list[str]:
     return [kw for kw in SENSITIVE_KEYWORDS if kw in lowered]
 
 
-_IMG_SRC_RE = re.compile(r'<img[^>]+src=["\']([^"\']+)["\']', re.IGNORECASE)
+_IMG_TAG_RE = re.compile(r"<img\s+([^>]+?)/?>", re.IGNORECASE | re.DOTALL)
 _META_TAG_RE = re.compile(r"<meta\s+([^>]+?)/?>", re.IGNORECASE | re.DOTALL)
 _LINK_TAG_RE = re.compile(r"<link\s+([^>]+?)/?>", re.IGNORECASE | re.DOTALL)
+_JSONLD_SCRIPT_RE = re.compile(
+    r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+    re.IGNORECASE | re.DOTALL,
+)
 _ATTR_RE = re.compile(r'([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*("([^"]*)"|\'([^\']*)\'|([^\s"\'=<>`]+))')
 _IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+_ALLOWED_IMAGE_MIMES = {"image/jpeg", "image/jpg", "image/png", "image/webp"}
+_MIN_IMAGE_WIDTH = 200
+_MIN_IMAGE_HEIGHT = 120
+_MAX_IMAGE_BYTES = 15 * 1024 * 1024
+_MAX_IMAGE_PIXELS = 40_000_000
+_AGGREGATOR_HOSTS = {"news.google.com", "news.yahoo.com"}
 _BLOCKED_IMG_FRAGMENTS = (
     "1x1",
     "pixel",
     "spacer",
     "tracking",
+    "beacon",
     "favicon",
     "watermark",
-    "shutterstock.com/preview",
-    "gettyimages.com/detail",
     "doubleclick.net",
     "googlesyndication.com",
+    "googleadservices.com",
+    "adservice.",
+    "scorecardresearch.com",
+    "quantserve.com",
+    "shutterstock.com/preview",
+    "gettyimages.com/detail",
+    "alamy.com/stock-photo",
+    "lh3.googleusercontent.com/j6_cofb",
 )
-_BLOCKED_IMG_BASENAME_TOKENS = {"logo", "badge", "icon", "avatar", "sprite", "default-share", "placeholder"}
+_BLOCKED_IMG_BASENAME_TOKENS = {
+    "logo",
+    "brand-logo",
+    "site-logo",
+    "badge",
+    "icon",
+    "avatar",
+    "sprite",
+    "default-share",
+    "placeholder",
+    "no-image",
+    "noimage",
+    "blank",
+    "spacer",
+    "pixel",
+    "favicon",
+}
+_SCHEMA_NEWS_TYPES = {"newsarticle", "reportagenewsarticle", "article", "blogposting", "webpage"}
+_OPEN_LICENSE_KEYWORDS = ("cc-by", "cc0", "creative commons", "public domain", "wikimedia")
+
+
+def classify_image_rights(license_note: str) -> str:
+    """Classify license string into 'authorized', 'rights_pending', or 'missing' without inventing rights."""
+    note = (license_note or "").strip().lower()
+    if not note:
+        return "rights_pending"
+    if "verify editorial rights" in note or "pending" in note or "unknown" in note or "unverified" in note:
+        return "rights_pending"
+    if any(k in note for k in _OPEN_LICENSE_KEYWORDS) or any(
+        k in note for k in ("owned", "licensed", "manual upload (licensed)", "authorized", "permission granted")
+    ):
+        return "authorized"
+    return "rights_pending"
+
+
+def is_aggregator_article_url(article_url: str) -> bool:
+    """Return True when canonical URL points to a news aggregator wrapper rather than a direct publisher page."""
+    host = (urlparse((article_url or "").strip()).hostname or "").lower()
+    return host in _AGGREGATOR_HOSTS
 
 
 def _is_candidate_editorial_image_url(url: str) -> bool:
-    """Validate candidate editorial image URL is HTTPS and not a tracker, icon, logo, or watermark preview."""
+    """Validate candidate editorial image URL is HTTPS and not a tracker, ad, icon, logo, or watermark preview."""
     parsed = urlparse(url)
     if parsed.scheme != "https" or not parsed.netloc:
+        return False
+    if parsed.username or parsed.password:
+        return False
+    host = (parsed.hostname or "").lower()
+    if host in _AGGREGATOR_HOSTS:
         return False
     low = url.lower()
     if any(frag in low for frag in _BLOCKED_IMG_FRAGMENTS):
         return False
     basename = parsed.path.rsplit("/", 1)[-1].lower()
     stem = re.sub(r"\.[a-z0-9]+$", "", basename)
-    # Match whole tokens in the filename so slugs like "technology-logo-launch" or "badge-award" don't block real photos unnecessarily
     tokens = set(re.split(r"[^a-z0-9]+", stem))
-    if stem in _BLOCKED_IMG_BASENAME_TOKENS or (tokens & {"favicon", "spacer", "pixel"}):
+    if stem in _BLOCKED_IMG_BASENAME_TOKENS or (tokens & {"favicon", "spacer", "pixel", "tracking", "ads"}):
+        return False
+    if re.search(r"(^|[-_])(1x1|16x16|32x32|48x48)($|[-_])", stem):
         return False
     if basename.endswith((".svg", ".ico", ".gif")):
+        return False
+    # Reject obvious tiny thumbnail paths like /icon/ or /avatars/ or /ads/
+    path_parts = {seg.lower() for seg in parsed.path.split("/") if seg}
+    if path_parts & {"favicons", "favicon", "avatars", "sprites", "ads", "doubleclick"}:
         return False
     return True
 
 
 def _normalize_candidate_image_url(raw_url: Any, base_url: str = "") -> str:
-    """Unescape HTML entities, resolve relative/protocol-relative URLs, and reject non-HTTPS."""
+    """Unescape HTML entities, resolve relative/protocol-relative URLs, and reject non-HTTPS or unsafe candidates."""
     text = html.unescape(str(raw_url or "")).strip()
-    if not text or text.startswith("data:"):
+    if not text or text.startswith(("data:", "javascript:", "blob:")):
         return ""
     if text.startswith("//"):
         text = f"https:{text}"
@@ -192,114 +257,336 @@ def _parse_html_attrs(attr_blob: str) -> dict[str, str]:
     return attrs
 
 
-def _extract_og_image_from_html(html_text: str, page_url: str = "") -> str:
+def _pick_best_from_srcset(srcset_raw: str, base_url: str = "") -> tuple[int, str]:
+    """Select the highest-width valid HTTPS candidate from an HTML srcset attribute."""
+    best: tuple[int, str] = (0, "")
+    for part in (srcset_raw or "").split(","):
+        tokens = part.strip().split()
+        if not tokens:
+            continue
+        candidate = _normalize_candidate_image_url(tokens[0], base_url=base_url)
+        if not candidate:
+            continue
+        width_hint = 0
+        if len(tokens) > 1:
+            wm = re.match(r"^(\d+)w$", tokens[1].lower())
+            if wm:
+                width_hint = int(wm.group(1))
+        if not best[1] or width_hint > best[0]:
+            best = (width_hint, candidate)
+    return best
+
+
+def _extract_images_from_html_blob(blob: str, base_url: str = "") -> list[tuple[int, str]]:
+    """Extract candidate <img> URLs from RSS description/content HTML (including entity-escaped markup)."""
+    if not blob:
+        return []
+    unescaped = html.unescape(blob) if "&lt;img" in blob.lower() else blob
+    found: list[tuple[int, str]] = []
+    for m in _IMG_TAG_RE.finditer(unescaped):
+        attrs = _parse_html_attrs(m.group(1))
+        try:
+            w = int(re.sub(r"[^0-9]", "", attrs.get("width") or "0") or 0)
+            h = int(re.sub(r"[^0-9]", "", attrs.get("height") or "0") or 0)
+        except ValueError:
+            w, h = 0, 0
+        # Reject tiny inline tracking pixels explicitly tagged with dimensions
+        if (w and w < 100) or (h and h < 60):
+            continue
+        for srcset_key in ("srcset", "data-srcset"):
+            if attrs.get(srcset_key):
+                sw, surl = _pick_best_from_srcset(attrs[srcset_key], base_url=base_url)
+                if surl:
+                    found.append((max(w, sw), surl))
+        for src_key in ("data-src", "data-original", "data-lazy-src", "src"):
+            if attrs.get(src_key):
+                norm = _normalize_candidate_image_url(attrs[src_key], base_url=base_url)
+                if norm:
+                    found.append((w, norm))
+                    break
+    return found
+
+
+def _extract_schema_news_images(html_text: str, page_url: str = "") -> list[tuple[int, str]]:
+    """Extract image URLs from Schema.org JSON-LD NewsArticle/Article blocks."""
+    results: list[tuple[int, str]] = []
+
+    def _collect_image_value(val: Any) -> None:
+        if isinstance(val, str):
+            norm = _normalize_candidate_image_url(val, base_url=page_url)
+            if norm:
+                results.append((0, norm))
+        elif isinstance(val, dict):
+            raw = val.get("url") or val.get("contentUrl") or ""
+            norm = _normalize_candidate_image_url(raw, base_url=page_url)
+            if norm:
+                try:
+                    w = int(val.get("width") or 0)
+                except (TypeError, ValueError):
+                    w = 0
+                results.append((w, norm))
+        elif isinstance(val, list):
+            for item in val:
+                _collect_image_value(item)
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                _walk(item)
+            return
+        if not isinstance(node, dict):
+            return
+        raw_type = node.get("@type") or ""
+        types = raw_type if isinstance(raw_type, list) else [raw_type]
+        type_names = {str(t).strip().lower() for t in types}
+        if type_names & _SCHEMA_NEWS_TYPES:
+            if "image" in node:
+                _collect_image_value(node["image"])
+            if "thumbnailUrl" in node:
+                _collect_image_value(node["thumbnailUrl"])
+        if "@graph" in node:
+            _walk(node["@graph"])
+        if "mainEntity" in node:
+            _walk(node["mainEntity"])
+
+    for m in _JSONLD_SCRIPT_RE.finditer(html_text or ""):
+        raw_json = m.group(1).strip()
+        if not raw_json:
+            continue
+        try:
+            data = json.loads(raw_json)
+        except Exception:
+            continue
+        _walk(data)
+    results.sort(key=lambda pair: pair[0], reverse=True)
+    return results
+
+
+def _extract_article_page_image_candidates(html_text: str, page_url: str = "") -> list[tuple[str, str]]:
     """
-    Extract the best editorial Open Graph / Twitter Card HTTPS hero image URL from article HTML.
-    Handles arbitrary attribute order, relative URLs, protocol-relative URLs, and HTML entities.
+    Extract ordered (image_url, origin) candidates from article HTML:
+    Open Graph, Twitter Card, Schema.org NewsArticle JSON-LD, and <link rel="image_src">.
     """
     if not html_text:
-        return ""
-    # Only scan head section (or first 120 KB) for speed and to avoid footer/sidebar icons
+        return []
     head_end = html_text.lower().find("</head>")
-    snippet = html_text[:head_end] if 0 < head_end < 150000 else html_text[:120000]
+    head_snippet = html_text[:head_end] if 0 < head_end < 180000 else html_text[:150000]
+    ordered: list[tuple[str, str]] = []
+    seen: set[str] = set()
 
-    priority: dict[str, list[str]] = {
+    def _add(url: str, origin: str) -> None:
+        if url and url not in seen:
+            seen.add(url)
+            ordered.append((url, origin))
+
+    meta_buckets: dict[str, list[str]] = {
         "og:image:secure_url": [],
         "og:image": [],
         "twitter:image:src": [],
         "twitter:image": [],
     }
-    for m in _META_TAG_RE.finditer(snippet):
+    for m in _META_TAG_RE.finditer(head_snippet):
         attrs = _parse_html_attrs(m.group(1))
         meta_key = (attrs.get("property") or attrs.get("name") or "").lower()
         content = attrs.get("content") or ""
-        if meta_key in priority and content:
+        if meta_key in meta_buckets and content:
             normalized = _normalize_candidate_image_url(content, base_url=page_url)
             if normalized:
-                priority[meta_key].append(normalized)
+                meta_buckets[meta_key].append(normalized)
 
-    for key in ("og:image:secure_url", "og:image", "twitter:image:src", "twitter:image"):
-        if priority[key]:
-            return priority[key][0]
+    for key in ("og:image:secure_url", "og:image"):
+        for u in meta_buckets[key]:
+            _add(u, "og_image")
+    for key in ("twitter:image:src", "twitter:image"):
+        for u in meta_buckets[key]:
+            _add(u, "twitter_image")
 
-    for m in _LINK_TAG_RE.finditer(snippet):
+    for _w, u in _extract_schema_news_images(html_text[:300000], page_url=page_url):
+        _add(u, "schema_news_article")
+
+    for m in _LINK_TAG_RE.finditer(head_snippet):
         attrs = _parse_html_attrs(m.group(1))
         rel = (attrs.get("rel") or "").lower()
         href = attrs.get("href") or ""
         if rel == "image_src" and href:
             normalized = _normalize_candidate_image_url(href, base_url=page_url)
             if normalized:
-                return normalized
+                _add(normalized, "link_image_src")
+    return ordered
+
+
+def _extract_og_image_from_html(html_text: str, page_url: str = "") -> str:
+    """Extract the best editorial HTTPS hero image URL from OG, Twitter, Schema.org JSON-LD, or link image_src."""
+    candidates = _extract_article_page_image_candidates(html_text, page_url=page_url)
+    return candidates[0][0] if candidates else ""
+
+
+def _detect_image_magic_format(header: bytes) -> str:
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if header.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return "webp"
     return ""
 
 
-def fetch_og_image_url(article_url: str, source_name: str = "", timeout: int = 8) -> tuple[str, str, str]:
+def validate_and_inspect_remote_image(
+    image_url: str,
+    *,
+    timeout: int = 10,
+    max_bytes: int = _MAX_IMAGE_BYTES,
+    min_width: int = _MIN_IMAGE_WIDTH,
+    min_height: int = _MIN_IMAGE_HEIGHT,
+) -> tuple[bool, dict[str, Any], bytes, str]:
     """
-    Safely fetch an article page and extract its Open Graph / Twitter Card HTTPS hero image.
-    Returns (image_url, image_license_note, error_reason).
+    SSRF-safe download and strict validation of a remote editorial image.
+    Verifies HTTPS, redirects, public IPs, Content-Type MIME, magic bytes, file size,
+    and decoded Pillow dimensions (rejects tracking pixels and corrupt payloads).
+    Returns (is_valid, meta_dict, raw_bytes, error_reason).
     """
-    target = (article_url or "").strip()
-    if not target:
-        return "", "", "Article has no canonical URL."
-    if urlparse(target).scheme == "http":
-        return "", "", "Article URL uses HTTP rather than HTTPS; skipped for security."
-    if urlparse(target).scheme != "https":
-        return "", "", "Article URL scheme is not HTTPS."
+    cleaned = (image_url or "").strip()
+    if not _is_candidate_editorial_image_url(cleaned):
+        return False, {}, b"", "Image URL failed HTTPS or editorial candidate filtering."
     try:
         resp = safe_http_get(
-            target,
+            cleaned,
             timeout=timeout,
             headers={
                 "User-Agent": "Mozilla/5.0 (compatible; NewsPilotAI/1.0; +https://newspilot.ai)",
-                "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
+                "Accept": "image/webp,image/png,image/jpeg,image/*;q=0.9,*/*;q=0.5",
             },
-            max_bytes=350 * 1024,
+            max_bytes=max_bytes,
         )
     except Exception as exc:
-        reason = f"Open Graph page fetch blocked/failed: {str(exc)[:140]}"
-        logger.info("OG image fetch skipped for %s: %s", target[:100], reason)
-        return "", "", reason
+        return False, {}, b"", f"Image fetch blocked/failed: {str(exc)[:180]}"
 
     try:
         if resp.status_code >= 400:
-            return "", "", f"Article page returned HTTP {resp.status_code} while reading Open Graph metadata."
-        ctype = (resp.headers.get("Content-Type") or "").lower()
-        if ctype and ("html" not in ctype and "xml" not in ctype):
-            return "", "", f"Article page returned non-HTML content type ({ctype.split(';')[0]})."
-        og_url = _extract_og_image_from_html(resp.text, page_url=resp.url or target)
-        if not og_url:
-            return "", "", "No valid HTTPS og:image or twitter:image meta tag found on the article page."
-        lic_label = f"Open Graph ({source_name}) — verify editorial rights" if source_name else "Open Graph — verify editorial rights"
-        return og_url, lic_label, ""
+            return False, {}, b"", f"Image server returned HTTP {resp.status_code}."
+        content_type = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if content_type and content_type not in _ALLOWED_IMAGE_MIMES:
+            return False, {}, b"", f"Unsupported image MIME type '{content_type}'."
+        data = resp.content or b""
+        if len(data) < 256:
+            return False, {}, b"", "Image file is empty or too small (possible tracking pixel)."
+        magic_fmt = _detect_image_magic_format(data[:16])
+        if not magic_fmt:
+            return False, {}, b"", "Image payload failed JPEG/PNG/WebP magic-byte verification."
+
+        width = 0
+        height = 0
+        try:
+            import io
+            from PIL import Image
+            Image.MAX_IMAGE_PIXELS = _MAX_IMAGE_PIXELS
+            with Image.open(io.BytesIO(data)) as img:
+                img.verify()
+            with Image.open(io.BytesIO(data)) as img:
+                width, height = img.size
+        except ImportError:
+            pass
+        except Exception as exc:
+            return False, {}, b"", f"Image failed decoding verification: {str(exc)[:140]}"
+
+        if width and height:
+            if width < min_width or height < min_height:
+                return False, {}, b"", f"Image dimensions too small ({width}x{height}; minimum {min_width}x{min_height})."
+            ratio = max(width / max(1, height), height / max(1, width))
+            if ratio > 4.5:
+                return False, {}, b"", f"Image aspect ratio too extreme ({width}x{height}; likely banner/spacer)."
+
+        meta = {
+            "final_url": (resp.url or cleaned)[:600],
+            "format": magic_fmt,
+            "content_type": content_type or f"image/{magic_fmt}",
+            "size_bytes": len(data),
+            "width": width,
+            "height": height,
+        }
+        return True, meta, data, ""
     finally:
         resp.close()
 
 
-def _extract_rss_image_url(entry: dict[str, Any], source_name: str, base_url: str = "") -> tuple[str, str]:
-    """
-    Extract the best editorial HTTPS image URL from a parsed RSS/Atom entry.
-    Checks media:content, media:thumbnail, enclosures/links, and inline HTML <img>.
-    Returns (image_url, image_license_note).
-    """
-    candidates: list[tuple[int, str]] = []
+def _upload_authorized_image_to_cloudinary(raw_bytes: bytes, title: str, public_id_hint: str) -> str:
+    """Upload verified authorized image bytes to Cloudinary if configured."""
+    try:
+        import io
+        import cloudinary.uploader
+        from apps.media.urls import _configure_cloudinary
+        if not _configure_cloudinary():
+            return ""
+        res = cloudinary.uploader.upload(
+            io.BytesIO(raw_bytes),
+            resource_type="image",
+            folder="newspilot_ai/news_images",
+            public_id=public_id_hint[:80],
+            overwrite=False,
+        )
+        secure_url = str(res.get("secure_url") or "").strip()
+        return secure_url if secure_url.startswith("https://") else ""
+    except Exception as exc:
+        logger.info("Cloudinary news image upload skipped for %s: %s", title[:60], exc)
+        return ""
 
-    def _consider(raw_url: Any, width_hint: int = 0) -> None:
+
+def fetch_og_image_url(article_url: str, source_name: str = "", timeout: int = 8) -> tuple[str, str, str]:
+    """
+    Safely fetch an article page and extract its Open Graph / Twitter Card / Schema.org NewsArticle image.
+    Returns (image_url, image_license_note, error_reason).
+    """
+    diag = resolve_article_image(
+        article_url=article_url,
+        source_name=source_name,
+        timeout=timeout,
+        validate_image=True,
+    )
+    if diag["status"] == "found" and diag["image_url"]:
+        return diag["image_url"], diag["image_license"], ""
+    return "", "", diag["reason"]
+
+
+def _extract_rss_image_candidates(entry: dict[str, Any], base_url: str = "") -> list[tuple[int, str, str]]:
+    """
+    Collect all candidate HTTPS image URLs from a parsed RSS/Atom entry:
+    media:content, media:thumbnail, nested media:group, enclosures/links, and inline HTML <img>.
+    Returns list of (width_hint, url, origin).
+    """
+    candidates: list[tuple[int, str, str]] = []
+    seen: set[str] = set()
+
+    def _consider(raw_url: Any, width_hint: int, origin: str) -> None:
         normalized = _normalize_candidate_image_url(raw_url, base_url=base_url)
-        if normalized:
-            candidates.append((int(width_hint or 0), normalized))
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            candidates.append((int(width_hint or 0), normalized, origin))
 
-    for item in entry.get("media_content") or []:
-        if not isinstance(item, dict):
-            continue
-        url = str(item.get("url") or "").strip()
-        mime = str(item.get("type") or "").lower()
-        medium = str(item.get("medium") or "").lower()
-        if medium == "image" or mime.startswith("image/") or urlparse(url).path.lower().endswith(_IMAGE_EXTS):
-            try:
-                w = int(item.get("width") or 0)
-            except (TypeError, ValueError):
-                w = 0
-            _consider(url, w)
+    def _walk_media_items(items: Any, origin: str) -> None:
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").strip()
+            mime = str(item.get("type") or "").lower()
+            medium = str(item.get("medium") or "").lower()
+            if medium == "image" or mime.startswith("image/") or urlparse(url).path.lower().endswith(_IMAGE_EXTS):
+                try:
+                    w = int(item.get("width") or 0)
+                except (TypeError, ValueError):
+                    w = 0
+                _consider(url, w, origin)
+
+    _walk_media_items(entry.get("media_content"), "rss_media_content")
+    for grp in entry.get("media_group") or []:
+        if isinstance(grp, dict):
+            _walk_media_items(grp.get("media_content"), "rss_media_content")
+            for thumb in grp.get("media_thumbnail") or []:
+                if isinstance(thumb, dict):
+                    try:
+                        w = int(thumb.get("width") or 0)
+                    except (TypeError, ValueError):
+                        w = 0
+                    _consider(thumb.get("url"), w, "rss_media_thumbnail")
 
     for thumb in entry.get("media_thumbnail") or []:
         if isinstance(thumb, dict):
@@ -307,7 +594,7 @@ def _extract_rss_image_url(entry: dict[str, Any], source_name: str, base_url: st
                 w = int(thumb.get("width") or 0)
             except (TypeError, ValueError):
                 w = 0
-            _consider(thumb.get("url"), w)
+            _consider(thumb.get("url"), w, "rss_media_thumbnail")
 
     for link in (entry.get("enclosures") or []) + (entry.get("links") or []):
         if not isinstance(link, dict):
@@ -316,24 +603,182 @@ def _extract_rss_image_url(entry: dict[str, Any], source_name: str, base_url: st
         rel = str(link.get("rel") or "").lower()
         href = str(link.get("href") or link.get("url") or "").strip()
         if ltype.startswith("image/") or (rel == "enclosure" and urlparse(href).path.lower().endswith(_IMAGE_EXTS)):
-            _consider(href, 0)
+            _consider(href, 0, "rss_enclosure")
 
-    if not candidates:
-        html_blobs = [str(entry.get("summary") or "")]
-        for block in entry.get("content") or []:
-            if isinstance(block, dict) and block.get("value"):
-                html_blobs.append(str(block["value"]))
-        for blob in html_blobs:
-            for match in _IMG_SRC_RE.findall(blob):
-                _consider(match, 0)
-            if candidates:
-                break
+    html_blobs: list[str] = [str(entry.get("summary") or ""), str(entry.get("description") or "")]
+    summary_detail = entry.get("summary_detail")
+    if isinstance(summary_detail, dict) and summary_detail.get("value"):
+        html_blobs.append(str(summary_detail["value"]))
+    for block in entry.get("content") or []:
+        if isinstance(block, dict) and block.get("value"):
+            html_blobs.append(str(block["value"]))
+    for blob in html_blobs:
+        for w, u in _extract_images_from_html_blob(blob, base_url=base_url):
+            _consider(u, w, "rss_html_img")
 
+    # Prefer widest high-resolution image when feed supplies width metadata
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates
+
+
+def _extract_rss_image_url(entry: dict[str, Any], source_name: str, base_url: str = "") -> tuple[str, str]:
+    """
+    Extract the best editorial HTTPS image URL from a parsed RSS/Atom entry.
+    Checks media:content, media:thumbnail, media:group, enclosures/links, and inline HTML <img>.
+    Returns (image_url, image_license_note). Never invents license permissions.
+    """
+    candidates = _extract_rss_image_candidates(entry, base_url=base_url)
     if not candidates:
         return "", ""
-    # Prefer widest high-resolution image when feed supplies width metadata
-    candidates.sort(key=lambda pair: pair[0], reverse=True)
     return candidates[0][1], f"RSS feed ({source_name}) — verify editorial rights"
+
+
+def resolve_article_image(
+    *,
+    article_url: str,
+    source_name: str = "",
+    entry: dict[str, Any] | None = None,
+    timeout: int = 10,
+    validate_image: bool = True,
+    upload_to_cloudinary: bool = False,
+    public_id_hint: str = "",
+    license_hint: str = "",
+) -> dict[str, Any]:
+    """
+    Resolve and validate the best article image across RSS fields and permitted article page metadata
+    (Open Graph, Twitter Card, Schema.org NewsArticle JSON-LD).
+    Returns a structured diagnostic dictionary with accurate rights status and never invents licensing.
+    """
+    target = (article_url or "").strip()
+    result: dict[str, Any] = {
+        "image_url": "",
+        "image_license": "",
+        "origin": "none",
+        "rights_status": "missing",
+        "status": "missing",  # found | missing | restricted | failed
+        "reason": "",
+        "dimensions": "",
+        "content_type": "",
+        "file_bytes": 0,
+    }
+
+    def _finalize_candidate(candidate_url: str, origin: str, default_label: str) -> bool:
+        if not validate_image:
+            lic = license_hint.strip() or default_label
+            result.update(
+                image_url=candidate_url,
+                image_license=lic,
+                origin=origin,
+                rights_status=classify_image_rights(lic),
+                status="found",
+                reason="",
+            )
+            return True
+        ok, meta, raw_bytes, err = validate_and_inspect_remote_image(candidate_url, timeout=timeout)
+        if not ok:
+            result["reason"] = err
+            return False
+        lic = license_hint.strip() or default_label
+        rights_st = classify_image_rights(lic)
+        final_url = meta["final_url"]
+        if upload_to_cloudinary and rights_st == "authorized" and raw_bytes:
+            cloud_url = _upload_authorized_image_to_cloudinary(raw_bytes, source_name or "news", public_id_hint or hashlib.sha256(final_url.encode()).hexdigest()[:16])
+            if cloud_url:
+                final_url = cloud_url
+        dims = f"{meta['width']}x{meta['height']}" if meta["width"] and meta["height"] else ""
+        result.update(
+            image_url=final_url,
+            image_license=lic,
+            origin=origin,
+            rights_status=rights_st,
+            status="found",
+            reason="",
+            dimensions=dims,
+            content_type=meta["content_type"],
+            file_bytes=meta["size_bytes"],
+        )
+        return True
+
+    # 1. Try RSS entry candidates first (media:content, media:thumbnail, media:group, enclosure, inline <img>)
+    if entry:
+        rss_candidates = _extract_rss_image_candidates(entry, base_url=target)
+        for _w, cand_url, origin in rss_candidates[:5]:
+            label = f"RSS feed ({source_name}) — verify editorial rights" if source_name else "RSS feed — verify editorial rights"
+            if _finalize_candidate(cand_url, origin, label):
+                return result
+
+    # 2. Check aggregator wrapper restriction before attempting HTML fetch
+    if not target:
+        result["reason"] = "Article has no canonical URL."
+        return result
+    if is_aggregator_article_url(target):
+        result["status"] = "restricted"
+        result["rights_status"] = "missing"
+        result["reason"] = (
+            "Aggregator wrapper URL (e.g. Google News) hides direct publisher metadata; "
+            "connect the publisher's direct RSS feed or upload a licensed photo manually."
+        )
+        return result
+    scheme = urlparse(target).scheme
+    if scheme != "https":
+        result["status"] = "restricted"
+        result["reason"] = "Article URL uses HTTP rather than HTTPS; skipped for security."
+        return result
+
+    # 3. Fetch permitted article page HTML and inspect OG / Twitter / Schema.org JSON-LD / image_src
+    try:
+        resp = safe_http_get(
+            target,
+            timeout=timeout,
+            headers={
+                "User-Agent": "Mozilla/5.0 (compatible; NewsPilotAI/1.0; +https://newspilot.ai)",
+                "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
+            },
+            max_bytes=450 * 1024,
+        )
+    except Exception as exc:
+        result["status"] = "failed"
+        result["reason"] = f"Article metadata fetch blocked/failed: {str(exc)[:160]}"
+        logger.info("Metadata image fetch skipped for %s: %s", target[:100], result["reason"])
+        return result
+
+    try:
+        if resp.status_code in (401, 403, 451):
+            result["status"] = "restricted"
+            result["reason"] = f"Publisher restricted access (HTTP {resp.status_code})."
+            return result
+        if resp.status_code >= 400:
+            result["status"] = "failed"
+            result["reason"] = f"Article page returned HTTP {resp.status_code}."
+            return result
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if ctype and ("html" not in ctype and "xml" not in ctype):
+            result["status"] = "missing"
+            result["reason"] = f"Article page returned non-HTML content type ({ctype.split(';')[0]})."
+            return result
+
+        page_candidates = _extract_article_page_image_candidates(resp.text, page_url=resp.url or target)
+        if not page_candidates:
+            result["status"] = "missing"
+            result["reason"] = "No valid HTTPS og:image, twitter:image, or Schema.org NewsArticle image found."
+            return result
+
+        origin_labels = {
+            "og_image": f"Open Graph ({source_name}) — verify editorial rights" if source_name else "Open Graph — verify editorial rights",
+            "twitter_image": f"Twitter Card ({source_name}) — verify editorial rights" if source_name else "Twitter Card — verify editorial rights",
+            "schema_news_article": f"Schema.org ({source_name}) — verify editorial rights" if source_name else "Schema.org — verify editorial rights",
+            "link_image_src": f"Publisher meta ({source_name}) — verify editorial rights" if source_name else "Publisher meta — verify editorial rights",
+        }
+        last_err = ""
+        for cand_url, origin in page_candidates[:5]:
+            if _finalize_candidate(cand_url, origin, origin_labels.get(origin, "Verify editorial rights")):
+                return result
+            last_err = result["reason"]
+        result["status"] = "failed"
+        result["reason"] = last_err or "Candidate article images failed validation."
+        return result
+    finally:
+        resp.close()
 
 
 # Agent 1 — News Research Agent

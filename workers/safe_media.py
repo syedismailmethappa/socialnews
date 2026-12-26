@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import html
 import ipaddress
+import json
 import re
 import shutil
 import socket
@@ -41,9 +42,26 @@ class DownloadedAsset:
     attribution_text: str
 
 
+_ALLOWED_IMAGE_MIMES = {"image/jpeg", "image/jpg", "image/png", "image/webp"}
+_MIN_IMAGE_WIDTH = 200
+_MIN_IMAGE_HEIGHT = 120
+_MAX_IMAGE_PIXELS = 40_000_000
+_AGGREGATOR_HOSTS = {"news.google.com", "news.yahoo.com"}
+
+
 def _assert_public_ip(ip_str: str) -> None:
     ip = ipaddress.ip_address(ip_str)
-    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+        or not ip.is_global
+    ):
         raise UnsafeMediaError(f"Blocked non-public IP address: {ip_str}")
 
 
@@ -53,6 +71,8 @@ def resolve_and_validate_url(url: str) -> tuple[str, str]:
     parsed = urlparse(cleaned)
     if parsed.scheme != "https":
         raise UnsafeMediaError("Only HTTPS asset URLs are permitted.")
+    if parsed.username or parsed.password:
+        raise UnsafeMediaError("Asset URLs must not contain embedded credentials.")
     hostname = (parsed.hostname or "").lower()
     if not hostname or hostname in BLOCKED_HOSTS:
         raise UnsafeMediaError(f"Blocked host: {hostname}")
@@ -156,9 +176,17 @@ def download_secure_asset(
                 except Exception:
                     _assert_public_ip(verified_ip)
 
-            declared_size = int(resp.headers.get("Content-Length") or 0)
+            declared_size_raw = (resp.headers.get("Content-Length") or "").strip()
+            try:
+                declared_size = int(declared_size_raw) if declared_size_raw else 0
+            except ValueError:
+                declared_size = 0
             if declared_size > max_bytes:
                 raise UnsafeMediaError(f"Asset exceeds max allowed size ({max_bytes} bytes).")
+
+            content_type = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if (allowed_formats & {"png", "jpg", "webp"}) and content_type and content_type not in _ALLOWED_IMAGE_MIMES:
+                raise UnsafeMediaError(f"Unsupported image Content-Type '{content_type}'.")
 
             chunks: list[bytes] = []
             total = 0
@@ -239,12 +267,71 @@ def _normalize_og_image_url(raw_url: str, base_url: str = "") -> str:
     return text[:600]
 
 
+_JSONLD_SCRIPT_RE = re.compile(
+    r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+    re.IGNORECASE | re.DOTALL,
+)
+_SCHEMA_NEWS_TYPES = {"newsarticle", "reportagenewsarticle", "article", "blogposting", "webpage"}
+
+
+def _extract_schema_news_images(html_text: str, page_url: str = "") -> list[tuple[int, str]]:
+    found: list[tuple[int, str]] = []
+
+    def _collect(val: object) -> None:
+        if isinstance(val, str):
+            norm = _normalize_og_image_url(val, base_url=page_url)
+            if norm:
+                found.append((0, norm))
+        elif isinstance(val, dict):
+            raw = str(val.get("url") or val.get("contentUrl") or "")
+            norm = _normalize_og_image_url(raw, base_url=page_url)
+            if norm:
+                try:
+                    w = int(val.get("width") or 0)
+                except (TypeError, ValueError):
+                    w = 0
+                found.append((w, norm))
+        elif isinstance(val, list):
+            for item in val:
+                _collect(item)
+
+    def _walk(node: object) -> None:
+        if isinstance(node, list):
+            for item in node:
+                _walk(item)
+            return
+        if not isinstance(node, dict):
+            return
+        raw_type = node.get("@type") or ""
+        types = raw_type if isinstance(raw_type, list) else [raw_type]
+        if {str(t).strip().lower() for t in types} & _SCHEMA_NEWS_TYPES:
+            if "image" in node:
+                _collect(node["image"])
+            if "thumbnailUrl" in node:
+                _collect(node["thumbnailUrl"])
+        if "@graph" in node:
+            _walk(node["@graph"])
+        if "mainEntity" in node:
+            _walk(node["mainEntity"])
+
+    for m in _JSONLD_SCRIPT_RE.finditer(html_text or ""):
+        raw_json = m.group(1).strip()
+        if not raw_json:
+            continue
+        try:
+            _walk(json.loads(raw_json))
+        except Exception:
+            continue
+    found.sort(key=lambda pair: pair[0], reverse=True)
+    return found
+
+
 def extract_og_image_from_html(html_text: str, page_url: str = "") -> str:
-    """Extract the best HTTPS og:image / twitter:image / image_src URL from HTML."""
+    """Extract the best HTTPS og:image / twitter:image / Schema.org NewsArticle / image_src URL from HTML."""
     if not html_text:
         return ""
     head_end = html_text.lower().find("</head>")
-    snippet = html_text[:head_end] if 0 < head_end < 150000 else html_text[:120000]
+    snippet = html_text[:head_end] if 0 < head_end < 180000 else html_text[:150000]
     buckets: dict[str, list[str]] = {
         "og:image:secure_url": [],
         "og:image": [],
@@ -262,6 +349,9 @@ def extract_og_image_from_html(html_text: str, page_url: str = "") -> str:
     for key in ("og:image:secure_url", "og:image", "twitter:image:src", "twitter:image"):
         if buckets[key]:
             return buckets[key][0]
+    schema_imgs = _extract_schema_news_images(html_text[:300000], page_url=page_url)
+    if schema_imgs:
+        return schema_imgs[0][1]
     for m in _LINK_TAG_RE.finditer(snippet):
         attrs = _parse_html_attrs(m.group(1))
         if (attrs.get("rel") or "").lower() == "image_src" and attrs.get("href"):
@@ -271,20 +361,58 @@ def extract_og_image_from_html(html_text: str, page_url: str = "") -> str:
     return ""
 
 
+def inspect_and_normalize_image(
+    image_path: Path,
+    output_dir: Path,
+    *,
+    min_width: int = _MIN_IMAGE_WIDTH,
+    min_height: int = _MIN_IMAGE_HEIGHT,
+) -> tuple[Path | None, tuple[int, int], str]:
+    """
+    Validate decoded JPEG/PNG/WebP image dimensions and normalize EXIF orientation
+    and color mode into a clean RGB/RGBA PNG ready for FFmpeg/Pillow compositing.
+    Returns (normalized_path_or_None, (width, height), error_reason).
+    """
+    if not image_path or not image_path.exists():
+        return None, (0, 0), "Image file not found on worker."
+    try:
+        from PIL import Image, ImageOps
+        Image.MAX_IMAGE_PIXELS = _MAX_IMAGE_PIXELS
+        with Image.open(image_path) as raw:
+            transposed = ImageOps.exif_transpose(raw)
+            w, h = transposed.size
+            if w < min_width or h < min_height:
+                return None, (w, h), f"Image too small ({w}x{h}; minimum {min_width}x{min_height})."
+            ratio = max(w / max(1, h), h / max(1, w))
+            if ratio > 4.5:
+                return None, (w, h), f"Image aspect ratio too extreme ({w}x{h})."
+            has_alpha = transposed.mode in ("RGBA", "LA") or (transposed.mode == "P" and "transparency" in transposed.info)
+            normalized = transposed.convert("RGBA" if has_alpha else "RGB")
+            output_dir.mkdir(parents=True, exist_ok=True)
+            norm_path = output_dir / f"{image_path.stem}_norm.png"
+            normalized.save(norm_path, format="PNG")
+            return norm_path, (w, h), ""
+    except Exception as exc:
+        return None, (0, 0), f"Image decode/normalization failed: {str(exc)[:180]}"
+
+
 def fetch_og_image_url(
     page_url: str,
     timeout: int = 10,
     max_redirects: int = 3,
-    max_bytes: int = 350 * 1024,
+    max_bytes: int = 450 * 1024,
 ) -> tuple[str, str]:
     """
-    SSRF-safe HTML fetch to extract an article's Open Graph / Twitter Card HTTPS image URL.
+    SSRF-safe HTML fetch to extract an article's Open Graph / Twitter Card / Schema.org HTTPS image URL.
     Returns (image_url, error_reason).
     """
     current_url = (page_url or "").strip()
     if not current_url:
         return "", "No article URL available for Open Graph image lookup."
-    if urlparse(current_url).scheme == "http":
+    parsed_initial = urlparse(current_url)
+    if (parsed_initial.hostname or "").lower() in _AGGREGATOR_HOSTS:
+        return "", "Aggregator wrapper URL (e.g. Google News) hides direct publisher metadata."
+    if parsed_initial.scheme == "http":
         return "", "Article URL uses HTTP rather than HTTPS; skipped for security."
 
     for _ in range(max_redirects + 1):

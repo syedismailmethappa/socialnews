@@ -67,12 +67,31 @@ def decrypt_secret(ciphertext: str) -> str:
 BLOCKED_HOSTS = {"localhost", "metadata.google.internal", "169.254.169.254"}
 
 
+def _assert_public_ip(ip_str: str) -> None:
+    ip = ipaddress.ip_address(ip_str)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+        or not ip.is_global
+    ):
+        raise ValidationError("URL resolves to a restricted private or loopback IP address.")
+
+
 def validate_external_url(url: str, allow_http: bool = False) -> str:
     """Validate user-supplied RSS/media URLs to mitigate SSRF attacks."""
-    parsed = urlparse(url.strip())
+    cleaned = (url or "").strip()
+    parsed = urlparse(cleaned)
     allowed_schemes = {"https", "http"} if allow_http else {"https"}
     if parsed.scheme not in allowed_schemes:
         raise ValidationError(f"URL scheme must be {' or '.join(sorted(allowed_schemes))}.")
+    if parsed.username or parsed.password:
+        raise ValidationError("URL must not contain embedded credentials.")
     hostname = (parsed.hostname or "").lower()
     if not hostname or hostname in BLOCKED_HOSTS:
         raise ValidationError("URL host is not permitted.")
@@ -82,11 +101,12 @@ def validate_external_url(url: str, allow_http: bool = False) -> str:
     except socket.gaierror as exc:
         raise ValidationError(f"Unable to resolve hostname: {hostname}") from exc
 
+    if not resolved_ips:
+        raise ValidationError(f"Unable to resolve hostname: {hostname}")
+
     for ip_str in resolved_ips:
-        ip = ipaddress.ip_address(ip_str)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-            raise ValidationError("URL resolves to a restricted private or loopback IP address.")
-    return url.strip()
+        _assert_public_ip(ip_str)
+    return cleaned
 
 
 def safe_http_get(
@@ -96,7 +116,7 @@ def safe_http_get(
     max_redirects: int = 3,
     max_bytes: int = 5 * 1024 * 1024,
 ) -> requests.Response:
-    """Fetch external URL with per-hop SSRF validation (blocks redirect-to-private-IP attacks)."""
+    """Fetch external URL with per-hop SSRF validation (blocks redirect-to-private-IP and DNS rebinding attacks)."""
     current = validate_external_url(url, allow_http=False)
     for _ in range(max_redirects + 1):
         resp = requests.get(
@@ -113,7 +133,21 @@ def safe_http_get(
                 raise ValidationError("Redirect response missing Location header.")
             current = validate_external_url(urljoin(current, location), allow_http=False)
             continue
-        content_len = int(resp.headers.get("Content-Length") or 0)
+        raw_sock = getattr(getattr(resp.raw, "_connection", None), "sock", None)
+        if raw_sock is not None:
+            try:
+                peer_ip = raw_sock.getpeername()[0]
+                _assert_public_ip(peer_ip)
+            except ValidationError:
+                resp.close()
+                raise
+            except Exception:
+                pass
+        raw_len = (resp.headers.get("Content-Length") or "").strip()
+        try:
+            content_len = int(raw_len) if raw_len else 0
+        except ValueError:
+            content_len = 0
         if content_len > max_bytes:
             resp.close()
             raise ValidationError(f"Remote response exceeds maximum allowed size ({max_bytes} bytes).")
