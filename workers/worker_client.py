@@ -53,6 +53,19 @@ class WorkerClient:
         resp.raise_for_status()
         return resp.json().get("job")
 
+    def inspect_publish_queue(self, scheduled_post_id: str | None = None, limit: int = 50) -> dict[str, Any]:
+        params: dict[str, Any] = {"limit": max(1, min(100, int(limit)))}
+        if scheduled_post_id:
+            params["scheduled_post_id"] = str(scheduled_post_id).strip()
+        resp = requests.get(
+            f"{self.base_url}/api/v1/automation/internal/publish-queue/",
+            headers=self.headers,
+            params=params,
+            timeout=30,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
     def fetch_job_context(self, job_id: str) -> dict[str, Any]:
         resp = requests.get(
             f"{self.base_url}/api/v1/automation/internal/jobs/{job_id}/context/",

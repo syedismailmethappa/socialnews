@@ -22,6 +22,7 @@ from apps.instagram.models import InstagramAccount
 from apps.workspaces.models import WorkspaceMember
 from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, WorkspaceScopedQuerySetMixin
 from .models import ContentDraft, PublishedPost, ScheduledPost
+from .scheduler import ensure_publish_job_for_scheduled_post
 
 _CONFLICT_ERROR_CLASSES = {
     "dry_run",
@@ -480,10 +481,11 @@ class ScheduledPostViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
             idem_key = hashlib.sha256(f"{draft.id}:{account.id}:{when}:{uuid.uuid4().hex}".encode("utf-8")).hexdigest()
         try:
             with transaction.atomic():
-                serializer.save(workspace=workspace, idempotency_key=idem_key, status=ContentDraft.Status.SCHEDULED)
+                scheduled = serializer.save(workspace=workspace, idempotency_key=idem_key, status=ContentDraft.Status.SCHEDULED)
                 if draft.status != ContentDraft.Status.SCHEDULED:
                     draft.status = ContentDraft.Status.SCHEDULED
                     draft.save(update_fields=["status", "updated_at"])
+                ensure_publish_job_for_scheduled_post(scheduled, sync_existing=True)
         except IntegrityError as exc:
             raise ConflictAPIError("An active schedule already exists for this draft and Instagram account.") from exc
 
@@ -503,7 +505,8 @@ class ScheduledPostViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
             raise serializers.ValidationError({"detail": "Instagram account must belong to the active workspace."})
         try:
             with transaction.atomic():
-                serializer.save(workspace=instance.workspace)
+                scheduled = serializer.save(workspace=instance.workspace)
+                ensure_publish_job_for_scheduled_post(scheduled, sync_existing=True)
         except IntegrityError as exc:
             raise ConflictAPIError("An active schedule already exists for this draft and Instagram account.") from exc
 
@@ -647,6 +650,7 @@ class ScheduledPostViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                 dry_run=False,
                 live_publish_authorized=True,
                 require_explicit_approval=True,
+                check_schedule_time=False,
             )
             return Response(PublishedPostSerializer(published).data)
         except InstagramAPIError as exc:
@@ -691,6 +695,14 @@ class ScheduledPostViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         if scheduled.draft.status != ContentDraft.Status.SCHEDULED:
             scheduled.draft.status = ContentDraft.Status.SCHEDULED
             scheduled.draft.save(update_fields=["status", "updated_at"])
+        ensure_publish_job_for_scheduled_post(scheduled, sync_existing=True)
+        existing_job = AutomationJob.objects.filter(idempotency_key=f"pub:{scheduled.id}").first()
+        if existing_job and existing_job.status in {AutomationJob.Status.FAILED, AutomationJob.Status.CANCELLED}:
+            existing_job.status = AutomationJob.Status.QUEUED
+            existing_job.attempts = 0
+            existing_job.run_after = scheduled.scheduled_for
+            existing_job.last_error = ""
+            existing_job.save(update_fields=["status", "attempts", "run_after", "last_error", "updated_at"])
         return Response(ScheduledPostSerializer(scheduled).data)
 
 

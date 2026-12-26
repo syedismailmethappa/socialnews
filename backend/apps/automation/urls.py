@@ -29,6 +29,13 @@ from apps.instagram.models import InstagramAccount
 from apps.media.models import MediaAsset
 from apps.news.models import DailyNewsSelection, NewsArticle, NewsSummary
 from apps.publishing.models import ContentDraft, ScheduledPost
+from apps.publishing.scheduler import (
+    format_ist,
+    inspect_publish_queue,
+    is_scheduled_live_env_allowed,
+    sync_due_scheduled_publish_jobs,
+    to_utc_iso,
+)
 from apps.sources.models import NewsSource
 from apps.templates.models import ContentTemplate
 from apps.videos.broadcast_templates import (
@@ -221,6 +228,11 @@ class WorkerClaimJobView(APIView):
             sched_uuid = _parse_uuid(raw_sched_id)
             if sched_uuid is None:
                 return Response({"detail": "Invalid scheduled_post_id UUID."}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Materialize due ScheduledPost rows into publish_post AutomationJobs safely before claiming
+        if not job_types or AutomationJob.JobType.PUBLISH_POST in job_types:
+            sync_due_scheduled_publish_jobs(only_scheduled_id=str(sched_uuid) if sched_uuid else None)
+
         job = claim_next_job(
             worker_id=worker_id,
             job_types=job_types,
@@ -228,15 +240,51 @@ class WorkerClaimJobView(APIView):
         )
         if not job:
             return Response({"job": None}, status=status.HTTP_200_OK)
+
+        payload_out = dict(job.payload or {})
+        scheduled_meta: dict = {}
+        if job.job_type == AutomationJob.JobType.PUBLISH_POST:
+            s_uuid = _parse_uuid(payload_out.get("scheduled_post_id"))
+            sched_obj = ScheduledPost.objects.filter(id=s_uuid, workspace_id=job.workspace_id).first() if s_uuid else None
+            if sched_obj and sched_obj.scheduled_for:
+                scheduled_meta = {
+                    "scheduled_for": to_utc_iso(sched_obj.scheduled_for),
+                    "scheduled_for_ist": format_ist(sched_obj.scheduled_for),
+                }
         return Response({
             "job": {
                 "id": str(job.id),
                 "workspace_id": str(job.workspace_id),
                 "job_type": job.job_type,
-                "payload": job.payload,
+                "payload": payload_out,
                 "attempts": job.attempts,
+                **scheduled_meta,
             }
         })
+
+
+class WorkerInspectPublishQueueView(APIView):
+    """Strictly read-only queue inspection for dry-run executions (never claims or completes jobs)."""
+
+    permission_classes = [IsInternalWorker]
+    authentication_classes = []
+
+    def get(self, request):
+        raw_sched_id = str(request.query_params.get("scheduled_post_id") or "").strip()
+        sched_uuid = None
+        if raw_sched_id:
+            sched_uuid = _parse_uuid(raw_sched_id)
+            if sched_uuid is None:
+                return Response({"detail": "Invalid scheduled_post_id UUID."}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            limit = max(1, min(100, int(request.query_params.get("limit") or 50)))
+        except (TypeError, ValueError):
+            limit = 50
+        report = inspect_publish_queue(
+            limit=limit,
+            only_scheduled_id=str(sched_uuid) if sched_uuid else None,
+        )
+        return Response(report, status=status.HTTP_200_OK)
 
 
 class WorkerJobContextView(APIView):
@@ -696,7 +744,7 @@ class WorkerCreateDraftView(APIView):
                     ).order_by("-created_at").first()
                 if scheduled:
                     scheduled_id = str(scheduled.id)
-                    live_env_ok = is_live_publish_env_allowed()
+                    sched_live_ok = is_scheduled_live_env_allowed()
                     AutomationJob.objects.get_or_create(
                         idempotency_key=f"pub:{scheduled.id}",
                         defaults={
@@ -704,8 +752,9 @@ class WorkerCreateDraftView(APIView):
                             "job_type": AutomationJob.JobType.PUBLISH_POST,
                             "payload": {
                                 "scheduled_post_id": str(scheduled.id),
-                                "dry_run": not live_env_ok,
-                                "live_publish_authorized": bool(auto_eligible and live_env_ok),
+                                "dry_run": not sched_live_ok,
+                                "live_publish_authorized": bool(auto_eligible and sched_live_ok),
+                                "scheduled_for": to_utc_iso(scheduled_for),
                             },
                             "status": AutomationJob.Status.QUEUED,
                             "priority": 4,
@@ -858,11 +907,17 @@ class WorkerExecuteJobView(APIView):
                     dry_run=False,
                     live_publish_authorized=True,
                     require_explicit_approval=bool(payload.get("manual_single_publish", False)),
+                    check_schedule_time=not bool(payload.get("manual_single_publish", False)),
                 )
                 return Response(
                     {
                         "succeeded": True,
                         "result": {
+                            "scheduled_post_id": str(scheduled.id),
+                            "scheduled_for": to_utc_iso(scheduled.scheduled_for),
+                            "scheduled_for_ist": format_ist(scheduled.scheduled_for),
+                            "published_at": to_utc_iso(published.published_at),
+                            "published_at_ist": format_ist(published.published_at),
                             "ig_media_id": published.ig_media_id,
                             "permalink": published.permalink,
                             "ig_container_id": published.ig_container_id,
@@ -879,6 +934,8 @@ class WorkerExecuteJobView(APIView):
                     "locked",
                     "reconciliation_required",
                     "expired_token",
+                    "not_due",
+                    "media_validation",
                 }
                 http_status = status.HTTP_409_CONFLICT if exc.error_class in conflict_classes else status.HTTP_502_BAD_GATEWAY
                 return Response(
@@ -887,6 +944,8 @@ class WorkerExecuteJobView(APIView):
                         "error": sanitize_meta_error(exc),
                         "error_class": exc.error_class or "publish_error",
                         "recoverable": exc.recoverable,
+                        "scheduled_for": to_utc_iso(scheduled.scheduled_for),
+                        "scheduled_for_ist": format_ist(scheduled.scheduled_for),
                     },
                     status=http_status,
                 )
@@ -988,6 +1047,7 @@ urlpatterns = [
     path("resume/", AutomationResumeView.as_view(), name="automation-resume"),
     path("daily-cycle/", DailyPipelineTriggerView.as_view(), name="automation-daily-cycle"),
     path("internal/claim/", WorkerClaimJobView.as_view(), name="worker-claim"),
+    path("internal/publish-queue/", WorkerInspectPublishQueueView.as_view(), name="worker-publish-queue"),
     path("internal/jobs/<uuid:job_id>/context/", WorkerJobContextView.as_view(), name="worker-context"),
     path("internal/jobs/<uuid:job_id>/register-media/", WorkerRegisterMediaView.as_view(), name="worker-register-media"),
     path("internal/jobs/<uuid:job_id>/create-draft/", WorkerCreateDraftView.as_view(), name="worker-create-draft"),

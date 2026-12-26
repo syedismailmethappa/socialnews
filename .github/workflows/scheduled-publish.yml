@@ -2,12 +2,12 @@ name: Scheduled Instagram Publishing
 
 on:
   schedule:
-    # Every 15 minutes — note GitHub Actions cron may experience slight delays on free tier
-    - cron: "*/15 * * * *"
+    # Every 5 minutes — note GitHub Actions cron may experience slight delays on free tier
+    - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Verify queue without submitting live posts to Instagram Graph API"
+        description: "Verify queue without consuming jobs or submitting live posts to Instagram Graph API"
         required: false
         type: boolean
         default: true
@@ -31,6 +31,9 @@ jobs:
         env:
           BACKEND_API_URL: ${{ secrets.BACKEND_API_URL }}
           WORKER_SERVICE_TOKEN: ${{ secrets.WORKER_SERVICE_TOKEN }}
-          DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run == false) && 'false' || 'true' }}
+          PUBLISH_EVENT_SOURCE: ${{ github.event_name }}
+          ENABLE_SCHEDULED_LIVE_PUBLISHING: ${{ secrets.ENABLE_SCHEDULED_LIVE_PUBLISHING || 'false' }}
           ALLOW_LIVE_PUBLISHING: ${{ secrets.ALLOW_LIVE_PUBLISHING || 'false' }}
+          DRY_RUN: ${{ ((github.event_name == 'schedule' && secrets.ENABLE_SCHEDULED_LIVE_PUBLISHING == 'true' && secrets.ALLOW_LIVE_PUBLISHING == 'true') || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && secrets.ALLOW_LIVE_PUBLISHING == 'true')) && 'false' || 'true' }}
+          MAX_PUBLISH_PER_RUN: "2"
         run: python workers/publishing_worker.py

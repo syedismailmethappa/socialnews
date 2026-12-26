@@ -70,6 +70,28 @@ def claim_next_job(
                 job_sched = str((job.payload or {}).get("scheduled_post_id") or "").strip()
                 if job_sched != target_sched_id:
                     continue
+            if job.job_type == AutomationJob.JobType.PUBLISH_POST:
+                sched_id = str((job.payload or {}).get("scheduled_post_id") or "").strip()
+                if sched_id:
+                    from apps.publishing.models import ContentDraft, PublishedPost, ScheduledPost
+                    sched = ScheduledPost.objects.filter(id=sched_id, workspace_id=job.workspace_id).first()
+                    if sched:
+                        if sched.status == ContentDraft.Status.CANCELLED:
+                            job.status = AutomationJob.Status.CANCELLED
+                            job.last_error = "Scheduled post was cancelled."
+                            job.save(update_fields=["status", "last_error", "updated_at"])
+                            continue
+                        if sched.status == ContentDraft.Status.PUBLISHED or PublishedPost.objects.filter(draft_id=sched.draft_id).exists():
+                            job.status = AutomationJob.Status.COMPLETED
+                            job.last_error = ""
+                            job.save(update_fields=["status", "last_error", "updated_at"])
+                            continue
+                        if sched.scheduled_for and sched.scheduled_for > now:
+                            # Never claim or publish before the scheduled UTC time.
+                            if job.run_after != sched.scheduled_for:
+                                job.run_after = sched.scheduled_for
+                                job.save(update_fields=["run_after", "updated_at"])
+                            continue
             if job.status == AutomationJob.Status.LEASED and job.lease_expires_at and job.lease_expires_at > now:
                 continue
             if job.attempts >= job.max_attempts:
