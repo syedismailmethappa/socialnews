@@ -33,40 +33,76 @@ from typing import Any
 
 import requests
 
-from renderer_utils import (
-    render_closing_card_layers,
-    render_media_stage_layer,
-    render_scene_background,
-    render_scene_badge_layer,
-    render_scene_overlay_layer,
-)
-from safe_media import (
-    MAX_AUDIO_BYTES,
-    MAX_IMAGE_BYTES,
-    UnsafeMediaError,
-    download_secure_asset,
-    fetch_og_image_candidates,
-    inspect_and_normalize_image,
-    render_temp_workspace,
-)
-from tts_provider import (
-    TTSProviderError,
-    build_ass_subtitles,
-    build_srt_subtitles,
-    get_tts_provider,
-)
-from video_templates import (
-    CONTENT_WIDTH,
-    SAFE_MARGIN_LEFT,
-    TARGET_FPS,
-    TARGET_HEIGHT,
-    TARGET_WIDTH,
-    ZONE_MEDIA_STAGE,
-    ZONE_PROGRESS_BAR,
-    hex_to_rgb,
-    resolve_effective_design,
-)
-from worker_client import WorkerClient
+if __package__:
+    from .renderer_utils import (
+        render_closing_card_layers,
+        render_media_stage_layer,
+        render_scene_background,
+        render_scene_badge_layer,
+        render_scene_overlay_layer,
+    )
+    from .safe_media import (
+        MAX_AUDIO_BYTES,
+        MAX_IMAGE_BYTES,
+        UnsafeMediaError,
+        download_secure_asset,
+        fetch_og_image_candidates,
+        inspect_and_normalize_image,
+        render_temp_workspace,
+    )
+    from .tts_provider import (
+        TTSProviderError,
+        build_ass_subtitles,
+        build_srt_subtitles,
+        get_tts_provider,
+    )
+    from .video_templates import (
+        CONTENT_WIDTH,
+        SAFE_MARGIN_LEFT,
+        TARGET_FPS,
+        TARGET_HEIGHT,
+        TARGET_WIDTH,
+        ZONE_MEDIA_STAGE,
+        ZONE_PROGRESS_BAR,
+        hex_to_rgb,
+        resolve_effective_design,
+    )
+    from .worker_client import WorkerClient
+else:
+    from renderer_utils import (
+        render_closing_card_layers,
+        render_media_stage_layer,
+        render_scene_background,
+        render_scene_badge_layer,
+        render_scene_overlay_layer,
+    )
+    from safe_media import (
+        MAX_AUDIO_BYTES,
+        MAX_IMAGE_BYTES,
+        UnsafeMediaError,
+        download_secure_asset,
+        fetch_og_image_candidates,
+        inspect_and_normalize_image,
+        render_temp_workspace,
+    )
+    from tts_provider import (
+        TTSProviderError,
+        build_ass_subtitles,
+        build_srt_subtitles,
+        get_tts_provider,
+    )
+    from video_templates import (
+        CONTENT_WIDTH,
+        SAFE_MARGIN_LEFT,
+        TARGET_FPS,
+        TARGET_HEIGHT,
+        TARGET_WIDTH,
+        ZONE_MEDIA_STAGE,
+        ZONE_PROGRESS_BAR,
+        hex_to_rgb,
+        resolve_effective_design,
+    )
+    from worker_client import WorkerClient
 
 IMAGE_FORMATS = {"png", "jpg", "webp"}
 AUDIO_FORMATS = {"mp3", "wav", "aac"}

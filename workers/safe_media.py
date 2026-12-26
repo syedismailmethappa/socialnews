@@ -260,6 +260,20 @@ _OG_BLOCKED_FRAGMENTS = (
     "twitter_card_default",
     "masthead",
     "wordmark",
+    "ad-banner",
+    "ad_banner",
+    "adbanner",
+    "banner-ad",
+    "banner_ad",
+    "promo-banner",
+    "promo_banner",
+    "tracking-pixel",
+    "tracking_pixel",
+    "site-logo",
+    "brand-logo",
+    "header-logo",
+    "footer-logo",
+    "channel-logo",
 )
 _OG_BLOCKED_STEMS = {
     "logo",
@@ -281,9 +295,18 @@ _OG_BLOCKED_STEMS = {
     "no-image",
     "noimage",
     "banner-ad",
+    "banner_ad",
+    "ad-banner",
+    "ad_banner",
+    "adbanner",
+    "promo-banner",
+    "promo_banner",
     "advert",
     "advertisement",
     "generic",
+    "tracker",
+    "tracking-pixel",
+    "tracking_pixel",
 }
 _OG_BLOCKED_PATH_SEGMENTS = {
     "favicons",
@@ -339,7 +362,30 @@ def _normalize_og_image_url(raw_url: str, base_url: str = "") -> str:
         return ""
     stem = re.sub(r"\.[a-z0-9]+$", "", basename)
     tokens = set(re.split(r"[^a-z0-9]+", stem))
-    if stem in _OG_BLOCKED_STEMS or (tokens & {"favicon", "spacer", "pixel", "tracking", "ads", "logo", "wordmark", "masthead", "placeholder", "noimage", "watermark"}):
+    if stem in _OG_BLOCKED_STEMS or (
+        tokens
+        & {
+            "favicon",
+            "spacer",
+            "pixel",
+            "tracking",
+            "tracker",
+            "beacon",
+            "ad",
+            "ads",
+            "advert",
+            "advertisement",
+            "adbanner",
+            "sponsor",
+            "sponsored",
+            "logo",
+            "wordmark",
+            "masthead",
+            "placeholder",
+            "noimage",
+            "watermark",
+        }
+    ):
         return ""
     if re.search(r"(^|[-_])(1x1|16x16|32x32|48x48|64x64)($|[-_])", stem):
         return ""

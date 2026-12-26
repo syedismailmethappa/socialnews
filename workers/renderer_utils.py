@@ -15,27 +15,50 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps, features
 
-from video_templates import (
-    CONTENT_WIDTH,
-    CONTENT_WIDTH_IG,
-    DEFAULT_BRAND_NAME,
-    SAFE_MARGIN_LEFT,
-    SAFE_MARGIN_RIGHT,
-    TARGET_HEIGHT,
-    TARGET_WIDTH,
-    ZONE_ATTRIBUTION,
-    ZONE_BADGE_ROW,
-    ZONE_HEADLINE_BODY,
-    ZONE_HEADLINE_HOOK,
-    ZONE_MEDIA_STAGE,
-    ZONE_PROGRESS_BAR,
-    ZONE_SUPPORT_BODY,
-    ZONE_SUPPORT_HOOK,
-    ZONE_TOP_BAR,
-    hex_to_rgb,
-    localize_category_badge,
-    resolve_effective_design,
-)
+if __package__:
+    from .video_templates import (
+        CONTENT_WIDTH,
+        CONTENT_WIDTH_IG,
+        DEFAULT_BRAND_NAME,
+        SAFE_MARGIN_LEFT,
+        SAFE_MARGIN_RIGHT,
+        TARGET_HEIGHT,
+        TARGET_WIDTH,
+        ZONE_ATTRIBUTION,
+        ZONE_BADGE_ROW,
+        ZONE_HEADLINE_BODY,
+        ZONE_HEADLINE_HOOK,
+        ZONE_MEDIA_STAGE,
+        ZONE_PROGRESS_BAR,
+        ZONE_SUPPORT_BODY,
+        ZONE_SUPPORT_HOOK,
+        ZONE_TOP_BAR,
+        hex_to_rgb,
+        localize_category_badge,
+        resolve_effective_design,
+    )
+else:
+    from video_templates import (
+        CONTENT_WIDTH,
+        CONTENT_WIDTH_IG,
+        DEFAULT_BRAND_NAME,
+        SAFE_MARGIN_LEFT,
+        SAFE_MARGIN_RIGHT,
+        TARGET_HEIGHT,
+        TARGET_WIDTH,
+        ZONE_ATTRIBUTION,
+        ZONE_BADGE_ROW,
+        ZONE_HEADLINE_BODY,
+        ZONE_HEADLINE_HOOK,
+        ZONE_MEDIA_STAGE,
+        ZONE_PROGRESS_BAR,
+        ZONE_SUPPORT_BODY,
+        ZONE_SUPPORT_HOOK,
+        ZONE_TOP_BAR,
+        hex_to_rgb,
+        localize_category_badge,
+        resolve_effective_design,
+    )
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _BACKEND_ROOT = _REPO_ROOT / "backend"

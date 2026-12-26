@@ -20,6 +20,7 @@ from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from apps.accounts.models import User
 from apps.ai_agents.services import (
     _extract_article_page_image_candidates,
     _is_candidate_editorial_image_url,
@@ -29,12 +30,12 @@ from apps.ai_agents.services import (
 )
 from apps.automation.models import AutomationJob
 from apps.instagram.client import _validate_media_and_image_rights
-from apps.media_library.models import MediaAsset
+from apps.media.models import MediaAsset
 from apps.news.models import NewsArticle
 from apps.publishing.models import ContentDraft, ScheduledPost
 from apps.sources.models import NewsSource
 from apps.videos.models import VideoProject, VideoScene
-from apps.workspaces.models import Workspace
+from apps.workspaces.models import Workspace, WorkspaceMember
 
 WORKER_TOKEN = "test-worker-token-exact-image"
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -48,6 +49,27 @@ CATEGORIES = [
     ("business", "https://media.marketbeat.example/exchange-1280.jpg", "Market Beat"),
     ("international", "https://media.globalpress.example/summit-1280.jpg", "Global Press"),
 ]
+
+
+def _make_workspace(
+    name: str,
+    *,
+    automation_mode: str = Workspace.AutomationMode.APPROVAL,
+    email_prefix: str = "editor",
+) -> tuple[User, Workspace]:
+    import uuid
+
+    user = User.objects.create_user(
+        email=f"{email_prefix}-{uuid.uuid4().hex[:8]}@example.com",
+        password="strong-password-123!",
+    )
+    ws = Workspace.objects.create(
+        name=name,
+        owner=user,
+        automation_mode=automation_mode,
+    )
+    WorkspaceMember.objects.create(workspace=ws, user=user, role=WorkspaceMember.Role.OWNER)
+    return user, ws
 
 
 def _make_article(
@@ -128,29 +150,59 @@ def test_html_and_rss_candidates_reject_logos_ads_trackers_and_rank_highest_res(
 
 
 def test_resolve_article_image_prefers_highest_verified_resolution():
+    # Put the lower-resolution photo FIRST without declared width hints so selection
+    # genuinely relies on validate_and_inspect_remote_image decoded pixel area.
     entry = {
         "media_content": [
-            {"url": "https://cdn.sportsdesk.example/thumb-480.jpg", "type": "image/jpeg", "width": "480"},
-            {"url": "https://cdn.sportsdesk.example/hero-1600.jpg", "type": "image/jpeg", "width": "1600"},
+            {"url": "https://cdn.sportsdesk.example/thumb-480.jpg", "type": "image/jpeg"},
+            {"url": "https://cdn.sportsdesk.example/hero-1600.jpg", "type": "image/jpeg"},
         ]
     }
+    validated_urls: list[str] = []
 
     def fake_validate(url: str, **_kwargs):
+        validated_urls.append(url)
         if "hero-1600" in url:
-            return {"ok": True, "url": url, "width": 1600, "height": 900, "content_type": "image/jpeg"}
+            return (
+                True,
+                {
+                    "final_url": url,
+                    "format": "jpeg",
+                    "content_type": "image/jpeg",
+                    "size_bytes": 184320,
+                    "width": 1600,
+                    "height": 900,
+                },
+                b"\xff\xd8\xff" + b"\x00" * 512,
+                "",
+            )
         if "thumb-480" in url:
-            return {"ok": True, "url": url, "width": 480, "height": 270, "content_type": "image/jpeg"}
-        return {"ok": False, "url": url, "reason": "not found"}
+            return (
+                True,
+                {
+                    "final_url": url,
+                    "format": "jpeg",
+                    "content_type": "image/jpeg",
+                    "size_bytes": 24576,
+                    "width": 480,
+                    "height": 270,
+                },
+                b"\xff\xd8\xff" + b"\x00" * 512,
+                "",
+            )
+        return False, {}, b"", "not found"
 
-    with patch("apps.ai_agents.services._validate_remote_image", side_effect=fake_validate):
+    with patch("apps.ai_agents.services.validate_and_inspect_remote_image", side_effect=fake_validate):
         res = resolve_article_image(
-            entry,
+            entry=entry,
             article_url="https://sportsdesk.example/match-report",
-            publisher_name="Sports Desk",
-            fetch_article_html=False,
+            source_name="Sports Desk",
             validate_image=True,
         )
+    assert "https://cdn.sportsdesk.example/thumb-480.jpg" in validated_urls
+    assert "https://cdn.sportsdesk.example/hero-1600.jpg" in validated_urls
     assert res["image_url"] == "https://cdn.sportsdesk.example/hero-1600.jpg"
+    assert res["dimensions"] == "1600x900"
     assert classify_image_rights(res["image_license"]) == "rights_pending"
     assert "Sports Desk" in res["image_license"]
 
@@ -249,10 +301,10 @@ def test_worker_gemini_ignores_hallucinated_image_urls():
 @pytest.mark.django_db
 @override_settings(WORKER_SERVICE_TOKEN=WORKER_TOKEN)
 def test_worker_context_preserves_exact_article_mapping_without_rotation():
-    ws = Workspace.objects.create(
-        name="Exact Img WS",
-        slug="exact-img-ws",
+    _user, ws = _make_workspace(
+        "Exact Img WS",
         automation_mode=Workspace.AutomationMode.APPROVAL,
+        email_prefix="exact-ctx",
     )
     src = NewsSource.objects.create(
         workspace=ws,
@@ -307,16 +359,18 @@ def test_worker_context_preserves_exact_article_mapping_without_rotation():
     job = AutomationJob.objects.create(
         workspace=ws,
         job_type="render_video",
+        idempotency_key=f"exact-img-ctx-{vp.id}",
+        run_after=timezone.now(),
         status=AutomationJob.Status.LEASED,
         payload={"video_project_id": str(vp.id)},
     )
 
     client = APIClient()
     client.credentials(HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}")
-    resp = client.get(f"/api/v1/automation/worker/jobs/{job.id}/context/")
+    resp = client.get(f"/api/v1/automation/internal/jobs/{job.id}/context/")
     assert resp.status_code == 200, resp.data
 
-    ctx_scenes = resp.data["video_project"]["scenes"]
+    ctx_scenes = resp.data["scenes"]
     assert len(ctx_scenes) == 5
     for sc_ctx, art in zip(ctx_scenes, articles):
         assert sc_ctx["source_article_id"] == str(art.id)
@@ -331,10 +385,10 @@ def test_worker_context_preserves_exact_article_mapping_without_rotation():
 
 @pytest.mark.django_db
 def test_upload_image_targets_exact_scene_article_not_first_article():
-    ws = Workspace.objects.create(
-        name="Upload Scope WS",
-        slug="upload-scope-ws",
+    user, ws = _make_workspace(
+        "Upload Scope WS",
         automation_mode=Workspace.AutomationMode.APPROVAL,
+        email_prefix="upload-scope",
     )
     src = NewsSource.objects.create(
         workspace=ws,
@@ -367,15 +421,20 @@ def test_upload_image_targets_exact_scene_article_not_first_article():
 
     vp = VideoProject.objects.create(workspace=ws, title="Two Story Video", language="en")
     vp.source_articles.set([art_sports, art_tech])
-    VideoScene.objects.create(project=vp, source_article=art_sports, order_index=1, headline="Sports")
-    sc_tech = VideoScene.objects.create(project=vp, source_article=art_tech, order_index=2, headline="Tech")
-
-    from django.contrib.auth import get_user_model
-    from apps.workspaces.models import WorkspaceMember
-
-    User = get_user_model()
-    user = User.objects.create_user(email="editor@example.com", password="strong-password-123!")
-    WorkspaceMember.objects.create(workspace=ws, user=user, role=WorkspaceMember.Role.OWNER)
+    VideoScene.objects.create(
+        project=vp,
+        source_article=art_sports,
+        order_index=1,
+        headline="Sports",
+        narration_text="Sports narration",
+    )
+    sc_tech = VideoScene.objects.create(
+        project=vp,
+        source_article=art_tech,
+        order_index=2,
+        headline="Tech",
+        narration_text="Tech narration",
+    )
 
     client = APIClient()
     client.force_authenticate(user=user)
@@ -403,7 +462,7 @@ def test_upload_image_targets_exact_scene_article_not_first_article():
         return_value={"secure_url": "https://res.cloudinary.com/demo/image/upload/tech-photo.png", "width": 240, "height": 160, "bytes": len(valid_png), "public_id": "tech-photo"},
     ):
         resp = client.post(
-            f"/api/v1/videos/projects/{vp.id}/upload-image/",
+            f"/api/v1/videos/{vp.id}/upload-image/",
             {
                 "file": upload,
                 "target": "scene",
@@ -426,10 +485,10 @@ def test_upload_image_targets_exact_scene_article_not_first_article():
 def test_missing_scene_image_or_pending_rights_blocks_auto_publish():
     from apps.instagram.models import InstagramAccount
 
-    ws = Workspace.objects.create(
-        name="Publish Guard WS",
-        slug="publish-guard-ws",
+    _user, ws = _make_workspace(
+        "Publish Guard WS",
         automation_mode=Workspace.AutomationMode.AUTOMATIC,
+        email_prefix="publish-guard",
     )
     asset = MediaAsset.objects.create(
         workspace=ws,
@@ -463,10 +522,12 @@ def test_missing_scene_image_or_pending_rights_blocks_auto_publish():
         workspace=ws,
         ig_user_id="17841400000000001",
         username="news.isma",
-        login_mode="facebook",
+        login_mode=InstagramAccount.LoginMode.FACEBOOK_LOGIN,
         status=InstagramAccount.Status.CONNECTED,
         can_publish=True,
     )
+    ig.set_access_token("EAABsbCS1iHgBA1234567890TESTTOKEN")
+    ig.save(update_fields=["encrypted_access_token", "updated_at"])
     sched = ScheduledPost.objects.create(
         workspace=ws,
         draft=draft,

@@ -188,6 +188,20 @@ _BLOCKED_IMG_FRAGMENTS = (
     "twitter_card_default",
     "masthead",
     "wordmark",
+    "ad-banner",
+    "ad_banner",
+    "adbanner",
+    "banner-ad",
+    "banner_ad",
+    "promo-banner",
+    "promo_banner",
+    "tracking-pixel",
+    "tracking_pixel",
+    "site-logo",
+    "brand-logo",
+    "header-logo",
+    "footer-logo",
+    "channel-logo",
 )
 _BLOCKED_IMG_BASENAME_TOKENS = {
     "logo",
@@ -213,10 +227,19 @@ _BLOCKED_IMG_BASENAME_TOKENS = {
     "pixel",
     "favicon",
     "banner-ad",
+    "banner_ad",
+    "ad-banner",
+    "ad_banner",
+    "adbanner",
+    "promo-banner",
+    "promo_banner",
     "advert",
     "advertisement",
     "generic",
     "stock-placeholder",
+    "tracker",
+    "tracking-pixel",
+    "tracking_pixel",
 }
 _BLOCKED_IMG_PATH_SEGMENTS = {
     "favicons",
@@ -277,7 +300,30 @@ def _is_candidate_editorial_image_url(url: str) -> bool:
     basename = parsed.path.rsplit("/", 1)[-1].lower()
     stem = re.sub(r"\.[a-z0-9]+$", "", basename)
     tokens = set(re.split(r"[^a-z0-9]+", stem))
-    if stem in _BLOCKED_IMG_BASENAME_TOKENS or (tokens & {"favicon", "spacer", "pixel", "tracking", "ads", "logo", "wordmark", "masthead", "placeholder", "noimage", "watermark"}):
+    if stem in _BLOCKED_IMG_BASENAME_TOKENS or (
+        tokens
+        & {
+            "favicon",
+            "spacer",
+            "pixel",
+            "tracking",
+            "tracker",
+            "beacon",
+            "ad",
+            "ads",
+            "advert",
+            "advertisement",
+            "adbanner",
+            "sponsor",
+            "sponsored",
+            "logo",
+            "wordmark",
+            "masthead",
+            "placeholder",
+            "noimage",
+            "watermark",
+        }
+    ):
         return False
     if re.search(r"(^|[-_])(1x1|16x16|32x32|48x48|64x64)($|[-_])", stem):
         return False

@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import os
-from worker_client import WorkerClient
+if __package__:
+    from .worker_client import WorkerClient
+else:
+    from worker_client import WorkerClient
 
 
 def main() -> None:
