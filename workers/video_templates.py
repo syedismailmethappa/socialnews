@@ -28,22 +28,33 @@ SAFE_MARGIN_RIGHT_IG = 132  # Clears IG Reels like/comment/share rail below y=11
 CONTENT_WIDTH = TARGET_WIDTH - SAFE_MARGIN_LEFT - SAFE_MARGIN_RIGHT  # 952px
 CONTENT_WIDTH_IG = TARGET_WIDTH - SAFE_MARGIN_LEFT - SAFE_MARGIN_RIGHT_IG  # 884px
 
-# Explicit non-overlapping vertical bands on 1080x1920
-ZONE_TOP_BAR = (84, 168)          # Channel logo + name + LIVE/date tag
-ZONE_BADGE_ROW = (196, 258)       # Animated category badge + date
-ZONE_HEADLINE_HOOK = (700, 1020)  # Opening hook main headline (56-76px)
-ZONE_HEADLINE_BODY = (660, 960)   # Story scene headline (44-60px)
-ZONE_SUPPORT_HOOK = (1044, 1216)  # Hook subheadline / teaser
-ZONE_SUPPORT_BODY = (988, 1228)   # Story scene supporting text (32-44px)
-ZONE_SUBTITLE_SAFE = (1288, 1548) # Dedicated 2-line subtitle box (never overlaps headline/lower-third)
-ZONE_ATTRIBUTION = (1600, 1686)   # Lower-third source credit + photo credit
-ZONE_PROGRESS_BAR = (1712, 1720)  # Animated horizontal progress bar (clears IG bottom chrome)
+DEFAULT_BRAND_NAME = "ISMA NEWS"
+
+# Explicit non-overlapping vertical bands on 1080x1920 (Instagram Reels safe margins)
+# Top bar: y=76..176 (100px prominent channel logo + ISMA NEWS header)
+# Badge row: y=194..252 (58px localized EN/TA/HI category badge + date)
+# Visual media stage: y=268..958 (690px = 35.9% of canvas height, crisp 952x690 photo/visual frame!)
+# Headline hook/body: y=986..1188 (tightly anchored right beneath media stage — zero empty void)
+# Supporting text: y=1198..1278 (concise kicker/fact strictly above subtitle safe zone)
+# Subtitle safe band: y=1296..1554 (preserved lower-middle 2-line ASS v4+ zone with word highlight)
+# Source attribution: y=1592..1686 (94px high-contrast lower-third clearing IG right rail)
+# Progress bar: y=1712..1722 (10px animated left->right progress bar clearing IG bottom chrome)
+ZONE_TOP_BAR = (76, 176)
+ZONE_BADGE_ROW = (194, 252)
+ZONE_MEDIA_STAGE = (268, 958)
+ZONE_HEADLINE_HOOK = (986, 1188)
+ZONE_HEADLINE_BODY = (986, 1170)
+ZONE_SUPPORT_HOOK = (1198, 1278)
+ZONE_SUPPORT_BODY = (1182, 1274)
+ZONE_SUBTITLE_SAFE = (1296, 1554)
+ZONE_ATTRIBUTION = (1592, 1686)
+ZONE_PROGRESS_BAR = (1712, 1722)
 
 # Allowed subtitle vertical offsets (MarginV from bottom of 1920px frame)
 SUBTITLE_POSITION_MARGIN_V = {
-    "upper_safe": 560,   # top of subtitle around y~1260-1360
-    "middle_safe": 430,  # default lower-middle safe zone (y~1360-1490)
-    "lower_safe": 350,   # lower safe zone, still well above source attribution at y=1600
+    "upper_safe": 510,   # bottom at y=1410, top around y~1300 (strictly below support y=1278)
+    "middle_safe": 445,  # default lower-middle safe zone (bottom y=1475, top y~1355)
+    "lower_safe": 366,   # bottom at y=1554, safely 38px above attribution at y=1592
 }
 
 ALLOWED_TRANSITIONS = ("crossfade", "slide", "fade", "cut")
@@ -65,6 +76,60 @@ BREAKING_BADGE_BY_LANG = {
     "ta": "முக்கிய செய்தி",
     "hi": "ब्रेकिंग न्यूज़",
 }
+
+CATEGORY_BADGES_BY_LANG: dict[str, dict[str, str]] = {
+    "breaking": {"en": "BREAKING NEWS", "ta": "முக்கிய செய்தி", "hi": "ब्रेकिंग न्यूज़"},
+    "news": {"en": "NEWS UPDATE", "ta": "செய்தி புதுப்பிப்பு", "hi": "समाचार अपडेट"},
+    "daily_recap": {"en": "DAILY RECAP", "ta": "இன்றைய முக்கிய செய்திகள்", "hi": "दैनिक समाचार सार"},
+    "general": {"en": "TOP STORY", "ta": "முதன்மைச் செய்தி", "hi": "प्रमुख खबर"},
+    "technology": {"en": "TECH UPDATE", "ta": "தொழில்நுட்பம்", "hi": "टेक अपडेट"},
+    "tech": {"en": "TECH UPDATE", "ta": "தொழில்நுட்பம்", "hi": "टेक अपडेट"},
+    "ai": {"en": "AI & TECH", "ta": "செயற்கை நுண்ணறிவு", "hi": "एआई और टेक"},
+    "science": {"en": "SCIENCE", "ta": "அறிவியல்", "hi": "विज्ञान"},
+    "business": {"en": "BUSINESS", "ta": "வணிகம்", "hi": "व्यापार"},
+    "finance": {"en": "FINANCE", "ta": "நிதிச் செய்திகள்", "hi": "वित्त समाचार"},
+    "economy": {"en": "ECONOMY", "ta": "பொருளாதாரம்", "hi": "अर्थव्यवस्था"},
+    "markets": {"en": "MARKETS", "ta": "பங்குச் சந்தை", "hi": "बाज़ार"},
+    "politics": {"en": "POLITICS", "ta": "அரசியல்", "hi": "राजनीति"},
+    "world": {"en": "WORLD NEWS", "ta": "உலகச் செய்திகள்", "hi": "विश्व समाचार"},
+    "international": {"en": "WORLD NEWS", "ta": "உலகச் செய்திகள்", "hi": "विश्व समाचार"},
+    "india": {"en": "INDIA NEWS", "ta": "இந்தியச் செய்திகள்", "hi": "भारत समाचार"},
+    "national": {"en": "NATIONAL", "ta": "தேசியச் செய்திகள்", "hi": "राष्ट्रीय"},
+    "tamil_nadu": {"en": "TAMIL NADU", "ta": "தமிழ்நாடு", "hi": "तमिलनाडु"},
+    "regional": {"en": "REGIONAL", "ta": "மாநிலச் செய்திகள்", "hi": "क्षेत्रीय"},
+    "sports": {"en": "SPORTS", "ta": "விளையாட்டு", "hi": "खेल"},
+    "entertainment": {"en": "ENTERTAINMENT", "ta": "பொழுதுபோக்கு", "hi": "मनोरंजन"},
+    "health": {"en": "HEALTH", "ta": "நலம் & மருத்துவம்", "hi": "स्वास्थ्य"},
+    "education": {"en": "EDUCATION", "ta": "கல்வி", "hi": "शिक्षा"},
+    "weather": {"en": "WEATHER", "ta": "வானிலை", "hi": "मौसम"},
+    "environment": {"en": "CLIMATE", "ta": "சுற்றுச்சூழல்", "hi": "पर्यावरण"},
+    "crime": {"en": "CRIME", "ta": "குற்றச் செய்தி", "hi": "अपराध"},
+    "auto": {"en": "AUTO", "ta": "ஆட்டோமொபைல்", "hi": "ऑटो"},
+    "lifestyle": {"en": "LIFESTYLE", "ta": "வாழ்க்கை முறை", "hi": "लाइफस्टाइल"},
+}
+
+
+def localize_category_badge(category: str | None, language: str = "en", template_id: str = "modern_news") -> str:
+    """Return a crisp, localized EN/TA/HI category badge label."""
+    lang = (language or "en").lower()
+    if lang not in ("en", "ta", "hi"):
+        lang = "en"
+    raw = (category or "").strip()
+    key = raw.lower().replace("-", "_").replace("&", "").replace("  ", " ").replace(" ", "_")
+    if template_id == "breaking_news" and (not key or key in {"news", "general", "daily_recap", "top_story"}):
+        return BREAKING_BADGE_BY_LANG[lang]
+    if key in CATEGORY_BADGES_BY_LANG:
+        return CATEGORY_BADGES_BY_LANG[key][lang]
+    for dict_key, labels in CATEGORY_BADGES_BY_LANG.items():
+        if dict_key in key and len(dict_key) >= 4:
+            return labels[lang]
+    if raw:
+        return raw.replace("_", " ").upper() if lang == "en" else raw.replace("_", " ")
+    if template_id == "breaking_news":
+        return BREAKING_BADGE_BY_LANG[lang]
+    if template_id == "tamil_news" and lang == "ta":
+        return "தமிழ் செய்தி"
+    return BADGE_DEFAULT_BY_LANG[lang]
 
 
 @dataclass(frozen=True)
@@ -329,15 +394,15 @@ def resolve_effective_design(
         "default_badge": BREAKING_BADGE_BY_LANG.get(lang, tpl.default_badge) if tpl.id == "breaking_news" else (
             tpl.default_badge if tpl.id == "tamil_news" and lang == "ta" else BADGE_DEFAULT_BY_LANG.get(lang, tpl.default_badge)
         ),
-        "brand_name": str(ds.get("brand_name") or bk.get("brand_name") or "NewsPilot AI").strip()[:48],
+        "brand_name": str(ds.get("brand_name") or bk.get("brand_name") or DEFAULT_BRAND_NAME).strip()[:48] or DEFAULT_BRAND_NAME,
         "instagram_handle": str(ds.get("instagram_handle") or bk.get("instagram_username") or "").strip()[:48],
         "brand_logo_url": str(ds.get("brand_logo_url") or bk.get("logo_url") or "").strip(),
-        "headline_font_size": _clamp_int(ds.get("headline_font_size"), 52, 76, default_headline),
-        "scene_title_font_size": _clamp_int(ds.get("scene_title_font_size"), 44, 60, default_scene_title),
-        "supporting_font_size": _clamp_int(ds.get("supporting_font_size"), 30, 44, default_support),
+        "headline_font_size": _clamp_int(ds.get("headline_font_size"), 48, 72, min(default_headline, 64)),
+        "scene_title_font_size": _clamp_int(ds.get("scene_title_font_size"), 40, 58, min(default_scene_title, 52)),
+        "supporting_font_size": _clamp_int(ds.get("supporting_font_size"), 28, 40, min(default_support, 34)),
         "subtitle_font_size": _clamp_int(ds.get("subtitle_font_size"), 38, 54, default_sub),
-        "badge_font_size": _clamp_int(ds.get("badge_font_size"), 24, 32, tpl.badge_font_size),
-        "line_spacing_mult": max(tpl.line_spacing_mult, 1.38 if lang in ("ta", "hi") else 1.24),
+        "badge_font_size": _clamp_int(ds.get("badge_font_size"), 24, 34, max(26, tpl.badge_font_size)),
+        "line_spacing_mult": max(tpl.line_spacing_mult, 1.36 if lang in ("ta", "hi") else 1.20),
         "subtitle_position": subtitle_pos,
         "subtitle_margin_v": margin_v,
         "subtitle_highlight_enabled": bool(ds.get("subtitle_highlight_enabled", True)),

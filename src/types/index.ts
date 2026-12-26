@@ -227,6 +227,29 @@ export interface ArticleImageOption {
   license: string;
 }
 
+export interface ArticleImageStatus {
+  article_id: string;
+  title: string;
+  publisher: string;
+  has_image: boolean;
+  image_url: string;
+  image_license: string;
+  status: 'available' | 'missing' | 'insecure_url';
+  reason: string;
+}
+
+export interface VideoImageDiagnostic {
+  scene_id: string;
+  scene_index: number;
+  origin: string;
+  source_url: string;
+  status: string;
+  reason: string;
+  photo_credit: string;
+  file_bytes: number;
+  dimensions: string;
+}
+
 export interface VideoProject {
   id: string;
   title: string;
@@ -239,6 +262,8 @@ export interface VideoProject {
   templateId?: string;
   designSettings?: VideoDesignSettings;
   availableArticleImages?: ArticleImageOption[];
+  articleImageStatus?: ArticleImageStatus[];
+  imageDiagnostics?: VideoImageDiagnostic[];
   voiceConfigId?: string;
   voiceId?: string;
   voiceName: string;

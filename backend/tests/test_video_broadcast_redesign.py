@@ -343,3 +343,105 @@ def test_failed_reel_project_can_be_retried_without_recreating():
     assert ctx["video_project"]["design_settings"]["headline_font_size"] == 70
     assert ctx["video_project"]["design_settings"]["transition_style"] == "slide"
 
+
+def test_extract_rss_image_url_prefers_https_and_rejects_trackers():
+    from apps.ai_agents.services import _extract_rss_image_url
+
+    # 1. Picks largest HTTPS media_content image
+    entry_media = {
+        "media_content": [
+            {"url": "https://cdn.example.com/small.jpg", "width": 320, "type": "image/jpeg"},
+            {"url": "https://cdn.example.com/hero.jpg", "width": 1200, "type": "image/jpeg"},
+            {"url": "http://insecure.example.com/big.jpg", "width": 2000, "type": "image/jpeg"},
+        ]
+    }
+    url, lic = _extract_rss_image_url(entry_media, "Example News")
+    assert url == "https://cdn.example.com/hero.jpg"
+    assert "Example News" in lic
+
+    # 2. Falls back to media_thumbnail
+    entry_thumb = {"media_thumbnail": [{"url": "https://cdn.example.com/thumb.webp"}]}
+    url2, _ = _extract_rss_image_url(entry_thumb, "Example Wire")
+    assert url2 == "https://cdn.example.com/thumb.webp"
+
+    # 3. Extracts from inline HTML summary <img> while skipping 1x1 pixel trackers
+    entry_html = {
+        "summary": (
+            '<img src="https://track.example.com/pixel.gif" width="1" height="1" />'
+            '<img src="https://cdn.example.com/article-photo.jpg" width="800" height="500" />'
+        )
+    }
+    url3, _ = _extract_rss_image_url(entry_html, "Daily Press")
+    assert url3 == "https://cdn.example.com/article-photo.jpg"
+
+    # 4. Rejects non-HTTPS and watermark/logo URLs
+    entry_bad = {"enclosures": [{"href": "http://bad.example.com/photo.jpg", "type": "image/jpeg"}]}
+    assert _extract_rss_image_url(entry_bad, "Bad") == ("", "")
+
+
+def test_broadcast_defaults_isma_news_and_localized_badges():
+    from apps.videos.broadcast_templates import DEFAULT_BRAND_NAME as API_DEFAULT_BRAND
+    from video_templates import DEFAULT_BRAND_NAME as WORKER_DEFAULT_BRAND, ZONE_MEDIA_STAGE, TARGET_HEIGHT, localize_category_badge
+
+    assert API_DEFAULT_BRAND == "ISMA NEWS"
+    assert WORKER_DEFAULT_BRAND == "ISMA NEWS"
+    stage_pct = (ZONE_MEDIA_STAGE[1] - ZONE_MEDIA_STAGE[0]) / TARGET_HEIGHT
+    assert 0.35 <= stage_pct <= 0.40
+
+    assert localize_category_badge("technology", "en", "modern_news") == "TECH UPDATE"
+    assert localize_category_badge("technology", "ta", "tamil_news") == "தொழில்நுட்பம்"
+    assert localize_category_badge("technology", "hi", "modern_news") == "टेक अपडेट"
+    assert localize_category_badge("news", "ta", "breaking_news") == "முக்கிய செய்தி"
+    assert localize_category_badge("news", "hi", "breaking_news") == "ब्रेकिंग न्यूज़"
+
+
+@pytest.mark.django_db
+@override_settings(GEMINI_API_KEY="", CLOUDINARY_CLOUD_NAME="", CLOUDINARY_API_KEY="", CLOUDINARY_API_SECRET="")
+def test_upload_image_endpoint_validation_scoping_and_default_brand():
+    from django.core.files.uploadedfile import SimpleUploadedFile
+
+    _, ws, client = _make_auth_ws("upload@newspilot.test", "Upload WS")
+    _, ws_other, other_client = _make_auth_ws("other-upload@newspilot.test", "Other WS")
+    art = _make_approved_article(ws, title="No Image Article", lang="en", category="india", image_url="")
+
+    gen_resp = client.post(
+        "/api/v1/videos/generate/",
+        {"article_ids": [str(art.id)], "language": "en"},
+        format="json",
+    )
+    assert gen_resp.status_code == 201
+    proj = gen_resp.json()
+    project_id = proj["id"]
+    assert proj["design_settings"]["brand_name"] == "ISMA NEWS"
+    assert proj["article_image_status"][0]["status"] == "missing"
+
+    # Rejects non-image file
+    bad_file = SimpleUploadedFile("script.txt", b"hello", content_type="text/plain")
+    r_bad = client.post(f"/api/v1/videos/{project_id}/upload-image/", {"file": bad_file, "target": "background"}, format="multipart")
+    assert r_bad.status_code == 400
+
+    # Rejects invalid target
+    img_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    r_target = client.post(
+        f"/api/v1/videos/{project_id}/upload-image/",
+        {"file": SimpleUploadedFile("photo.png", img_bytes, content_type="image/png"), "target": "invalid"},
+        format="multipart",
+    )
+    assert r_target.status_code == 400
+
+    # Returns clean 503 when Cloudinary creds are absent
+    r_no_cloud = client.post(
+        f"/api/v1/videos/{project_id}/upload-image/",
+        {"file": SimpleUploadedFile("photo.png", img_bytes, content_type="image/png"), "target": "background"},
+        format="multipart",
+    )
+    assert r_no_cloud.status_code == 503
+
+    # Cross-workspace isolation
+    r_cross = other_client.post(
+        f"/api/v1/videos/{project_id}/upload-image/",
+        {"file": SimpleUploadedFile("photo.png", img_bytes, content_type="image/png"), "target": "background"},
+        format="multipart",
+    )
+    assert r_cross.status_code == 404
+

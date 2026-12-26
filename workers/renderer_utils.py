@@ -18,6 +18,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont, features
 from video_templates import (
     CONTENT_WIDTH,
     CONTENT_WIDTH_IG,
+    DEFAULT_BRAND_NAME,
     SAFE_MARGIN_LEFT,
     SAFE_MARGIN_RIGHT,
     TARGET_HEIGHT,
@@ -26,11 +27,13 @@ from video_templates import (
     ZONE_BADGE_ROW,
     ZONE_HEADLINE_BODY,
     ZONE_HEADLINE_HOOK,
+    ZONE_MEDIA_STAGE,
     ZONE_PROGRESS_BAR,
     ZONE_SUPPORT_BODY,
     ZONE_SUPPORT_HOOK,
     ZONE_TOP_BAR,
     hex_to_rgb,
+    localize_category_badge,
     resolve_effective_design,
 )
 
@@ -226,11 +229,10 @@ def _paste_rounded_logo(canvas: Image.Image, logo_path: Path, xy: tuple[int, int
         return False
     try:
         logo = Image.open(logo_path).convert("RGBA")
-        logo.thumbnail((size, size), Image.Resampling.LANCZOS)
-        # Draw subtle white/dark container badge behind transparent logos for crisp broadcast contrast
-        plate = Image.new("RGBA", (size + 8, size + 8), (255, 255, 255, 235))
+        logo.thumbnail((size - 8, size - 8), Image.Resampling.LANCZOS)
+        plate = Image.new("RGBA", (size + 8, size + 8), (255, 255, 255, 245))
         mask = Image.new("L", (size + 8, size + 8), 0)
-        ImageDraw.Draw(mask).rounded_rectangle([0, 0, size + 7, size + 7], radius=14, fill=255)
+        ImageDraw.Draw(mask).rounded_rectangle([0, 0, size + 7, size + 7], radius=16, fill=255)
         ox = (size + 8 - logo.width) // 2
         oy = (size + 8 - logo.height) // 2
         plate.alpha_composite(logo, (ox, oy))
@@ -238,6 +240,49 @@ def _paste_rounded_logo(canvas: Image.Image, logo_path: Path, xy: tuple[int, int
         return True
     except Exception:
         return False
+
+
+def _draw_brand_emblem(
+    canvas: Image.Image,
+    draw: ImageDraw.ImageDraw,
+    xy: tuple[int, int],
+    size: int,
+    brand_name: str,
+    accent: tuple[int, int, int],
+    badge_fg: tuple[int, int, int],
+) -> None:
+    """Draw a crisp geometric broadcast shield/badge logo when no custom logo image is uploaded."""
+    x, y = xy
+    # Outer glow halo
+    glow = Image.new("RGBA", (size + 16, size + 16), (0, 0, 0, 0))
+    ImageDraw.Draw(glow).rounded_rectangle([4, 4, size + 11, size + 11], radius=max(14, size // 5), fill=accent + (90,))
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=4))
+    canvas.alpha_composite(glow, (x - 8, y - 8))
+
+    # Crisp filled rounded emblem with inner broadcast stripe
+    draw.rounded_rectangle([x, y, x + size, y + size], radius=max(14, size // 5), fill=accent + (255,))
+    draw.rounded_rectangle([x + 3, y + 3, x + size - 3, y + size - 3], radius=max(12, size // 5 - 2), outline=(255, 255, 255, 110), width=2)
+    # Broadcast signal dot (top-right corner)
+    dot_r = max(4, size // 14)
+    draw.ellipse([x + size - dot_r * 3, y + dot_r, x + size - dot_r, y + dot_r * 3], fill=badge_fg + (235,))
+
+    words = [w for w in (brand_name or DEFAULT_BRAND_NAME).split() if w]
+    if words and len(words[0]) <= 4 and words[0].isupper():
+        monogram = words[0][:2] if len(words[0]) > 2 else words[0]
+    else:
+        monogram = "".join(w[0] for w in words[:2]).upper() or "IN"
+    m_size = int(size * 0.40)
+    mw = _measure_text_width(draw, monogram, "en", m_size, True)
+    _draw_text(
+        canvas,
+        draw,
+        (int(x + (size - mw) / 2), int(y + (size - m_size * 1.18) / 2)),
+        monogram,
+        language="en",
+        size=m_size,
+        bold=True,
+        fill=badge_fg + (255,),
+    )
 
 
 def _draw_broadcast_backdrop(
@@ -343,6 +388,142 @@ def _apply_broadcast_scrims(canvas: Image.Image, primary_rgb: tuple[int, int, in
     return Image.alpha_composite(canvas, scrim)
 
 
+def _draw_editorial_stage_fallback(
+    width: int,
+    height: int,
+    design: dict[str, Any],
+    scene_index: int,
+    category_label: str,
+    language: str,
+    brand_name: str,
+) -> Image.Image:
+    """
+    Create a vibrant, story-framed broadcast graphic plate inside the 952x690 media stage
+    when no licensed article photo is available (never an empty black void).
+    """
+    primary = hex_to_rgb(design["primary_color"], (11, 25, 51))
+    secondary = hex_to_rgb(design["secondary_color"], (7, 16, 34))
+    accent = hex_to_rgb(design["accent_color"], (59, 130, 246))
+    muted = hex_to_rgb(design["muted_color"], (203, 213, 225))
+    style = design.get("gradient_style", "vertical")
+
+    # Slightly lifted studio tone so the media window stands out cleanly from the outer frame
+    lift = lambda rgb, amt: tuple(min(255, int(c + (255 - c) * amt)) for c in rgb)
+    top_rgb = lift(primary, 0.14)
+    bot_rgb = lift(secondary, 0.08)
+
+    img = Image.new("RGBA", (width, height), top_rgb + (255,))
+    draw = ImageDraw.Draw(img)
+    for y in range(height):
+        t = y / max(1, height - 1)
+        r = int(top_rgb[0] * (1 - t) + bot_rgb[0] * t)
+        g = int(top_rgb[1] * (1 - t) + bot_rgb[1] * t)
+        b = int(top_rgb[2] * (1 - t) + bot_rgb[2] * t)
+        draw.line([(0, y), (width, y)], fill=(r, g, b, 255))
+
+    # Ambient broadcast glow
+    glow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    gdraw = ImageDraw.Draw(glow)
+    cx = int(width * (0.30 if scene_index % 2 == 0 else 0.70))
+    cy = int(height * 0.42)
+    for rad, alpha in ((340, 52), (220, 68), (120, 82)):
+        gdraw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], fill=accent + (alpha,))
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=42))
+    img = Image.alpha_composite(img, glow)
+    deco = ImageDraw.Draw(img)
+
+    if style == "diagonal":
+        deco.polygon([(width - 340, 0), (width - 140, 0), (260, height), (60, height)], fill=accent + (55,))
+        deco.polygon([(width - 90, 0), (width - 20, 0), (390, height), (320, height)], fill=(255, 255, 255, 28))
+    elif style == "tech_grid":
+        for x in range(0, width, 64):
+            deco.line([(x, 0), (x, height)], fill=accent + (38,), width=1)
+        for y in range(0, height, 64):
+            deco.line([(0, y), (width, y)], fill=accent + (38,), width=1)
+        deco.ellipse([width // 2 - 190, height // 2 - 190, width // 2 + 190, height // 2 + 190], outline=accent + (95,), width=4)
+        deco.ellipse([width // 2 - 120, height // 2 - 120, width // 2 + 120, height // 2 + 120], outline=(255, 255, 255, 55), width=2)
+    elif style == "finance":
+        pts = [(40, height - 120), (200, height - 210), (340, height - 170), (490, height - 310), (650, height - 260), (800, height - 410), (920, height - 470)]
+        deco.polygon([*pts, (920, height), (40, height)], fill=accent + (40,))
+        deco.line(pts, fill=accent + (185,), width=6)
+        for x, y in pts:
+            deco.ellipse([x - 8, y - 8, x + 8, y + 8], fill=(255, 255, 255, 220))
+    elif style == "editorial":
+        deco.rectangle([28, 28, width - 28, height - 28], outline=accent + (120,), width=3)
+        deco.arc([width // 2 - 250, height // 2 - 250, width // 2 + 250, height // 2 + 250], 0, 360, fill=accent + (65,), width=4)
+    else:
+        for rad, alpha in ((260, 48), (185, 68), (110, 90)):
+            deco.ellipse([width // 2 - rad, height // 2 - rad, width // 2 + rad, height // 2 + rad], outline=accent + (alpha,), width=3)
+
+    # Subtle stylized broadcast mark & localized desk kicker centered in frame
+    bn = (brand_name or DEFAULT_BRAND_NAME).upper()
+    bw = _measure_text_width(deco, bn, "en", 32, True)
+    _draw_text(img, deco, (int((width - bw) / 2), height // 2 - 58), bn, language="en", size=32, bold=True, fill=(255, 255, 255, 210))
+    deco.rounded_rectangle([width // 2 - 70, height // 2 - 12, width // 2 + 70, height // 2 - 6], radius=3, fill=accent + (240,))
+    desk = (category_label or "NEWS DESK").strip()
+    dw = _measure_text_width(deco, desk, language, 44, True)
+    _draw_text(img, deco, (int(max(40, (width - dw) / 2)), height // 2 + 12), desk, language=language, size=44, bold=True, fill=(255, 255, 255, 245))
+
+    note = "Add licensed photo in Video Studio" if language == "en" else (
+        "வீடியோ ஸ்டுடியோவில் உரிமம் பெற்ற புகைப்படம் சேர்க்கலாம்" if language == "ta" else "वीडियो स्टूडियो में लाइसेंसयुक्त फ़ोटो जोड़ें"
+    )
+    nw = _measure_text_width(deco, note, language, 22, False)
+    _draw_text(img, deco, (int(max(24, (width - nw) / 2)), height - 54), note, language=language, size=22, bold=False, fill=muted + (195,))
+    return img
+
+
+def render_media_stage_layer(
+    output_path: Path,
+    *,
+    design: dict[str, Any],
+    scene_index: int = 1,
+    background_image_path: Path | None = None,
+    category_label: str = "",
+    language: str = "en",
+    oversample: float = 1.08,
+) -> tuple[Path, bool, tuple[int, int]]:
+    """
+    Render the dedicated visual media stage (35.9% of canvas: 952x690), oversampled
+    slightly so FFmpeg can apply smooth Ken Burns zoom/pan clipped strictly inside the stage frame!
+    Returns (path, used_real_photo, (src_w, src_h)).
+    """
+    sy0, sy1 = ZONE_MEDIA_STAGE
+    stage_w = CONTENT_WIDTH
+    stage_h = sy1 - sy0  # 690px
+    out_w = max(stage_w, int(round(stage_w * oversample)))
+    out_h = max(stage_h, int(round(stage_h * oversample)))
+
+    src_dims = (0, 0)
+    used_photo = False
+    if background_image_path and background_image_path.exists():
+        try:
+            with Image.open(background_image_path) as raw:
+                src_dims = raw.size
+                photo = raw.convert("RGBA")
+                stage = _cover_crop(photo, out_w, out_h, focus_y=0.35)
+            # Light inner bottom vignette only inside bottom 24% so corner photo credit reads crisply
+            vig = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
+            vdraw = ImageDraw.Draw(vig)
+            start_y = int(out_h * 0.72)
+            for y in range(start_y, out_h):
+                t = (y - start_y) / max(1, out_h - start_y)
+                vdraw.line([(0, y), (out_w, y)], fill=(0, 0, 0, int(155 * (t ** 1.2))))
+            stage = Image.alpha_composite(stage, vig)
+            used_photo = True
+        except Exception:
+            stage = _draw_editorial_stage_fallback(
+                out_w, out_h, design, scene_index, category_label, language, design.get("brand_name") or DEFAULT_BRAND_NAME
+            )
+    else:
+        stage = _draw_editorial_stage_fallback(
+            out_w, out_h, design, scene_index, category_label, language, design.get("brand_name") or DEFAULT_BRAND_NAME
+        )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    stage.convert("RGB").save(output_path, format="PNG", optimize=True)
+    return output_path, used_photo, src_dims
+
+
 def render_scene_background(
     output_path: Path,
     *,
@@ -352,18 +533,22 @@ def render_scene_background(
     width: int = TARGET_WIDTH,
     height: int = TARGET_HEIGHT,
 ) -> Path:
-    """Render full-bleed 1080x1920 background layer (photo with smart crop OR branded backdrop)."""
+    """Render full-bleed 1080x1920 broadcast studio frame backdrop (subtle blurred photo aura OR rich studio gradient)."""
     primary_rgb = hex_to_rgb(design["primary_color"], (11, 25, 51))
-    has_photo = bool(background_image_path and background_image_path.exists())
+    base = _draw_broadcast_backdrop(width, height, design, scene_index)
 
-    if has_photo:
-        photo = Image.open(background_image_path).convert("RGBA")
-        # Render slightly larger (1.06x) inside worker or clean cover_crop for Ken Burns zoom
-        base = _cover_crop(photo, width, height, focus_y=0.38)
-    else:
-        base = _draw_broadcast_backdrop(width, height, design, scene_index)
+    # When a real photo exists, softly tint the outer studio backdrop with a heavily blurred ambient version
+    if background_image_path and background_image_path.exists():
+        try:
+            with Image.open(background_image_path) as raw:
+                aura = _cover_crop(raw.convert("RGBA"), width, height, focus_y=0.4)
+            aura = aura.filter(ImageFilter.GaussianBlur(radius=42))
+            tint = Image.new("RGBA", (width, height), primary_rgb + (208,))
+            base = Image.alpha_composite(aura, tint)
+        except Exception:
+            pass
 
-    base = _apply_broadcast_scrims(base, primary_rgb, has_photo=has_photo)
+    base = _apply_broadcast_scrims(base, primary_rgb, has_photo=False)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     base.convert("RGB").save(output_path, format="PNG", optimize=True)
     return output_path
@@ -379,33 +564,31 @@ def render_scene_badge_layer(
     width: int = TARGET_WIDTH,
     height: int = TARGET_HEIGHT,
 ) -> Path:
-    """Transparent 1080x1920 overlay holding the sliding category badge & date row."""
+    """Transparent 1080x1920 overlay holding the sliding localized EN/TA/HI category badge & date row."""
     accent = hex_to_rgb(design["accent_color"], (59, 130, 246))
     badge_fg = hex_to_rgb(design["badge_text_color"], (255, 255, 255))
     muted = hex_to_rgb(design["muted_color"], (203, 213, 225))
-    badge_size = int(design.get("badge_font_size", 26))
+    badge_size = int(design.get("badge_font_size", 28))
 
     layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
 
     bx = SAFE_MARGIN_LEFT
     by = ZONE_BADGE_ROW[0]
-    label = (badge_text or design.get("default_badge") or "NEWS UPDATE").strip()
-    if language == "en":
-        label = label.upper()
+    bh = ZONE_BADGE_ROW[1] - ZONE_BADGE_ROW[0]
+    label = localize_category_badge(badge_text, language=language, template_id=design.get("template_id", "modern_news"))
 
     tw = _measure_text_width(draw, label, language, badge_size, True)
     pad_x = 24
-    bh = max(50, int(badge_size * 1.75))
-    bw = min(560, int(tw) + pad_x * 2 + 24)
+    bw = min(640, int(tw) + pad_x * 2 + 24)
 
-    # Rounded broadcast pill badge with crisp live indicator dot
-    draw.rounded_rectangle([bx, by, bx + bw, by + bh], radius=10, fill=accent + (248,))
+    # Crisp broadcast category pill with live indicator dot
+    draw.rounded_rectangle([bx, by, bx + bw, by + bh], radius=12, fill=accent + (250,))
     dot_r = 7
     dot_cx = bx + 20
     dot_cy = by + bh // 2
     draw.ellipse([dot_cx - dot_r, dot_cy - dot_r, dot_cx + dot_r, dot_cy + dot_r], fill=badge_fg + (255,))
-    text_y = by + max(4, (bh - int(badge_size * 1.18)) // 2)
+    text_y = by + max(4, (bh - int(badge_size * 1.24)) // 2)
     _draw_text(
         layer,
         draw,
@@ -417,19 +600,18 @@ def render_scene_badge_layer(
         fill=badge_fg + (255,),
     )
 
-    # Publication date cleanly right beside the badge
     if date_label:
         date_x = bx + bw + 20
         if date_x < width - SAFE_MARGIN_RIGHT - 120:
             _draw_text(
                 layer,
                 draw,
-                (date_x, by + max(6, (bh - int(24 * 1.15)) // 2)),
+                (date_x, by + max(6, (bh - int(25 * 1.18)) // 2)),
                 date_label,
                 language="en",
-                size=24,
-                bold=False,
-                fill=muted + (240,),
+                size=25,
+                bold=True,
+                fill=muted + (245,),
             )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -450,72 +632,107 @@ def render_scene_overlay_layer(
     is_hook: bool = False,
     logo_path: Path | None = None,
     photo_credit: str = "",
+    has_media_stage_cutout: bool = False,
     width: int = TARGET_WIDTH,
     height: int = TARGET_HEIGHT,
 ) -> Path:
     """
     Transparent 1080x1920 broadcast overlay layer containing:
-      - Top channel logo + brand name
-      - Headline + supporting text inside strict non-overlapping safe boxes
-      - Lower-third source attribution bar + scene counter
-      - Background track for the FFmpeg animated progress bar
-    Subtitles render in their own dedicated band (y=1288..1548) via ASS!
+      - Prominent channel logo / geometric ISMA NEWS emblem + bold brand header (y=76..176)
+      - Accent frame border around the dedicated 952x690 visual media stage (y=268..958)
+      - Crisp photo credit pill inside bottom-left of media stage when photo credit exists
+      - Tight headline + supporting copy directly beneath media stage (y=986..1278)
+      - High-contrast enlarged source attribution bar (y=1592..1686)
+      - Progress bar track (y=1712..1722)
+    Subtitles render in their own dedicated band (y=1296..1554) via ASS v4+!
     """
     accent = hex_to_rgb(design["accent_color"], (59, 130, 246))
+    badge_fg = hex_to_rgb(design["badge_text_color"], (255, 255, 255))
     text_rgb = hex_to_rgb(design["text_color"], (248, 250, 252))
     muted_rgb = hex_to_rgb(design["muted_color"], (203, 213, 225))
     primary_rgb = hex_to_rgb(design["primary_color"], (11, 25, 51))
-    line_mult = float(design.get("line_spacing_mult", 1.28))
-    brand_name = design.get("brand_name") or "NewsPilot AI"
+    line_mult = float(design.get("line_spacing_mult", 1.24))
+    brand_name = (design.get("brand_name") or DEFAULT_BRAND_NAME).strip() or DEFAULT_BRAND_NAME
 
     layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
 
-    # Top accent hairline bar
-    draw.rectangle([0, 0, width, 10], fill=accent + (255,))
+    # Top broadcast accent stripe
+    draw.rectangle([0, 0, width, 12], fill=accent + (255,))
 
-    # 1. Top Channel Bar (y=84..168)
+    # 1. Prominent Channel Brand Header (y=76..176)
     top_y = ZONE_TOP_BAR[0]
-    logo_drawn = _paste_rounded_logo(layer, logo_path, (SAFE_MARGIN_LEFT, top_y), 56) if logo_path else False
-    name_x = SAFE_MARGIN_LEFT + (78 if logo_drawn else 0)
+    logo_size = 76
+    logo_drawn = _paste_rounded_logo(layer, logo_path, (SAFE_MARGIN_LEFT, top_y + 8), logo_size) if logo_path else False
     if not logo_drawn:
-        draw.rounded_rectangle([SAFE_MARGIN_LEFT, top_y + 4, SAFE_MARGIN_LEFT + 10, top_y + 52], radius=4, fill=accent + (255,))
-        name_x = SAFE_MARGIN_LEFT + 26
+        _draw_brand_emblem(layer, draw, (SAFE_MARGIN_LEFT, top_y + 10), logo_size, brand_name, accent, badge_fg)
+    name_x = SAFE_MARGIN_LEFT + logo_size + 26
+
+    bn_display = brand_name.upper() if brand_name.isascii() else brand_name
     _draw_text(
         layer,
         draw,
-        (name_x, top_y + 10),
-        brand_name,
+        (name_x, top_y + 12),
+        bn_display[:22],
         language="en",
-        size=32,
+        size=44,
         bold=True,
         fill=text_rgb + (255,),
     )
-    if design.get("instagram_handle"):
-        handle = design["instagram_handle"]
-        handle = handle if handle.startswith("@") else f"@{handle}"
-        hw = _measure_text_width(draw, handle, "en", 24, False)
-        _draw_text(
-            layer,
-            draw,
-            (int(width - SAFE_MARGIN_RIGHT - hw), top_y + 16),
-            handle,
-            language="en",
-            size=24,
-            bold=False,
-            fill=muted_rgb + (225,),
-        )
+    sub_tag = design.get("instagram_handle") or "DAILY VERIFIED BROADCAST"
+    if sub_tag and not sub_tag.startswith("@") and design.get("instagram_handle"):
+        sub_tag = f"@{sub_tag}"
+    _draw_text(
+        layer,
+        draw,
+        (name_x, top_y + 64),
+        sub_tag[:34],
+        language="en",
+        size=22,
+        bold=False,
+        fill=muted_rgb + (235,),
+    )
 
-    # 2. Headline & Supporting Text Band (strictly above subtitle zone y=1288!)
+    # Right-aligned LIVE / VERIFIED mini pill in top bar
+    pill_label = "LIVE" if design.get("template_id") == "breaking_news" else "HD"
+    pw = int(_measure_text_width(draw, pill_label, "en", 20, True)) + 40
+    px0 = width - SAFE_MARGIN_RIGHT - pw
+    py_mid = top_y + 28
+    draw.rounded_rectangle([px0, py_mid, px0 + pw, py_mid + 38], radius=10, fill=primary_rgb + (225,), outline=accent + (180,), width=2)
+    draw.ellipse([px0 + 14, py_mid + 13, px0 + 26, py_mid + 25], fill=accent + (255,))
+    _draw_text(layer, draw, (px0 + 32, py_mid + 7), pill_label, language="en", size=20, bold=True, fill=text_rgb + (250,))
+
+    # 2. Dedicated Visual Media Stage Frame Border (y=268..958, 952x690)
+    sy0, sy1 = ZONE_MEDIA_STAGE
+    sx0, sx1 = SAFE_MARGIN_LEFT, width - SAFE_MARGIN_RIGHT
+    draw.rounded_rectangle([sx0 - 2, sy0 - 2, sx1 + 2, sy1 + 2], radius=22, outline=accent + (175,), width=4)
+    # Crisp bottom accent bar grounding the photo stage into the headline
+    draw.rounded_rectangle([sx0, sy1 - 6, sx1, sy1 + 2], radius=3, fill=accent + (255,))
+    if photo_credit:
+        pc_text = f"Photo: {photo_credit[:36]}"
+        pc_w = int(_measure_text_width(draw, pc_text, "en", 20, False)) + 26
+        draw.rounded_rectangle([sx0 + 16, sy1 - 52, sx0 + 16 + pc_w, sy1 - 14], radius=8, fill=(0, 0, 0, 175))
+        _draw_text(layer, draw, (sx0 + 29, sy1 - 44), pc_text, language="en", size=20, bold=False, fill=(241, 245, 249, 245))
+
+    # Subtle rounded corner masks for crisp studio framing when FFmpeg overlays the photo behind this PNG
+    if has_media_stage_cutout:
+        corner_mask = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        cm_draw = ImageDraw.Draw(corner_mask)
+        cm_draw.rectangle([sx0, sy0, sx1, sy1], fill=primary_rgb + (255,))
+        cm_draw.rounded_rectangle([sx0, sy0, sx1, sy1], radius=20, fill=(0, 0, 0, 0))
+        # Preserve only the corner triangles outside radius=20
+        layer = Image.alpha_composite(corner_mask, layer)
+        draw = ImageDraw.Draw(layer)
+
+    # 3. Headline & Supporting Text Band (tightly anchored directly beneath media stage!)
     h_zone = ZONE_HEADLINE_HOOK if is_hook else ZONE_HEADLINE_BODY
     s_zone = ZONE_SUPPORT_HOOK if is_hook else ZONE_SUPPORT_BODY
-    h_start_size = int(design.get("headline_font_size", 68) if is_hook else design.get("scene_title_font_size", 52))
-    s_start_size = int(design.get("supporting_font_size", 36))
+    h_start_size = int(design.get("headline_font_size", 64) if is_hook else design.get("scene_title_font_size", 52))
+    s_start_size = int(design.get("supporting_font_size", 34))
 
-    text_x = SAFE_MARGIN_LEFT + 26
-    text_max_w = CONTENT_WIDTH - 26
+    text_x = SAFE_MARGIN_LEFT + 24
+    text_max_w = CONTENT_WIDTH - 24
 
-    # Left vertical broadcast accent bar spanning headline box height
     h_max_h = h_zone[1] - h_zone[0]
     h_size, h_lines, h_step = _fit_text_block(
         draw,
@@ -524,87 +741,95 @@ def render_scene_overlay_layer(
         text_max_w,
         h_max_h,
         start_size=h_start_size,
-        min_size=40 if is_hook else 34,
+        min_size=36 if is_hook else 32,
         bold=True,
         line_spacing=line_mult,
-        max_lines=4 if is_hook else 3,
+        max_lines=3,
     )
     h_total_h = len(h_lines) * h_step
-    # Bottom-align headline inside its zone so shorter headlines sit snugly above supporting copy
-    h_y = max(h_zone[0], h_zone[1] - h_total_h)
-    draw.rounded_rectangle([SAFE_MARGIN_LEFT, h_y + 4, SAFE_MARGIN_LEFT + 8, h_y + h_total_h], radius=4, fill=accent + (255,))
+    h_y = h_zone[0]
+    draw.rounded_rectangle([SAFE_MARGIN_LEFT, h_y + 4, SAFE_MARGIN_LEFT + 9, h_y + h_total_h], radius=4, fill=accent + (255,))
     cy = h_y
     for line in h_lines:
-        # Subtle soft drop shadow improves legibility over bright news photography
-        _draw_text(layer, draw, (text_x + 2, cy + 3), line, language=language, size=h_size, bold=True, fill=(0, 0, 0, 140))
+        _draw_text(layer, draw, (text_x + 2, cy + 3), line, language=language, size=h_size, bold=True, fill=(0, 0, 0, 150))
         _draw_text(layer, draw, (text_x, cy), line, language=language, size=h_size, bold=True, fill=text_rgb + (255,))
         cy += h_step
 
     if supporting_text and supporting_text.strip():
-        sup_top = max(s_zone[0], cy + 20)
-        sup_max_h = max(60, s_zone[1] - sup_top)
-        s_size, s_lines, s_step = _fit_text_block(
-            draw,
-            supporting_text.strip(),
-            language,
-            CONTENT_WIDTH,
-            sup_max_h,
-            start_size=s_start_size,
-            min_size=26,
-            bold=False,
-            line_spacing=max(1.28, line_mult),
-            max_lines=3,
-        )
-        sy = sup_top
-        for line in s_lines:
-            _draw_text(layer, draw, (SAFE_MARGIN_LEFT + 1, sy + 2), line, language=language, size=s_size, bold=False, fill=(0, 0, 0, 120))
-            _draw_text(layer, draw, (SAFE_MARGIN_LEFT, sy), line, language=language, size=s_size, bold=False, fill=muted_rgb + (248,))
-            sy += s_step
+        sup_top = max(cy + 12, min(s_zone[0], cy + 20))
+        sup_max_h = max(44, s_zone[1] - sup_top)
+        if sup_max_h >= 40:
+            s_size, s_lines, s_step = _fit_text_block(
+                draw,
+                supporting_text.strip(),
+                language,
+                CONTENT_WIDTH,
+                sup_max_h,
+                start_size=s_start_size,
+                min_size=24,
+                bold=False,
+                line_spacing=max(1.22, line_mult - 0.04),
+                max_lines=2,
+            )
+            sy = sup_top
+            for line in s_lines:
+                _draw_text(layer, draw, (SAFE_MARGIN_LEFT + 1, sy + 2), line, language=language, size=s_size, bold=False, fill=(0, 0, 0, 125))
+                _draw_text(layer, draw, (SAFE_MARGIN_LEFT, sy), line, language=language, size=s_size, bold=False, fill=muted_rgb + (248,))
+                sy += s_step
 
-    # 3. Lower-Third Source Attribution Bar (y=1600..1686, clears IG right icons & bottom chrome)
+    # 4. Enlarged High-Contrast Source Attribution Bar (y=1592..1686, clears IG right rail!)
     attr_y = ZONE_ATTRIBUTION[0]
     attr_h = ZONE_ATTRIBUTION[1] - ZONE_ATTRIBUTION[0]
     draw.rounded_rectangle(
         [SAFE_MARGIN_LEFT, attr_y, SAFE_MARGIN_LEFT + CONTENT_WIDTH_IG, attr_y + attr_h],
-        radius=12,
-        fill=primary_rgb + (212,),
-        outline=accent + (110,),
+        radius=14,
+        fill=primary_rgb + (232,),
+        outline=accent + (145,),
         width=2,
     )
     draw.rounded_rectangle(
-        [SAFE_MARGIN_LEFT, attr_y, SAFE_MARGIN_LEFT + 8, attr_y + attr_h],
-        radius=4,
+        [SAFE_MARGIN_LEFT, attr_y, SAFE_MARGIN_LEFT + 10, attr_y + attr_h],
+        radius=5,
         fill=accent + (255,),
     )
-    src_line = f"SOURCE: {source_label or 'Verified Source'}"
-    if photo_credit:
-        src_line = f"{src_line}  ·  Photo: {photo_credit[:28]}"
+    src_kicker = "SOURCE" if language == "en" else ("ஆதாரம்" if language == "ta" else "स्रोत")
     _draw_text(
         layer,
         draw,
-        (SAFE_MARGIN_LEFT + 24, attr_y + 24),
-        src_line[:74],
+        (SAFE_MARGIN_LEFT + 26, attr_y + 14),
+        src_kicker,
         language=language,
-        size=24,
-        bold=False,
-        fill=muted_rgb + (245,),
+        size=21,
+        bold=True,
+        fill=accent + (255,),
+    )
+    src_value = (source_label or "Verified News Source").strip()[:42]
+    _draw_text(
+        layer,
+        draw,
+        (SAFE_MARGIN_LEFT + 26, attr_y + 44),
+        src_value,
+        language=language,
+        size=28,
+        bold=True,
+        fill=text_rgb + (255,),
     )
     counter_text = f"{scene_index:02d} / {max(1, total_scenes):02d}"
-    cw = _measure_text_width(draw, counter_text, "en", 24, True)
+    cw = _measure_text_width(draw, counter_text, "en", 28, True)
     _draw_text(
         layer,
         draw,
-        (int(SAFE_MARGIN_LEFT + CONTENT_WIDTH_IG - cw - 24), attr_y + 24),
+        (int(SAFE_MARGIN_LEFT + CONTENT_WIDTH_IG - cw - 24), attr_y + 30),
         counter_text,
         language="en",
-        size=24,
+        size=28,
         bold=True,
         fill=accent + (255,),
     )
 
-    # 4. Progress Track (animated fill drawn smoothly by FFmpeg across full Reel duration)
+    # 5. Progress Track (animated fill drawn smoothly by FFmpeg across full Reel duration)
     py0, py1 = ZONE_PROGRESS_BAR
-    draw.rounded_rectangle([SAFE_MARGIN_LEFT, py0, width - SAFE_MARGIN_RIGHT, py1], radius=4, fill=(255, 255, 255, 65))
+    draw.rounded_rectangle([SAFE_MARGIN_LEFT, py0, width - SAFE_MARGIN_RIGHT, py1], radius=5, fill=(255, 255, 255, 70))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     layer.save(output_path, format="PNG")
@@ -622,13 +847,14 @@ def render_closing_card_layers(
     width: int = TARGET_WIDTH,
     height: int = TARGET_HEIGHT,
 ) -> tuple[Path, Path]:
-    """Render a crisp branded broadcast closing frame with CTA and source attribution."""
+    """Render a prominent animated broadcast closing card with ISMA NEWS logo, CTA, and sources."""
     render_scene_background(bg_path, design=design, scene_index=9, background_image_path=None, width=width, height=height)
 
     accent = hex_to_rgb(design["accent_color"], (59, 130, 246))
+    badge_fg = hex_to_rgb(design["badge_text_color"], (255, 255, 255))
     text_rgb = hex_to_rgb(design["text_color"], (248, 250, 252))
     muted_rgb = hex_to_rgb(design["muted_color"], (203, 213, 225))
-    brand_name = design.get("brand_name") or "NewsPilot AI"
+    brand_name = (design.get("brand_name") or DEFAULT_BRAND_NAME).strip() or DEFAULT_BRAND_NAME
     handle = design.get("instagram_handle") or ""
     if handle and not handle.startswith("@"):
         handle = f"@{handle}"
@@ -636,55 +862,53 @@ def render_closing_card_layers(
 
     layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
-    draw.rectangle([0, 0, width, 10], fill=accent + (255,))
+    draw.rectangle([0, 0, width, 12], fill=accent + (255,))
 
     center_x = width // 2
-    y = 660
-    if logo_path and logo_path.exists():
-        _paste_rounded_logo(layer, logo_path, (center_x - 76, y), 144)
-        y += 196
-    else:
-        draw.rounded_rectangle([center_x - 64, y, center_x + 64, y + 128], radius=28, fill=accent + (255,))
-        initials = "".join(part[0] for part in brand_name.split()[:2]).upper() or "NP"
-        iw = _measure_text_width(draw, initials, "en", 54, True)
-        _draw_text(layer, draw, (int(center_x - iw / 2), y + 32), initials, language="en", size=54, bold=True, fill=(255, 255, 255, 255))
-        y += 172
+    # Subtle broadcast halo rings behind closing emblem
+    for rad, alpha in ((290, 32), (215, 50), (145, 72)):
+        draw.ellipse([center_x - rad, 670 - rad, center_x + rad, 670 + rad], outline=accent + (alpha,), width=3)
 
-    bn_size, bn_lines, bn_step = _fit_text_block(draw, brand_name, "en", CONTENT_WIDTH, 140, start_size=64, min_size=40, bold=True, max_lines=2)
+    y = 588
+    if logo_path and logo_path.exists():
+        _paste_rounded_logo(layer, logo_path, (center_x - 86, y), 164)
+        y += 220
+    else:
+        _draw_brand_emblem(layer, draw, (center_x - 80, y), 160, brand_name, accent, badge_fg)
+        y += 210
+
+    bn_display = brand_name.upper() if brand_name.isascii() else brand_name
+    bn_size, bn_lines, bn_step = _fit_text_block(draw, bn_display, "en", CONTENT_WIDTH, 150, start_size=72, min_size=44, bold=True, max_lines=2)
     for line in bn_lines:
         lw = _measure_text_width(draw, line, "en", bn_size, True)
         _draw_text(layer, draw, (int(center_x - lw / 2), y), line, language="en", size=bn_size, bold=True, fill=text_rgb + (255,))
         y += bn_step
 
     if handle:
-        y += 12
-        hw = _measure_text_width(draw, handle, "en", 34, True)
-        _draw_text(layer, draw, (int(center_x - hw / 2), y), handle, language="en", size=34, bold=True, fill=accent + (255,))
+        y += 10
+        hw = _measure_text_width(draw, handle, "en", 36, True)
+        _draw_text(layer, draw, (int(center_x - hw / 2), y), handle, language="en", size=36, bold=True, fill=accent + (255,))
         y += 64
 
-    # Accent divider
-    y += 18
-    draw.rounded_rectangle([center_x - 90, y, center_x + 90, y + 6], radius=3, fill=accent + (255,))
-    y += 42
+    y += 22
+    draw.rounded_rectangle([center_x - 110, y, center_x + 110, y + 6], radius=3, fill=accent + (255,))
+    y += 44
 
-    # Short localized CTA
     cta_size, cta_lines, cta_step = _fit_text_block(
-        draw, cta_text, language, CONTENT_WIDTH - 40, 160, start_size=46, min_size=30, bold=True, line_spacing=1.35, max_lines=2
+        draw, cta_text, language, CONTENT_WIDTH - 40, 170, start_size=48, min_size=30, bold=True, line_spacing=1.35, max_lines=2
     )
     for line in cta_lines:
         cw = _measure_text_width(draw, line, language, cta_size, True)
         _draw_text(layer, draw, (int(center_x - cw / 2), y), line, language=language, size=cta_size, bold=True, fill=text_rgb + (255,))
         y += cta_step
 
-    # Sources summary cleanly above IG bottom chrome
     if sources_text:
-        s_line = f"Sources: {sources_text[:90]}"
-        sw = _measure_text_width(draw, s_line, language, 26, False)
-        _draw_text(layer, draw, (int(max(SAFE_MARGIN_LEFT, center_x - sw / 2)), 1560), s_line, language=language, size=26, bold=False, fill=muted_rgb + (235,))
+        s_line = f"Sources: {sources_text[:84]}"
+        sw = _measure_text_width(draw, s_line, language, 28, False)
+        _draw_text(layer, draw, (int(max(SAFE_MARGIN_LEFT, center_x - sw / 2)), 1598), s_line, language=language, size=28, bold=False, fill=muted_rgb + (245,))
 
-    # Full progress bar at 100%
     py0, py1 = ZONE_PROGRESS_BAR
-    draw.rounded_rectangle([SAFE_MARGIN_LEFT, py0, width - SAFE_MARGIN_RIGHT, py1], radius=4, fill=accent + (255,))
+    draw.rounded_rectangle([SAFE_MARGIN_LEFT, py0, width - SAFE_MARGIN_RIGHT, py1], radius=5, fill=accent + (255,))
 
     overlay_path.parent.mkdir(parents=True, exist_ok=True)
     layer.save(overlay_path, format="PNG")
