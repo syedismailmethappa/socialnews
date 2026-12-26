@@ -76,6 +76,13 @@ class VideoProject(UUIDTimeStampedModel):
 
 class VideoScene(UUIDTimeStampedModel):
     project = models.ForeignKey(VideoProject, on_delete=models.CASCADE, related_name="scenes")
+    source_article = models.ForeignKey(
+        NewsArticle,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="video_scenes",
+    )
     order_index = models.PositiveSmallIntegerField()
     headline = models.CharField(max_length=200)
     on_screen_text = models.TextField(blank=True)

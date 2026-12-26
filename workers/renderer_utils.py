@@ -624,6 +624,38 @@ def _draw_editorial_stage_fallback(
     return img
 
 
+def _fit_photo_to_stage(img: Image.Image, target_w: int, target_h: int, focus_y: float = 0.35) -> Image.Image:
+    """
+    Frame an editorial photo prominently inside the target stage without stretching or excessive cropping.
+    - When source aspect ratio is reasonably close to stage (crop loss <= ~42%), use face-biased cover crop.
+    - For very wide banners or tall portrait photos, preserve the full subject using contain fit
+      centered over a softly blurred darkened backdrop generated from the exact same photo.
+    """
+    src_w, src_h = img.size
+    if src_w <= 0 or src_h <= 0:
+        return img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+
+    src_ratio = src_w / src_h
+    stage_ratio = target_w / target_h
+    ratio_mismatch = max(src_ratio / stage_ratio, stage_ratio / src_ratio)
+    if ratio_mismatch <= 1.72:
+        return _cover_crop(img, target_w, target_h, focus_y=focus_y)
+
+    # Full-subject contain fit over softly blurred extension of the exact same photo
+    bg = _cover_crop(img, target_w, target_h, focus_y=0.5).filter(ImageFilter.GaussianBlur(radius=30))
+    dimmer = Image.new("RGBA", (target_w, target_h), (6, 10, 18, 128))
+    stage = Image.alpha_composite(bg.convert("RGBA"), dimmer)
+
+    scale = min(target_w / src_w, target_h / src_h)
+    fit_w = max(1, int(round(src_w * scale)))
+    fit_h = max(1, int(round(src_h * scale)))
+    fg = img.resize((fit_w, fit_h), Image.Resampling.LANCZOS).convert("RGBA")
+    ox = (target_w - fit_w) // 2
+    oy = (target_h - fit_h) // 2
+    stage.alpha_composite(fg, (ox, oy))
+    return stage
+
+
 def render_media_stage_layer(
     output_path: Path,
     *,
@@ -653,14 +685,15 @@ def render_media_stage_layer(
                 oriented = ImageOps.exif_transpose(raw)
                 src_dims = oriented.size
                 photo = oriented.convert("RGBA")
-                stage = _cover_crop(photo, out_w, out_h, focus_y=0.35)
-            # Light inner bottom vignette only inside bottom 24% so corner photo credit reads crisply
+                stage = _fit_photo_to_stage(photo, out_w, out_h, focus_y=0.35)
+            # Subtle inner bottom vignette only in bottom 22% so corner photo credit reads crisply
+            # without hiding or darkening the main subject of the photograph.
             vig = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
             vdraw = ImageDraw.Draw(vig)
-            start_y = int(out_h * 0.72)
+            start_y = int(out_h * 0.78)
             for y in range(start_y, out_h):
                 t = (y - start_y) / max(1, out_h - start_y)
-                vdraw.line([(0, y), (out_w, y)], fill=(0, 0, 0, int(155 * (t ** 1.2))))
+                vdraw.line([(0, y), (out_w, y)], fill=(0, 0, 0, int(135 * (t ** 1.3))))
             stage = Image.alpha_composite(stage, vig)
             used_photo = True
         except Exception:

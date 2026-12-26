@@ -158,6 +158,13 @@ export interface VideoScene {
   durationSeconds: number;
   transition: 'crossfade' | 'slide' | 'cut';
   sourceCredit: string;
+  sourceArticleId?: string;
+  sourceArticleTitle?: string;
+  sourceArticlePublisher?: string;
+  sourceArticleCategory?: string;
+  sourceArticleImageUrl?: string;
+  sourceArticleImageLicense?: string;
+  sourceArticleImageRights?: 'authorized' | 'rights_pending' | 'missing' | 'restricted';
 }
 
 export interface VideoJobInfo {
@@ -226,6 +233,7 @@ export interface ArticleImageOption {
   title: string;
   publisher: string;
   license: string;
+  rights_status?: 'authorized' | 'rights_pending' | 'missing' | 'restricted';
 }
 
 export interface ArticleImageStatus {
@@ -246,6 +254,7 @@ export interface ArticleImageStatus {
 export interface VideoImageDiagnostic {
   scene_id: string;
   scene_index: number;
+  source_article_id?: string;
   origin: string;
   source_url: string;
   status: string;

@@ -444,11 +444,6 @@ class WorkerJobContextView(APIView):
             ds = sanitize_design_settings(vp.design_settings) if isinstance(vp.design_settings, dict) else {}
             scene_overrides = ds.get("scene_image_overrides") if isinstance(ds.get("scene_image_overrides"), dict) else {}
             default_bg_url = str(ds.get("background_image_url") or "").strip()
-            article_visuals = [
-                (a.image_url, a.image_license or a.publisher_name)
-                for a in articles
-                if a.image_url
-            ]
             resolved_vp_tpl_id = (
                 broadcast_tpl_data.get("id")
                 or _normalize_broadcast_template_id(vp.template_id)
@@ -472,9 +467,16 @@ class WorkerJobContextView(APIView):
                 "source_article_ids": [str(a.id) for a in articles],
             }
             scenes_data = []
-            for idx, sc in enumerate(vp.scenes.select_related("media_asset").all().order_by("order_index")):
+            for sc in vp.scenes.select_related("media_asset", "source_article").all().order_by("order_index"):
                 sc_id = str(sc.id)
-                sc_article = articles[idx % len(articles)] if articles else None
+                # Strict exact article mapping: never rotate or pull unrelated article photos.
+                if sc.source_article_id and sc.source_article and sc.source_article.workspace_id == ws.id:
+                    sc_article = sc.source_article
+                elif len(articles) == 1:
+                    sc_article = articles[0]
+                else:
+                    sc_article = None
+
                 override_url = str(scene_overrides.get(sc_id) or "").strip()
                 asset_url = sc.media_asset.url if (sc.media_asset and sc.media_asset.url) else ""
                 sc_art_img = (sc_article.image_url or "").strip() if sc_article else ""
@@ -494,35 +496,31 @@ class WorkerJobContextView(APIView):
                     sc_origin = "article_image"
                     sc_lic = (sc_article.image_license or "") if sc_article else ""
                     sc_rights = classify_image_rights(sc_lic)
-                elif article_visuals:
-                    art_img_fallback, art_lic_fallback = article_visuals[idx % len(article_visuals)]
-                    sc_img = art_img_fallback
-                    sc_origin = "article_image"
-                    sc_lic = art_lic_fallback or ""
-                    sc_rights = classify_image_rights(sc_lic)
-                elif default_bg_url:
+                elif sc_article is None and default_bg_url:
                     sc_img = default_bg_url
                     sc_origin = "background_default"
                     sc_lic = ""
                     sc_rights = "rights_pending"
                 else:
                     sc_img = ""
-                    sc_origin = "none"
+                    sc_origin = "unmapped_scene" if sc_article is None else "none"
                     sc_lic = ""
                     sc_rights = "missing"
 
+                sc_category = sc_article.category if sc_article else default_category
                 scenes_data.append(
                     {
                         "id": sc_id,
                         "order_index": sc.order_index,
+                        "source_article_id": str(sc_article.id) if sc_article else "",
                         "headline": sc.headline,
                         "on_screen_text": sc.on_screen_text,
                         "narration_text": sc.narration_text,
                         "visual_instruction": sc.visual_instruction,
-                        "source_credit": sc.source_credit,
+                        "source_credit": sc.source_credit or (sc_article.publisher_name if sc_article else ""),
                         "duration_seconds": sc.duration_seconds,
                         "transition": sc.transition,
-                        "category": default_category,
+                        "category": sc_category,
                         "image_url": sc_img,
                         "image_origin": sc_origin,
                         "image_license": sc_lic,
@@ -652,6 +650,9 @@ class WorkerCreateDraftView(APIView):
             rendered_count = sum(
                 1 for d in diags if isinstance(d, dict) and (d.get("rendered") or d.get("status") in ("rendered", "downloaded"))
             )
+            missing_scene_count = sum(
+                1 for d in diags if isinstance(d, dict) and not (d.get("rendered") or d.get("status") in ("rendered", "downloaded"))
+            )
             pending_rights = any(
                 isinstance(d, dict) and d.get("rights_status") == "rights_pending"
                 for d in diags
@@ -664,9 +665,14 @@ class WorkerCreateDraftView(APIView):
                     "Automatic publishing blocked: no verified news photo was rendered. "
                     "Upload a licensed photo or explicitly enable text-only approval in Video Studio."
                 )
-            elif not diags and articles and not any((a.image_url or "").strip() for a in articles):
+            elif diags and missing_scene_count > 0:
                 auto_publish_blocked_reason = (
-                    "Automatic publishing blocked: linked news articles are missing photographs. "
+                    f"Automatic publishing blocked: {missing_scene_count} scene(s) are missing their exact article photo. "
+                    "Upload licensed photos or explicitly enable text-only approval in Video Studio."
+                )
+            elif not diags and articles and not all((a.image_url or "").strip() for a in articles):
+                auto_publish_blocked_reason = (
+                    "Automatic publishing blocked: one or more linked news articles are missing photographs. "
                     "Upload a licensed photo or explicitly enable text-only approval in Video Studio."
                 )
             elif pending_rights:

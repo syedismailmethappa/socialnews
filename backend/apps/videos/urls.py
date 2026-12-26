@@ -39,22 +39,26 @@ MAX_UPLOAD_IMAGE_PIXELS = 40_000_000
 def _build_article_image_status(project: VideoProject) -> list[dict]:
     report = project.ffprobe_report if isinstance(project.ffprobe_report, dict) else {}
     diags = report.get("image_diagnostics") if isinstance(report.get("image_diagnostics"), list) else []
+    diag_by_article: dict[str, dict] = {}
     diag_by_url: dict[str, dict] = {}
     any_download_failed = False
     for d in diags:
         if isinstance(d, dict):
+            a_id = str(d.get("source_article_id") or d.get("article_id") or "").strip()
             s_url = str(d.get("source_url") or "").strip()
+            if a_id:
+                diag_by_article[a_id] = d
             if s_url:
                 diag_by_url[s_url] = d
             if str(d.get("status") or "").startswith("fallback_") or d.get("status") == "download_failed":
-                if s_url:
+                if s_url or a_id:
                     any_download_failed = True
 
     items: list[dict] = []
     for art in project.source_articles.all():
         url = (art.image_url or "").strip()
         lic = (art.image_license or "").strip()
-        matched_diag = diag_by_url.get(url) if url else None
+        matched_diag = diag_by_article.get(str(art.id)) or (diag_by_url.get(url) if url else None)
         rendered = bool(matched_diag and (matched_diag.get("rendered") or matched_diag.get("status") in ("rendered", "downloaded")))
 
         if not url:
@@ -245,6 +249,7 @@ def _build_deterministic_scenes(articles: list[NewsArticle], language: str, targ
             # Split single article into crisp 3-scene vertical Reel: Headline -> Summary/Facts -> Attribution
             hook_narr = f"{headline}."
             scenes.append({
+                "source_article_id": str(art.id),
                 "headline": headline,
                 "on_screen_text": f"{labels['hook']} · {art.category.replace('_', ' ').title()}",
                 "narration_text": hook_narr,
@@ -260,6 +265,7 @@ def _build_deterministic_scenes(articles: list[NewsArticle], language: str, targ
             else:
                 on_screen_detail = summary_text[:220]
             scenes.append({
+                "source_article_id": str(art.id),
                 "headline": labels["facts"],
                 "on_screen_text": on_screen_detail,
                 "narration_text": detail_text,
@@ -274,6 +280,7 @@ def _build_deterministic_scenes(articles: list[NewsArticle], language: str, targ
                 + (f" {key_facts[0]}" if key_facts and len(key_facts) > 2 else "")
             ).strip()
             scenes.append({
+                "source_article_id": str(art.id),
                 "headline": f"{labels['closing']} {credit}",
                 "on_screen_text": f"{art.category.replace('_', ' ').title()} · {credit}",
                 "narration_text": closing_narr,
@@ -286,6 +293,7 @@ def _build_deterministic_scenes(articles: list[NewsArticle], language: str, targ
             per_dur = max(4.0, round(target_seconds / max(1, len(articles[:6])), 1))
             narr = f"{headline}. {summary_text[:180]}".strip()
             scenes.append({
+                "source_article_id": str(art.id),
                 "headline": headline,
                 "on_screen_text": summary_text[:180],
                 "narration_text": narr,
@@ -327,9 +335,30 @@ def _build_draft_srt(narration_text: str, duration_seconds: float, words_per_cue
 
 
 class VideoSceneSerializer(serializers.ModelSerializer):
+    source_article_id = serializers.UUIDField(source="source_article.id", read_only=True, allow_null=True)
+    source_article_title = serializers.CharField(source="source_article.title", read_only=True, default="")
+    source_article_publisher = serializers.CharField(source="source_article.publisher_name", read_only=True, default="")
+    source_article_category = serializers.CharField(source="source_article.category", read_only=True, default="")
+    source_article_image_url = serializers.SerializerMethodField()
+    source_article_image_license = serializers.CharField(source="source_article.image_license", read_only=True, default="")
+    source_article_image_rights = serializers.SerializerMethodField()
+
     class Meta:
         model = VideoScene
         fields = "__all__"
+
+    def get_source_article_image_url(self, obj: VideoScene) -> str:
+        art = obj.source_article
+        if not art:
+            return ""
+        url = (art.image_url or "").strip()
+        return url if url.startswith("https://") else ""
+
+    def get_source_article_image_rights(self, obj: VideoScene) -> str:
+        art = obj.source_article
+        if not art or not (art.image_url or "").strip():
+            return "missing"
+        return classify_image_rights(art.image_license or "")
 
 
 class VideoProjectSerializer(serializers.ModelSerializer):
@@ -364,17 +393,16 @@ class VideoProjectSerializer(serializers.ModelSerializer):
 
     def get_available_article_images(self, obj: VideoProject) -> list[dict]:
         items: list[dict] = []
-        seen: set[str] = set()
         for art in obj.source_articles.all():
             url = (art.image_url or "").strip()
-            if url and url.startswith("https://") and url not in seen:
-                seen.add(url)
+            if url and url.startswith("https://"):
                 items.append({
                     "article_id": str(art.id),
                     "url": url,
                     "title": art.title[:120],
                     "publisher": art.publisher_name,
                     "license": art.image_license or "",
+                    "rights_status": classify_image_rights(art.image_license or ""),
                 })
         return items
 
@@ -449,6 +477,16 @@ class VideoSceneViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
     def perform_create(self, serializer):
         project = serializer.validated_data["project"]
         self.resolve_workspace(explicit_workspace=project.workspace, require_write_role=True)
+        src_art = serializer.validated_data.get("source_article")
+        if src_art and src_art.workspace_id != project.workspace_id:
+            raise serializers.ValidationError({"source_article": "Selected article does not belong to this workspace."})
+        serializer.save()
+
+    def perform_update(self, serializer):
+        project = serializer.instance.project
+        src_art = serializer.validated_data.get("source_article")
+        if src_art and src_art.workspace_id != project.workspace_id:
+            raise serializers.ValidationError({"source_article": "Selected article does not belong to this workspace."})
         serializer.save()
 
 
@@ -477,7 +515,7 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
     def get_queryset(self):
         return self.filter_by_workspace(
             VideoProject.objects.select_related("output_media", "voice_config").prefetch_related(
-                "scenes", "source_articles"
+                "scenes__source_article", "source_articles"
             )
         ).order_by("-created_at")
 
@@ -657,22 +695,30 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         opening_hook = ""
         narration_script = ""
 
+        article_by_id = {str(a.id): a for a in articles}
         if getattr(settings, "GEMINI_API_KEY", "").strip():
             try:
                 script = generate_video_script(workspace, articles, language=language, target_seconds=target_seconds)
                 opening_hook = script.opening_hook
                 narration_script = script.narration_script
-                scenes_payload = [
-                    {
+                scenes_payload = []
+                for s_idx, s in enumerate(script.scenes):
+                    raw_aid = str(getattr(s, "article_id", "") or "").strip()
+                    matched_art = article_by_id.get(raw_aid)
+                    if matched_art is None:
+                        if len(articles) == 1:
+                            matched_art = articles[0]
+                        elif s_idx < len(articles):
+                            matched_art = articles[s_idx]
+                    scenes_payload.append({
+                        "source_article_id": str(matched_art.id) if matched_art else "",
                         "headline": s.headline,
                         "on_screen_text": s.on_screen_text,
                         "narration_text": s.narration_text,
                         "visual_instruction": s.visual_instruction,
                         "duration_seconds": s.duration_seconds,
-                        "source_credit": s.source_credit or articles[0].publisher_name,
-                    }
-                    for s in script.scenes
-                ]
+                        "source_credit": s.source_credit or (matched_art.publisher_name if matched_art else articles[0].publisher_name),
+                    })
             except Exception as exc:
                 script_source = "editorial_deterministic"
                 script_notice = f"Gemini script generation unavailable ({str(exc)[:140]}); built factual scenes from saved article summary."
@@ -731,15 +777,19 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         )
         project.source_articles.set(articles)
         for idx, s in enumerate(scenes_payload, start=1):
+            scene_art = article_by_id.get(str(s.get("source_article_id") or "").strip())
+            if scene_art is None and len(articles) == 1:
+                scene_art = articles[0]
             VideoScene.objects.create(
                 project=project,
+                source_article=scene_art,
                 order_index=idx,
-                headline=str(s.get("headline") or articles[0].title)[:200],
+                headline=str(s.get("headline") or (scene_art.title if scene_art else articles[0].title))[:200],
                 on_screen_text=str(s.get("on_screen_text") or ""),
                 narration_text=str(s.get("narration_text") or ""),
                 visual_instruction=str(s.get("visual_instruction") or "")[:255],
                 duration_seconds=float(s.get("duration_seconds") or 5.0),
-                source_credit=str(s.get("source_credit") or articles[0].publisher_name)[:180],
+                source_credit=str(s.get("source_credit") or (scene_art.publisher_name if scene_art else articles[0].publisher_name))[:180],
             )
 
         data = VideoProjectSerializer(project).data
@@ -922,7 +972,9 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                     target_art = project.source_articles.filter(id=art_uuid, workspace=project.workspace).first()
                 except (TypeError, ValueError):
                     target_art = None
-            if target_art is None:
+            if target_art is None and scene is not None and scene.source_article_id:
+                target_art = scene.source_article
+            if target_art is None and project.source_articles.count() == 1:
                 target_art = project.source_articles.filter(workspace=project.workspace).first()
             if target_art:
                 target_art.image_url = secure_url[:600]

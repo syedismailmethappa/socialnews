@@ -225,14 +225,85 @@ _OG_BLOCKED_FRAGMENTS = (
     "pixel",
     "spacer",
     "tracking",
+    "beacon",
     "favicon",
     "watermark",
     "shutterstock.com/preview",
     "gettyimages.com/detail",
+    "alamy.com/stock-photo",
+    "istockphoto.com/vector",
     "doubleclick.net",
     "googlesyndication.com",
+    "googleadservices.com",
+    "adservice.",
+    "adserver.",
+    "taboola.com",
+    "outbrain.com",
+    "mgid.com",
+    "criteo.com",
+    "pubmatic.com",
+    "adnxs.com",
+    "default-share",
+    "default_image",
+    "default-image",
+    "og-default",
+    "og_default",
+    "site-default",
+    "share-default",
+    "fallback-image",
+    "no-image",
+    "no_image",
+    "placeholder",
+    "breaking-banner",
+    "thumb_default",
+    "fb_share",
+    "twitter_card_default",
+    "masthead",
+    "wordmark",
 )
-_OG_BLOCKED_STEMS = {"logo", "badge", "icon", "avatar", "sprite", "default-share", "placeholder"}
+_OG_BLOCKED_STEMS = {
+    "logo",
+    "brand-logo",
+    "site-logo",
+    "header-logo",
+    "footer-logo",
+    "channel-logo",
+    "masthead",
+    "wordmark",
+    "badge",
+    "icon",
+    "avatar",
+    "sprite",
+    "default-share",
+    "default-image",
+    "default",
+    "placeholder",
+    "no-image",
+    "noimage",
+    "banner-ad",
+    "advert",
+    "advertisement",
+    "generic",
+}
+_OG_BLOCKED_PATH_SEGMENTS = {
+    "favicons",
+    "favicon",
+    "avatars",
+    "sprites",
+    "ads",
+    "ad",
+    "advert",
+    "advertisements",
+    "doubleclick",
+    "logos",
+    "logo",
+    "icons",
+    "icon",
+    "placeholders",
+    "placeholder",
+    "tracking",
+    "beacons",
+}
 
 
 def _parse_html_attrs(attr_blob: str) -> dict[str, str]:
@@ -246,7 +317,7 @@ def _parse_html_attrs(attr_blob: str) -> dict[str, str]:
 
 def _normalize_og_image_url(raw_url: str, base_url: str = "") -> str:
     text = html.unescape(str(raw_url or "")).strip()
-    if not text or text.startswith("data:"):
+    if not text or text.startswith(("data:", "javascript:", "blob:")):
         return ""
     if text.startswith("//"):
         text = f"https:{text}"
@@ -255,6 +326,11 @@ def _normalize_og_image_url(raw_url: str, base_url: str = "") -> str:
     parsed = urlparse(text)
     if parsed.scheme != "https" or not parsed.netloc:
         return ""
+    if parsed.username or parsed.password:
+        return ""
+    host = (parsed.hostname or "").lower()
+    if host in _AGGREGATOR_HOSTS:
+        return ""
     low = text.lower()
     if any(frag in low for frag in _OG_BLOCKED_FRAGMENTS):
         return ""
@@ -262,7 +338,13 @@ def _normalize_og_image_url(raw_url: str, base_url: str = "") -> str:
     if basename.endswith((".svg", ".ico", ".gif")):
         return ""
     stem = re.sub(r"\.[a-z0-9]+$", "", basename)
-    if stem in _OG_BLOCKED_STEMS:
+    tokens = set(re.split(r"[^a-z0-9]+", stem))
+    if stem in _OG_BLOCKED_STEMS or (tokens & {"favicon", "spacer", "pixel", "tracking", "ads", "logo", "wordmark", "masthead", "placeholder", "noimage", "watermark"}):
+        return ""
+    if re.search(r"(^|[-_])(1x1|16x16|32x32|48x48|64x64)($|[-_])", stem):
+        return ""
+    path_parts = {seg.lower() for seg in parsed.path.split("/") if seg}
+    if path_parts & _OG_BLOCKED_PATH_SEGMENTS:
         return ""
     return text[:600]
 
@@ -326,39 +408,92 @@ def _extract_schema_news_images(html_text: str, page_url: str = "") -> list[tupl
     return found
 
 
-def extract_og_image_from_html(html_text: str, page_url: str = "") -> str:
-    """Extract the best HTTPS og:image / twitter:image / Schema.org NewsArticle / image_src URL from HTML."""
+def extract_og_image_candidates_from_html(html_text: str, page_url: str = "") -> list[tuple[int, str, str]]:
+    """
+    Extract ordered (width_hint, image_url, origin) candidates from article HTML:
+    Open Graph (with og:image:width/height), Twitter Card, Schema.org NewsArticle JSON-LD, and link image_src.
+    Highest declared resolution and strongest editorial metadata appear first.
+    """
     if not html_text:
-        return ""
+        return []
     head_end = html_text.lower().find("</head>")
     snippet = html_text[:head_end] if 0 < head_end < 180000 else html_text[:150000]
-    buckets: dict[str, list[str]] = {
-        "og:image:secure_url": [],
-        "og:image": [],
-        "twitter:image:src": [],
-        "twitter:image": [],
-    }
+    scored: list[tuple[int, int, str, str]] = []
+    seen: set[str] = set()
+
+    def _add(url: str, origin: str, width_hint: int = 0, priority: int = 0) -> None:
+        if url and url not in seen:
+            seen.add(url)
+            scored.append((int(width_hint or 0), priority, url, origin))
+
+    og_entries: list[dict[str, object]] = []
+    current_og: dict[str, object] | None = None
+    twitter_entries: list[tuple[str, int]] = []
+    last_tw: int | None = None
+
     for m in _META_TAG_RE.finditer(snippet):
         attrs = _parse_html_attrs(m.group(1))
         key = (attrs.get("property") or attrs.get("name") or "").lower()
         content = attrs.get("content") or ""
-        if key in buckets and content:
+        if not content:
+            continue
+        if key in ("og:image:secure_url", "og:image"):
             normalized = _normalize_og_image_url(content, base_url=page_url)
             if normalized:
-                buckets[key].append(normalized)
-    for key in ("og:image:secure_url", "og:image", "twitter:image:src", "twitter:image"):
-        if buckets[key]:
-            return buckets[key][0]
-    schema_imgs = _extract_schema_news_images(html_text[:300000], page_url=page_url)
-    if schema_imgs:
-        return schema_imgs[0][1]
+                current_og = {"url": normalized, "width": 0, "height": 0, "priority": 3 if key == "og:image:secure_url" else 2}
+                og_entries.append(current_og)
+        elif key == "og:image:width" and current_og is not None:
+            try:
+                current_og["width"] = int(re.sub(r"[^0-9]", "", content) or 0)
+            except ValueError:
+                pass
+        elif key == "og:image:height" and current_og is not None:
+            try:
+                current_og["height"] = int(re.sub(r"[^0-9]", "", content) or 0)
+            except ValueError:
+                pass
+        elif key in ("twitter:image:src", "twitter:image"):
+            normalized = _normalize_og_image_url(content, base_url=page_url)
+            if normalized:
+                twitter_entries.append((normalized, 0))
+                last_tw = len(twitter_entries) - 1
+        elif key == "twitter:image:width" and last_tw is not None:
+            try:
+                w = int(re.sub(r"[^0-9]", "", content) or 0)
+                u, _ = twitter_entries[last_tw]
+                twitter_entries[last_tw] = (u, w)
+            except ValueError:
+                pass
+
+    for entry in og_entries:
+        w = int(entry["width"] or 0)  # type: ignore[arg-type]
+        h = int(entry["height"] or 0)  # type: ignore[arg-type]
+        if (w and w < _MIN_IMAGE_WIDTH) or (h and h < _MIN_IMAGE_HEIGHT):
+            continue
+        _add(str(entry["url"]), "og_image", width_hint=w, priority=int(entry["priority"] or 2))  # type: ignore[arg-type]
+    for u, w in twitter_entries:
+        if w and w < _MIN_IMAGE_WIDTH:
+            continue
+        _add(u, "twitter_image", width_hint=w, priority=2)
+    for w, u in _extract_schema_news_images(html_text[:300000], page_url=page_url):
+        if w and w < _MIN_IMAGE_WIDTH:
+            continue
+        _add(u, "schema_news_article", width_hint=w, priority=2)
     for m in _LINK_TAG_RE.finditer(snippet):
         attrs = _parse_html_attrs(m.group(1))
         if (attrs.get("rel") or "").lower() == "image_src" and attrs.get("href"):
             normalized = _normalize_og_image_url(attrs["href"], base_url=page_url)
             if normalized:
-                return normalized
-    return ""
+                _add(normalized, "link_image_src", width_hint=0, priority=1)
+
+    scored.sort(key=lambda item: (item[0] > 0, item[0], item[1]), reverse=True)
+    return [(w, u, origin) for w, _p, u, origin in scored]
+
+
+def extract_og_image_from_html(html_text: str, page_url: str = "") -> str:
+    """Extract the best HTTPS og:image / twitter:image / Schema.org NewsArticle / image_src URL from HTML."""
+    candidates = extract_og_image_candidates_from_html(html_text, page_url=page_url)
+    return candidates[0][1] if candidates else ""
 
 
 def inspect_and_normalize_image(
@@ -396,30 +531,30 @@ def inspect_and_normalize_image(
         return None, (0, 0), f"Image decode/normalization failed: {str(exc)[:180]}"
 
 
-def fetch_og_image_url(
+def fetch_og_image_candidates(
     page_url: str,
     timeout: int = 10,
     max_redirects: int = 3,
     max_bytes: int = 450 * 1024,
-) -> tuple[str, str]:
+) -> tuple[list[tuple[int, str, str]], str]:
     """
-    SSRF-safe HTML fetch to extract an article's Open Graph / Twitter Card / Schema.org HTTPS image URL.
-    Returns (image_url, error_reason).
+    SSRF-safe HTML fetch returning ordered (width_hint, image_url, origin) editorial candidates
+    from og:image, twitter:image, Schema.org NewsArticle JSON-LD, and <link rel="image_src">.
     """
     current_url = (page_url or "").strip()
     if not current_url:
-        return "", "No article URL available for Open Graph image lookup."
+        return [], "No article URL available for Open Graph image lookup."
     parsed_initial = urlparse(current_url)
     if (parsed_initial.hostname or "").lower() in _AGGREGATOR_HOSTS:
-        return "", "Aggregator wrapper URL (e.g. Google News) hides direct publisher metadata."
+        return [], "Aggregator wrapper URL (e.g. Google News) hides direct publisher metadata."
     if parsed_initial.scheme == "http":
-        return "", "Article URL uses HTTP rather than HTTPS; skipped for security."
+        return [], "Article URL uses HTTP rather than HTTPS; skipped for security."
 
     for _ in range(max_redirects + 1):
         try:
             current_url, verified_ip = resolve_and_validate_url(current_url)
         except UnsafeMediaError as exc:
-            return "", str(exc)[:180]
+            return [], str(exc)[:180]
         try:
             with requests.get(
                 current_url,
@@ -434,22 +569,22 @@ def fetch_og_image_url(
                 if resp.is_redirect or resp.status_code in {301, 302, 303, 307, 308}:
                     location = resp.headers.get("Location")
                     if not location:
-                        return "", "Redirect response missing Location header."
+                        return [], "Redirect response missing Location header."
                     current_url = urljoin(current_url, location)
                     continue
                 if resp.status_code >= 400:
-                    return "", f"Article page returned HTTP {resp.status_code} during Open Graph lookup."
+                    return [], f"Article page returned HTTP {resp.status_code} during Open Graph lookup."
                 raw_sock = getattr(getattr(resp.raw, "_connection", None), "sock", None)
                 if raw_sock is not None:
                     try:
                         _assert_public_ip(raw_sock.getpeername()[0])
                     except UnsafeMediaError as exc:
-                        return "", str(exc)[:180]
+                        return [], str(exc)[:180]
                     except Exception:
                         _assert_public_ip(verified_ip)
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 if ctype and ("html" not in ctype and "xml" not in ctype):
-                    return "", f"Non-HTML article response ({ctype.split(';')[0]})."
+                    return [], f"Non-HTML article response ({ctype.split(';')[0]})."
                 chunks: list[bytes] = []
                 total = 0
                 for chunk in resp.iter_content(chunk_size=32768):
@@ -460,15 +595,36 @@ def fetch_og_image_url(
                     if total >= max_bytes:
                         break
                 html_text = b"".join(chunks).decode(resp.encoding or "utf-8", errors="ignore")
-                og_url = extract_og_image_from_html(html_text, page_url=current_url)
-                if not og_url:
-                    return "", "No valid HTTPS og:image or twitter:image found on article page."
-                return og_url, ""
+                candidates = extract_og_image_candidates_from_html(html_text, page_url=current_url)
+                if not candidates:
+                    return [], "No valid HTTPS og:image, twitter:image, or Schema.org NewsArticle image found."
+                return candidates, ""
         except requests.Timeout:
-            return "", f"Open Graph lookup timed out after {timeout}s."
+            return [], f"Open Graph lookup timed out after {timeout}s."
         except requests.RequestException as exc:
-            return "", f"Open Graph lookup failed: {str(exc)[:160]}"
-    return "", "Exceeded maximum redirects during Open Graph lookup."
+            return [], f"Open Graph lookup failed: {str(exc)[:160]}"
+    return [], "Exceeded maximum redirects during Open Graph lookup."
+
+
+def fetch_og_image_url(
+    page_url: str,
+    timeout: int = 10,
+    max_redirects: int = 3,
+    max_bytes: int = 450 * 1024,
+) -> tuple[str, str]:
+    """
+    SSRF-safe HTML fetch to extract the top Open Graph / Twitter Card / Schema.org HTTPS image URL.
+    Returns (image_url, error_reason).
+    """
+    candidates, err = fetch_og_image_candidates(
+        page_url=page_url,
+        timeout=timeout,
+        max_redirects=max_redirects,
+        max_bytes=max_bytes,
+    )
+    if not candidates:
+        return "", err
+    return candidates[0][1], ""
 
 
 @contextmanager
