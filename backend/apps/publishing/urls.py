@@ -1,6 +1,7 @@
 import hashlib
+import uuid
 from django.conf import settings
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.urls import include, path
 from django.utils import timezone
 from rest_framework import permissions, serializers, status, viewsets
@@ -18,6 +19,7 @@ from apps.instagram.client import (
     sanitize_meta_error,
 )
 from apps.instagram.models import InstagramAccount
+from apps.workspaces.models import WorkspaceMember
 from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, WorkspaceScopedQuerySetMixin
 from .models import ContentDraft, PublishedPost, ScheduledPost
 
@@ -247,9 +249,18 @@ class ScheduledPostSerializer(serializers.ModelSerializer):
     class Meta:
         model = ScheduledPost
         fields = "__all__"
+        # Disable DRF's auto-generated UniqueTogetherValidator for the conditional
+        # partial UniqueConstraint (uniq_active_schedule_per_draft_account), which
+        # otherwise rejects payloads omitting server-derived `workspace` with HTTP 400
+        # and turns duplicate active schedule conflicts into 400 instead of 409.
+        # Uniqueness is enforced explicitly in perform_create (HTTP 409) and at the
+        # database layer via IntegrityError -> HTTP 409.
+        validators = []
         read_only_fields = (
             "id",
+            "workspace",
             "idempotency_key",
+            "status",
             "ig_container_id",
             "container_status",
             "publish_started_at",
@@ -260,7 +271,19 @@ class ScheduledPostSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         )
-        extra_kwargs = {"workspace": {"required": False}}
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        if user and getattr(user, "is_authenticated", False):
+            ws_ids = WorkspaceMember.objects.filter(user=user).values_list("workspace_id", flat=True)
+            draft_field = self.fields.get("draft")
+            if draft_field is not None and getattr(draft_field, "queryset", None) is not None:
+                draft_field.queryset = ContentDraft.objects.filter(workspace_id__in=ws_ids)
+            account_field = self.fields.get("instagram_account")
+            if account_field is not None and getattr(account_field, "queryset", None) is not None:
+                account_field.queryset = InstagramAccount.objects.filter(workspace_id__in=ws_ids)
 
     def get_media_items(self, obj: ScheduledPost) -> list[dict]:
         return _serialize_media_items(obj.draft)
@@ -426,8 +449,7 @@ class ScheduledPostViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         ).order_by("scheduled_for")
 
     def perform_create(self, serializer):
-        explicit_ws = serializer.validated_data.get("workspace")
-        workspace = self.resolve_workspace(explicit_workspace=explicit_ws, require_write_role=True)
+        workspace = self.resolve_workspace(explicit_workspace=None, require_write_role=True)
         draft = serializer.validated_data["draft"]
         account = serializer.validated_data["instagram_account"]
         if draft.workspace_id != workspace.id or account.workspace_id != workspace.id:
@@ -438,6 +460,12 @@ class ScheduledPostViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
             raise ConflictAPIError("Cancelled drafts cannot be scheduled.")
         if draft.status in {ContentDraft.Status.DRAFT, ContentDraft.Status.AWAITING_REVIEW} and not draft.approved_at:
             raise ConflictAPIError("Approve this draft before scheduling it for publishing.")
+        if ScheduledPost.objects.filter(
+            workspace=workspace,
+            draft=draft,
+            reconciliation_required=True,
+        ).exists():
+            raise ConflictAPIError("Previous publish attempt has uncertain status. Run reconcile before scheduling again.")
         active_dup = ScheduledPost.objects.filter(
             workspace=workspace,
             draft=draft,
@@ -449,25 +477,33 @@ class ScheduledPostViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         when = serializer.validated_data["scheduled_for"].isoformat()
         idem_key = hashlib.sha256(f"{draft.id}:{account.id}:{when}".encode("utf-8")).hexdigest()
         if ScheduledPost.objects.filter(idempotency_key=idem_key).exists():
-            idem_key = hashlib.sha256(f"{draft.id}:{account.id}:{when}:{timezone.now().timestamp()}".encode("utf-8")).hexdigest()
+            idem_key = hashlib.sha256(f"{draft.id}:{account.id}:{when}:{uuid.uuid4().hex}".encode("utf-8")).hexdigest()
         try:
-            serializer.save(workspace=workspace, idempotency_key=idem_key, status=ContentDraft.Status.SCHEDULED)
+            with transaction.atomic():
+                serializer.save(workspace=workspace, idempotency_key=idem_key, status=ContentDraft.Status.SCHEDULED)
+                if draft.status != ContentDraft.Status.SCHEDULED:
+                    draft.status = ContentDraft.Status.SCHEDULED
+                    draft.save(update_fields=["status", "updated_at"])
         except IntegrityError as exc:
             raise ConflictAPIError("An active schedule already exists for this draft and Instagram account.") from exc
-
-        if draft.status != ContentDraft.Status.SCHEDULED:
-            draft.status = ContentDraft.Status.SCHEDULED
-            draft.save(update_fields=["status", "updated_at"])
 
     def perform_update(self, serializer):
         instance = serializer.instance
         if instance.status in {ContentDraft.Status.PUBLISHED, ContentDraft.Status.PROCESSING}:
             raise ConflictAPIError(f"Cannot modify a post while its status is '{instance.status}'.")
+        if instance.status == ContentDraft.Status.CANCELLED:
+            raise ConflictAPIError("Cancelled schedules cannot be modified. Create a new schedule instead.")
+        if instance.reconciliation_required:
+            raise ConflictAPIError("Reconcile this post before modifying it to avoid losing track of an uncertain publish.")
+        new_draft = serializer.validated_data.get("draft", instance.draft)
+        if new_draft.id != instance.draft_id or new_draft.workspace_id != instance.workspace_id:
+            raise serializers.ValidationError({"draft": "Cannot reassign an existing schedule to a different draft."})
         new_account = serializer.validated_data.get("instagram_account", instance.instagram_account)
         if new_account.workspace_id != instance.workspace_id:
             raise serializers.ValidationError({"detail": "Instagram account must belong to the active workspace."})
         try:
-            serializer.save(workspace=instance.workspace)
+            with transaction.atomic():
+                serializer.save(workspace=instance.workspace)
         except IntegrityError as exc:
             raise ConflictAPIError("An active schedule already exists for this draft and Instagram account.") from exc
 

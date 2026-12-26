@@ -691,7 +691,7 @@ def test_calendar_schedule_api_persists_and_returns_enriched_fields():
         format="json",
         HTTP_X_WORKSPACE_ID=str(fx["workspace"].id),
     )
-    assert create_res.status_code == 201
+    assert create_res.status_code == 201, create_res.data
     assert create_res.data["account_handle"] == "news.isma"
     assert create_res.data["media_thumbnail_url"] == fx["asset"].url
     assert create_res.data["media_type"] == MediaAsset.AssetType.VIDEO
@@ -711,12 +711,12 @@ def test_calendar_schedule_api_persists_and_returns_enriched_fields():
         format="json",
         HTTP_X_WORKSPACE_ID=str(fx["workspace"].id),
     )
-    assert patch_res.status_code == 200
+    assert patch_res.status_code == 200, patch_res.data
     assert patch_res.data["id"] == create_res.data["id"]
 
     # Draft list exposes enriched media, schedule summary & approval metadata consumed by CalendarPage
     draft_list = api.get("/api/v1/publishing/drafts/", HTTP_X_WORKSPACE_ID=str(fx["workspace"].id))
-    assert draft_list.status_code == 200
+    assert draft_list.status_code == 200, draft_list.data
     rows = draft_list.data["results"] if isinstance(draft_list.data, dict) else draft_list.data
     matched = next(d for d in rows if d["id"] == str(fx["draft"].id))
     assert matched["active_schedule"]["id"] == create_res.data["id"]
@@ -742,7 +742,7 @@ def test_calendar_prevents_duplicate_and_unapproved_scheduling():
         format="json",
         HTTP_X_WORKSPACE_ID=str(fx["workspace"].id),
     )
-    assert dup_res.status_code == 409
+    assert dup_res.status_code == 409, dup_res.data
 
     # Unapproved draft must not be schedulable
     unapproved = _create_publish_fixture(approved=False)
@@ -761,7 +761,7 @@ def test_calendar_prevents_duplicate_and_unapproved_scheduling():
         format="json",
         HTTP_X_WORKSPACE_ID=str(unapproved["workspace"].id),
     )
-    assert unapp_res.status_code == 409
+    assert unapp_res.status_code == 409, unapp_res.data
 
     # Already-published draft cannot be scheduled, edited, or re-approved
     PublishedPost.objects.create(
@@ -809,7 +809,7 @@ def test_calendar_cancel_restores_approved_draft_and_cancels_queued_job():
         f"/api/v1/publishing/schedule/{sched.id}/cancel/",
         HTTP_X_WORKSPACE_ID=str(fx["workspace"].id),
     )
-    assert cancel_res.status_code == 200
+    assert cancel_res.status_code == 200, cancel_res.data
     assert cancel_res.data["status"] == ContentDraft.Status.CANCELLED
     fx["draft"].refresh_from_db()
     assert fx["draft"].status == ContentDraft.Status.APPROVED
@@ -827,7 +827,7 @@ def test_calendar_cancel_restores_approved_draft_and_cancels_queued_job():
         format="json",
         HTTP_X_WORKSPACE_ID=str(fx["workspace"].id),
     )
-    assert re_res.status_code == 201
+    assert re_res.status_code == 201, re_res.data
 
 
 @override_settings(DRY_RUN=True, ALLOW_LIVE_PUBLISHING=False)
