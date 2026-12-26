@@ -291,19 +291,120 @@ export interface VideoProject {
   createdAt: string;
 }
 
+export interface PublishingMediaItem {
+  id: string;
+  title: string;
+  assetType: string;
+  url: string;
+  mimeType: string;
+  width?: number | null;
+  height?: number | null;
+  durationSeconds?: number | null;
+  licenseName?: string;
+  attributionText?: string;
+}
+
+export interface PublishingArticleItem {
+  id: string;
+  title: string;
+  publisherName: string;
+  category: string;
+  verificationStatus: string;
+  isSensitive: boolean;
+}
+
+export interface DuplicateArticleWarning {
+  articleId: string;
+  title: string;
+  otherDraftId: string;
+  otherDraftTitle: string;
+  otherStatus: string;
+  permalink?: string;
+}
+
+export interface PublishedRecordSummary {
+  id: string;
+  igMediaId: string;
+  igContainerId?: string;
+  permalink?: string;
+  publishedAt?: string | null;
+  reconciledAt?: string | null;
+  accountHandle?: string;
+}
+
+export interface DraftScheduleSummary {
+  id: string;
+  status: PostStatus;
+  scheduledFor?: string | null;
+  instagramAccountId?: string;
+  accountHandle?: string;
+  lastError?: string;
+  reconciliationRequired?: boolean;
+  igContainerId?: string;
+  containerStatus?: string;
+}
+
+export interface PreflightReport {
+  draft_id?: string;
+  scheduled_post_id?: string | null;
+  ready_for_live_publish: boolean;
+  env_dry_run: boolean;
+  allow_live_publishing_env: boolean;
+  live_publish_authorized: boolean;
+  workspace_paused: boolean;
+  automation_mode: string;
+  explicitly_approved: boolean;
+  account_username: string;
+  account_login_mode: string;
+  account_status: string;
+  can_publish: boolean;
+  granted_scopes: string[];
+  token_expires_at: string | null;
+  post_type: string;
+  media_url_valid: boolean;
+  ig_container_id: string;
+  container_status: string;
+  reconciliation_required: boolean;
+  duplicate_article_warnings?: Array<{
+    article_id: string;
+    title: string;
+    other_draft_id: string;
+    other_draft_title: string;
+    other_status: string;
+    permalink?: string;
+  }>;
+  blockers: string[];
+}
+
 export interface ScheduledPost {
   id: string;
   draftId?: string;
+  instagramAccountId?: string;
   title: string;
   postType: PostType;
   language: LanguageCode;
   status: PostStatus;
+  draftStatus?: PostStatus;
   scheduledFor: string; // ISO UTC
   accountHandle: string;
   category: string;
   caption: string;
   hashtags: string[];
+  sourceAttribution?: string;
+  approvedAt?: string | null;
   errorMessage?: string;
+  mediaItems?: PublishingMediaItem[];
+  mediaThumbnailUrl?: string;
+  mediaType?: string;
+  igContainerId?: string;
+  containerStatus?: string;
+  reconciliationRequired?: boolean;
+  permalink?: string;
+  igMediaId?: string;
+  publishedAt?: string | null;
+  duplicateArticleWarnings?: DuplicateArticleWarning[];
+  retryCount?: number;
+  maxRetries?: number;
 }
 
 export interface ContentDraft {
@@ -315,6 +416,13 @@ export interface ContentDraft {
   hashtags: string[];
   sourceAttribution: string;
   status: PostStatus;
+  approvedByEmail?: string;
+  approvedAt?: string | null;
+  mediaItems?: PublishingMediaItem[];
+  articleItems?: PublishingArticleItem[];
+  activeSchedule?: DraftScheduleSummary | null;
+  publishedRecord?: PublishedRecordSummary | null;
+  duplicateArticleWarnings?: DuplicateArticleWarning[];
   createdAt: string;
 }
 
@@ -323,7 +431,7 @@ export interface InstagramAccount {
   igUserId: string;
   username: string;
   loginMode: string;
-  status: 'connected' | 'expired' | 'disconnected' | 'error';
+  status: 'connected' | 'expiring' | 'expired' | 'disconnected' | 'error';
   canPublish: boolean;
   grantedScopes: string[];
   tokenExpiresAt?: string;

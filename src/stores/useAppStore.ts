@@ -34,6 +34,7 @@ import type {
   ContentDraft,
   ContentTemplate,
   DailyScheduleSlot,
+  DuplicateArticleWarning,
   InstagramAccount,
   LanguageCode,
   MediaAsset,
@@ -43,6 +44,9 @@ import type {
   NotificationItem,
   PostStatus,
   PostType,
+  PublishedRecordSummary,
+  PublishingArticleItem,
+  PublishingMediaItem,
   ScheduledPost,
   VideoProject,
   VideoScene,
@@ -376,7 +380,70 @@ export function mapApiMediaAsset(raw: Record<string, unknown>): MediaAsset {
   };
 }
 
+function mapPublishingMediaItems(raw: unknown): PublishingMediaItem[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((item) => {
+    const r = (item || {}) as Record<string, unknown>;
+    return {
+      id: String(r.id || ''),
+      title: String(r.title || 'Media'),
+      assetType: String(r.asset_type || 'image'),
+      url: String(r.url || ''),
+      mimeType: String(r.mime_type || ''),
+      width: r.width != null ? Number(r.width) : null,
+      height: r.height != null ? Number(r.height) : null,
+      durationSeconds: r.duration_seconds != null ? Number(r.duration_seconds) : null,
+      licenseName: r.license_name ? String(r.license_name) : undefined,
+      attributionText: r.attribution_text ? String(r.attribution_text) : undefined,
+    };
+  });
+}
+
+function mapDuplicateWarnings(raw: unknown): DuplicateArticleWarning[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((item) => {
+    const r = (item || {}) as Record<string, unknown>;
+    return {
+      articleId: String(r.article_id || ''),
+      title: String(r.title || 'Repeated article'),
+      otherDraftId: String(r.other_draft_id || ''),
+      otherDraftTitle: String(r.other_draft_title || ''),
+      otherStatus: String(r.other_status || ''),
+      permalink: r.permalink ? String(r.permalink) : undefined,
+    };
+  });
+}
+
+function mapPublishedRecord(raw: unknown): PublishedRecordSummary | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  return {
+    id: String(r.id || ''),
+    igMediaId: String(r.ig_media_id || ''),
+    igContainerId: r.ig_container_id ? String(r.ig_container_id) : undefined,
+    permalink: r.permalink ? String(r.permalink) : undefined,
+    publishedAt: r.published_at ? String(r.published_at) : null,
+    reconciledAt: r.reconciled_at ? String(r.reconciled_at) : null,
+    accountHandle: r.account_handle ? String(r.account_handle) : undefined,
+  };
+}
+
 export function mapApiDraft(raw: Record<string, unknown>): ContentDraft {
+  const rawArticles = Array.isArray(raw.article_items) ? raw.article_items : [];
+  const articleItems: PublishingArticleItem[] = rawArticles.map((item) => {
+    const r = (item || {}) as Record<string, unknown>;
+    return {
+      id: String(r.id || ''),
+      title: String(r.title || ''),
+      publisherName: String(r.publisher_name || ''),
+      category: String(r.category || ''),
+      verificationStatus: String(r.verification_status || ''),
+      isSensitive: Boolean(r.is_sensitive),
+    };
+  });
+  const schedRaw = raw.active_schedule && typeof raw.active_schedule === 'object'
+    ? (raw.active_schedule as Record<string, unknown>)
+    : null;
   return {
     id: String(raw.id || ''),
     title: String(raw.title || 'Untitled Draft'),
@@ -386,6 +453,25 @@ export function mapApiDraft(raw: Record<string, unknown>): ContentDraft {
     hashtags: Array.isArray(raw.hashtags) ? raw.hashtags.map((h) => String(h)) : [],
     sourceAttribution: String(raw.source_attribution || ''),
     status: (raw.status as PostStatus) || 'draft',
+    approvedByEmail: raw.approved_by_email ? String(raw.approved_by_email) : undefined,
+    approvedAt: raw.approved_at ? String(raw.approved_at) : null,
+    mediaItems: mapPublishingMediaItems(raw.media_items),
+    articleItems,
+    activeSchedule: schedRaw
+      ? {
+          id: String(schedRaw.id || ''),
+          status: (schedRaw.status as PostStatus) || 'scheduled',
+          scheduledFor: schedRaw.scheduled_for ? String(schedRaw.scheduled_for) : null,
+          instagramAccountId: schedRaw.instagram_account ? String(schedRaw.instagram_account) : undefined,
+          accountHandle: schedRaw.account_handle ? String(schedRaw.account_handle) : undefined,
+          lastError: schedRaw.last_error ? String(schedRaw.last_error) : undefined,
+          reconciliationRequired: Boolean(schedRaw.reconciliation_required),
+          igContainerId: schedRaw.ig_container_id ? String(schedRaw.ig_container_id) : undefined,
+          containerStatus: schedRaw.container_status ? String(schedRaw.container_status) : undefined,
+        }
+      : null,
+    publishedRecord: mapPublishedRecord(raw.published_record),
+    duplicateArticleWarnings: mapDuplicateWarnings(raw.duplicate_article_warnings),
     createdAt: raw.created_at ? String(raw.created_at) : new Date().toISOString(),
   };
 }
@@ -394,16 +480,32 @@ export function mapApiScheduledPost(raw: Record<string, unknown>): ScheduledPost
   return {
     id: String(raw.id || ''),
     draftId: raw.draft ? String(raw.draft) : undefined,
+    instagramAccountId: raw.instagram_account ? String(raw.instagram_account) : undefined,
     title: String(raw.draft_title || 'Scheduled Post'),
     postType: (raw.post_type as PostType) || 'image',
     language: (raw.language as LanguageCode) || 'en',
     status: (raw.status as PostStatus) || 'scheduled',
+    draftStatus: raw.draft_status ? (raw.draft_status as PostStatus) : undefined,
     scheduledFor: raw.scheduled_for ? String(raw.scheduled_for) : new Date().toISOString(),
     accountHandle: raw.account_handle ? `@${String(raw.account_handle).replace(/^@/, '')}` : 'Connected Account',
     category: 'news',
     caption: String(raw.caption || ''),
     hashtags: Array.isArray(raw.hashtags) ? raw.hashtags.map((h) => String(h)) : [],
+    sourceAttribution: raw.source_attribution ? String(raw.source_attribution) : undefined,
+    approvedAt: raw.approved_at ? String(raw.approved_at) : null,
     errorMessage: raw.last_error ? String(raw.last_error) : undefined,
+    mediaItems: mapPublishingMediaItems(raw.media_items),
+    mediaThumbnailUrl: raw.media_thumbnail_url ? String(raw.media_thumbnail_url) : undefined,
+    mediaType: raw.media_type ? String(raw.media_type) : undefined,
+    igContainerId: raw.ig_container_id ? String(raw.ig_container_id) : undefined,
+    containerStatus: raw.container_status ? String(raw.container_status) : undefined,
+    reconciliationRequired: Boolean(raw.reconciliation_required),
+    permalink: raw.permalink ? String(raw.permalink) : undefined,
+    igMediaId: raw.ig_media_id ? String(raw.ig_media_id) : undefined,
+    publishedAt: raw.published_at ? String(raw.published_at) : null,
+    duplicateArticleWarnings: mapDuplicateWarnings(raw.duplicate_article_warnings),
+    retryCount: raw.retry_count != null ? Number(raw.retry_count) : undefined,
+    maxRetries: raw.max_retries != null ? Number(raw.max_retries) : undefined,
   };
 }
 
