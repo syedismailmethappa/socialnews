@@ -7,7 +7,7 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import urlparse
 
-DEFAULT_BRAND_NAME = "ISMA NEWS"
+DEFAULT_BRAND_NAME = "ISMA TAMIL NEWS"
 ALLOWED_TRANSITIONS = {"crossfade", "slide", "fade", "cut"}
 ALLOWED_SUBTITLE_POSITIONS = {"upper_safe", "middle_safe", "lower_safe"}
 
@@ -25,13 +25,13 @@ CATEGORY_BADGES_BY_LANG: dict[str, dict[str, str]] = {
     "economy": {"en": "ECONOMY", "ta": "பொருளாதாரம்", "hi": "अर्थव्यवस्था"},
     "markets": {"en": "MARKETS", "ta": "பங்குச் சந்தை", "hi": "बाज़ार"},
     "politics": {"en": "POLITICS", "ta": "அரசியல்", "hi": "राजनीति"},
-    "world": {"en": "WORLD NEWS", "ta": "உலகச் செய்திகள்", "hi": "विश्व समाचार"},
+    "world": {"en": "WORLD NEWS", "ta": "உலக செய்திகள்", "hi": "विश्व समाचार"},
     "india": {"en": "INDIA NEWS", "ta": "இந்தியச் செய்திகள்", "hi": "भारत समाचार"},
     "national": {"en": "NATIONAL", "ta": "தேசியச் செய்திகள்", "hi": "राष्ट्रीय"},
     "tamil_nadu": {"en": "TAMIL NADU", "ta": "தமிழ்நாடு", "hi": "तमिलनाडु"},
     "sports": {"en": "SPORTS", "ta": "விளையாட்டு", "hi": "खेल"},
     "entertainment": {"en": "ENTERTAINMENT", "ta": "பொழுதுபோக்கு", "hi": "मनोरंजन"},
-    "health": {"en": "HEALTH", "ta": "நலம் & மருத்துவம்", "hi": "स्वास्थ्य"},
+    "health": {"en": "HEALTH", "ta": "சுகாதாரம்", "hi": "स्वास्थ्य"},
     "education": {"en": "EDUCATION", "ta": "கல்வி", "hi": "शिक्षा"},
     "weather": {"en": "WEATHER", "ta": "வானிலை", "hi": "मौसम"},
 }

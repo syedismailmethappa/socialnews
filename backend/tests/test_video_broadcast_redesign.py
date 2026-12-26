@@ -379,20 +379,69 @@ def test_extract_rss_image_url_prefers_https_and_rejects_trackers():
     assert _extract_rss_image_url(entry_bad, "Bad") == ("", "")
 
 
-def test_broadcast_defaults_isma_news_and_localized_badges():
-    from apps.videos.broadcast_templates import DEFAULT_BRAND_NAME as API_DEFAULT_BRAND
-    from video_templates import DEFAULT_BRAND_NAME as WORKER_DEFAULT_BRAND, ZONE_MEDIA_STAGE, TARGET_HEIGHT, localize_category_badge
+def test_broadcast_defaults_isma_tamil_news_and_exact_tamil_badges():
+    from apps.videos.broadcast_templates import (
+        CATEGORY_BADGES_BY_LANG as API_BADGES,
+        DEFAULT_BRAND_NAME as API_DEFAULT_BRAND,
+    )
+    from video_templates import (
+        CATEGORY_BADGES_BY_LANG as WORKER_BADGES,
+        DEFAULT_BRAND_NAME as WORKER_DEFAULT_BRAND,
+        TARGET_HEIGHT,
+        ZONE_MEDIA_STAGE,
+        localize_category_badge,
+    )
 
-    assert API_DEFAULT_BRAND == "ISMA NEWS"
-    assert WORKER_DEFAULT_BRAND == "ISMA NEWS"
+    assert API_DEFAULT_BRAND == "ISMA TAMIL NEWS"
+    assert WORKER_DEFAULT_BRAND == "ISMA TAMIL NEWS"
     stage_pct = (ZONE_MEDIA_STAGE[1] - ZONE_MEDIA_STAGE[0]) / TARGET_HEIGHT
     assert 0.35 <= stage_pct <= 0.40
 
+    expected_ta = {
+        "world": "உலக செய்திகள்",
+        "politics": "அரசியல்",
+        "technology": "தொழில்நுட்பம்",
+        "business": "வணிகம்",
+        "sports": "விளையாட்டு",
+        "entertainment": "பொழுதுபோக்கு",
+        "health": "சுகாதாரம்",
+    }
+    for cat, ta_label in expected_ta.items():
+        assert API_BADGES[cat]["ta"] == ta_label
+        assert WORKER_BADGES[cat]["ta"] == ta_label
+        assert localize_category_badge(cat, "ta", "tamil_news") == ta_label
+
     assert localize_category_badge("technology", "en", "modern_news") == "TECH UPDATE"
-    assert localize_category_badge("technology", "ta", "tamil_news") == "தொழில்நுட்பம்"
     assert localize_category_badge("technology", "hi", "modern_news") == "टेक अपडेट"
     assert localize_category_badge("news", "ta", "breaking_news") == "முக்கிய செய்தி"
     assert localize_category_badge("news", "hi", "breaking_news") == "ब्रेकिंग न्यूज़"
+    # Unknown English slugs must NEVER leak into Tamil videos
+    unmapped_ta = localize_category_badge("custom_wire_slug", "ta", "tamil_news")
+    assert unmapped_ta.isascii() is False
+    assert "custom" not in unmapped_ta.lower()
+
+
+def test_open_graph_image_extraction_backend_and_worker():
+    from apps.ai_agents.services import _extract_og_image_from_html
+    from safe_media import extract_og_image_from_html
+
+    sample_html = """
+    <html><head>
+      <meta property="og:image" content="/images/hero-photo.jpg" />
+      <meta content="https://cdn.example.com/secure-hero.webp" property="og:image:secure_url" />
+      <meta name="twitter:image" content="https://cdn.example.com/tw.jpg" />
+    </head><body><img src="https://cdn.example.com/footer/logo.png"/></body></html>
+    """
+    assert _extract_og_image_from_html(sample_html, "https://news.example.com/story") == "https://cdn.example.com/secure-hero.webp"
+    assert extract_og_image_from_html(sample_html, "https://news.example.com/story") == "https://cdn.example.com/secure-hero.webp"
+
+    rel_html = '<html><head><meta property="og:image" content="//media.example.com/photo_1200.jpg" /></head></html>'
+    assert _extract_og_image_from_html(rel_html, "https://news.example.com/story") == "https://media.example.com/photo_1200.jpg"
+    assert extract_og_image_from_html(rel_html, "https://news.example.com/story") == "https://media.example.com/photo_1200.jpg"
+
+    bad_html = '<html><head><meta property="og:image" content="http://insecure.example.com/a.jpg" /><meta name="twitter:image" content="https://example.com/favicon.png" /></head></html>'
+    assert _extract_og_image_from_html(bad_html, "https://news.example.com/story") == ""
+    assert extract_og_image_from_html(bad_html, "https://news.example.com/story") == ""
 
 
 @pytest.mark.django_db
@@ -412,7 +461,7 @@ def test_upload_image_endpoint_validation_scoping_and_default_brand():
     assert gen_resp.status_code == 201
     proj = gen_resp.json()
     project_id = proj["id"]
-    assert proj["design_settings"]["brand_name"] == "ISMA NEWS"
+    assert proj["design_settings"]["brand_name"] == "ISMA TAMIL NEWS"
     assert proj["article_image_status"][0]["status"] == "missing"
 
     # Rejects non-image file

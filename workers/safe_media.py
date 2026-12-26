@@ -6,7 +6,9 @@ Enforces HTTPS, manual per-hop redirect validation, DNS-resolution IP pinning
 from __future__ import annotations
 
 import hashlib
+import html
 import ipaddress
+import re
 import shutil
 import socket
 import tempfile
@@ -185,6 +187,160 @@ def download_secure_asset(
             )
 
     raise UnsafeMediaError("Exceeded maximum allowed HTTP redirects.")
+
+
+_META_TAG_RE = re.compile(r"<meta\s+([^>]+?)/?>", re.IGNORECASE | re.DOTALL)
+_LINK_TAG_RE = re.compile(r"<link\s+([^>]+?)/?>", re.IGNORECASE | re.DOTALL)
+_ATTR_RE = re.compile(r'([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*("([^"]*)"|\'([^\']*)\'|([^\s"\'=<>`]+))')
+_OG_BLOCKED_FRAGMENTS = (
+    "1x1",
+    "pixel",
+    "spacer",
+    "tracking",
+    "favicon",
+    "watermark",
+    "shutterstock.com/preview",
+    "gettyimages.com/detail",
+    "doubleclick.net",
+    "googlesyndication.com",
+)
+_OG_BLOCKED_STEMS = {"logo", "badge", "icon", "avatar", "sprite", "default-share", "placeholder"}
+
+
+def _parse_html_attrs(attr_blob: str) -> dict[str, str]:
+    attrs: dict[str, str] = {}
+    for m in _ATTR_RE.finditer(attr_blob):
+        key = m.group(1).lower()
+        val = m.group(3) if m.group(3) is not None else (m.group(4) if m.group(4) is not None else (m.group(5) or ""))
+        attrs[key] = html.unescape(val).strip()
+    return attrs
+
+
+def _normalize_og_image_url(raw_url: str, base_url: str = "") -> str:
+    text = html.unescape(str(raw_url or "")).strip()
+    if not text or text.startswith("data:"):
+        return ""
+    if text.startswith("//"):
+        text = f"https:{text}"
+    elif base_url and not urlparse(text).scheme:
+        text = urljoin(base_url, text)
+    parsed = urlparse(text)
+    if parsed.scheme != "https" or not parsed.netloc:
+        return ""
+    low = text.lower()
+    if any(frag in low for frag in _OG_BLOCKED_FRAGMENTS):
+        return ""
+    basename = parsed.path.rsplit("/", 1)[-1].lower()
+    if basename.endswith((".svg", ".ico", ".gif")):
+        return ""
+    stem = re.sub(r"\.[a-z0-9]+$", "", basename)
+    if stem in _OG_BLOCKED_STEMS:
+        return ""
+    return text[:600]
+
+
+def extract_og_image_from_html(html_text: str, page_url: str = "") -> str:
+    """Extract the best HTTPS og:image / twitter:image / image_src URL from HTML."""
+    if not html_text:
+        return ""
+    head_end = html_text.lower().find("</head>")
+    snippet = html_text[:head_end] if 0 < head_end < 150000 else html_text[:120000]
+    buckets: dict[str, list[str]] = {
+        "og:image:secure_url": [],
+        "og:image": [],
+        "twitter:image:src": [],
+        "twitter:image": [],
+    }
+    for m in _META_TAG_RE.finditer(snippet):
+        attrs = _parse_html_attrs(m.group(1))
+        key = (attrs.get("property") or attrs.get("name") or "").lower()
+        content = attrs.get("content") or ""
+        if key in buckets and content:
+            normalized = _normalize_og_image_url(content, base_url=page_url)
+            if normalized:
+                buckets[key].append(normalized)
+    for key in ("og:image:secure_url", "og:image", "twitter:image:src", "twitter:image"):
+        if buckets[key]:
+            return buckets[key][0]
+    for m in _LINK_TAG_RE.finditer(snippet):
+        attrs = _parse_html_attrs(m.group(1))
+        if (attrs.get("rel") or "").lower() == "image_src" and attrs.get("href"):
+            normalized = _normalize_og_image_url(attrs["href"], base_url=page_url)
+            if normalized:
+                return normalized
+    return ""
+
+
+def fetch_og_image_url(
+    page_url: str,
+    timeout: int = 10,
+    max_redirects: int = 3,
+    max_bytes: int = 350 * 1024,
+) -> tuple[str, str]:
+    """
+    SSRF-safe HTML fetch to extract an article's Open Graph / Twitter Card HTTPS image URL.
+    Returns (image_url, error_reason).
+    """
+    current_url = (page_url or "").strip()
+    if not current_url:
+        return "", "No article URL available for Open Graph image lookup."
+    if urlparse(current_url).scheme == "http":
+        return "", "Article URL uses HTTP rather than HTTPS; skipped for security."
+
+    for _ in range(max_redirects + 1):
+        try:
+            current_url, verified_ip = resolve_and_validate_url(current_url)
+        except UnsafeMediaError as exc:
+            return "", str(exc)[:180]
+        try:
+            with requests.get(
+                current_url,
+                stream=True,
+                allow_redirects=False,
+                timeout=timeout,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (compatible; NewsPilotAI-Worker/1.0; +https://newspilot.ai)",
+                    "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
+                },
+            ) as resp:
+                if resp.is_redirect or resp.status_code in {301, 302, 303, 307, 308}:
+                    location = resp.headers.get("Location")
+                    if not location:
+                        return "", "Redirect response missing Location header."
+                    current_url = urljoin(current_url, location)
+                    continue
+                if resp.status_code >= 400:
+                    return "", f"Article page returned HTTP {resp.status_code} during Open Graph lookup."
+                raw_sock = getattr(getattr(resp.raw, "_connection", None), "sock", None)
+                if raw_sock is not None:
+                    try:
+                        _assert_public_ip(raw_sock.getpeername()[0])
+                    except UnsafeMediaError as exc:
+                        return "", str(exc)[:180]
+                    except Exception:
+                        _assert_public_ip(verified_ip)
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if ctype and ("html" not in ctype and "xml" not in ctype):
+                    return "", f"Non-HTML article response ({ctype.split(';')[0]})."
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=32768):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    chunks.append(chunk)
+                    if total >= max_bytes:
+                        break
+                html_text = b"".join(chunks).decode(resp.encoding or "utf-8", errors="ignore")
+                og_url = extract_og_image_from_html(html_text, page_url=current_url)
+                if not og_url:
+                    return "", "No valid HTTPS og:image or twitter:image found on article page."
+                return og_url, ""
+        except requests.Timeout:
+            return "", f"Open Graph lookup timed out after {timeout}s."
+        except requests.RequestException as exc:
+            return "", f"Open Graph lookup failed: {str(exc)[:160]}"
+    return "", "Exceeded maximum redirects during Open Graph lookup."
 
 
 @contextmanager

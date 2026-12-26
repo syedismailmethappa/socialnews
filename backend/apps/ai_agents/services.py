@@ -6,12 +6,13 @@ prompt injection isolation, and multi-source verification rules.
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import logging
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import feedparser
 import requests
@@ -129,11 +130,152 @@ def _detect_sensitive(text: str) -> list[str]:
 
 
 _IMG_SRC_RE = re.compile(r'<img[^>]+src=["\']([^"\']+)["\']', re.IGNORECASE)
+_META_TAG_RE = re.compile(r"<meta\s+([^>]+?)/?>", re.IGNORECASE | re.DOTALL)
+_LINK_TAG_RE = re.compile(r"<link\s+([^>]+?)/?>", re.IGNORECASE | re.DOTALL)
+_ATTR_RE = re.compile(r'([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*("([^"]*)"|\'([^\']*)\'|([^\s"\'=<>`]+))')
 _IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
-_BLOCKED_IMG_FRAGMENTS = ("1x1", "pixel", "spacer", "badge", "logo", "favicon", "watermark", "shutterstock.com/preview", "gettyimages.com/detail")
+_BLOCKED_IMG_FRAGMENTS = (
+    "1x1",
+    "pixel",
+    "spacer",
+    "tracking",
+    "favicon",
+    "watermark",
+    "shutterstock.com/preview",
+    "gettyimages.com/detail",
+    "doubleclick.net",
+    "googlesyndication.com",
+)
+_BLOCKED_IMG_BASENAME_TOKENS = {"logo", "badge", "icon", "avatar", "sprite", "default-share", "placeholder"}
 
 
-def _extract_rss_image_url(entry: dict[str, Any], source_name: str) -> tuple[str, str]:
+def _is_candidate_editorial_image_url(url: str) -> bool:
+    """Validate candidate editorial image URL is HTTPS and not a tracker, icon, logo, or watermark preview."""
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        return False
+    low = url.lower()
+    if any(frag in low for frag in _BLOCKED_IMG_FRAGMENTS):
+        return False
+    basename = parsed.path.rsplit("/", 1)[-1].lower()
+    stem = re.sub(r"\.[a-z0-9]+$", "", basename)
+    # Match whole tokens in the filename so slugs like "technology-logo-launch" or "badge-award" don't block real photos unnecessarily
+    tokens = set(re.split(r"[^a-z0-9]+", stem))
+    if stem in _BLOCKED_IMG_BASENAME_TOKENS or (tokens & {"favicon", "spacer", "pixel"}):
+        return False
+    if basename.endswith((".svg", ".ico", ".gif")):
+        return False
+    return True
+
+
+def _normalize_candidate_image_url(raw_url: Any, base_url: str = "") -> str:
+    """Unescape HTML entities, resolve relative/protocol-relative URLs, and reject non-HTTPS."""
+    text = html.unescape(str(raw_url or "")).strip()
+    if not text or text.startswith("data:"):
+        return ""
+    if text.startswith("//"):
+        text = f"https:{text}"
+    elif base_url and not urlparse(text).scheme:
+        text = urljoin(base_url, text)
+    text = text.strip()
+    if not _is_candidate_editorial_image_url(text):
+        return ""
+    return text[:600]
+
+
+def _parse_html_attrs(attr_blob: str) -> dict[str, str]:
+    attrs: dict[str, str] = {}
+    for m in _ATTR_RE.finditer(attr_blob):
+        key = m.group(1).lower()
+        val = m.group(3) if m.group(3) is not None else (m.group(4) if m.group(4) is not None else (m.group(5) or ""))
+        attrs[key] = html.unescape(val).strip()
+    return attrs
+
+
+def _extract_og_image_from_html(html_text: str, page_url: str = "") -> str:
+    """
+    Extract the best editorial Open Graph / Twitter Card HTTPS hero image URL from article HTML.
+    Handles arbitrary attribute order, relative URLs, protocol-relative URLs, and HTML entities.
+    """
+    if not html_text:
+        return ""
+    # Only scan head section (or first 120 KB) for speed and to avoid footer/sidebar icons
+    head_end = html_text.lower().find("</head>")
+    snippet = html_text[:head_end] if 0 < head_end < 150000 else html_text[:120000]
+
+    priority: dict[str, list[str]] = {
+        "og:image:secure_url": [],
+        "og:image": [],
+        "twitter:image:src": [],
+        "twitter:image": [],
+    }
+    for m in _META_TAG_RE.finditer(snippet):
+        attrs = _parse_html_attrs(m.group(1))
+        meta_key = (attrs.get("property") or attrs.get("name") or "").lower()
+        content = attrs.get("content") or ""
+        if meta_key in priority and content:
+            normalized = _normalize_candidate_image_url(content, base_url=page_url)
+            if normalized:
+                priority[meta_key].append(normalized)
+
+    for key in ("og:image:secure_url", "og:image", "twitter:image:src", "twitter:image"):
+        if priority[key]:
+            return priority[key][0]
+
+    for m in _LINK_TAG_RE.finditer(snippet):
+        attrs = _parse_html_attrs(m.group(1))
+        rel = (attrs.get("rel") or "").lower()
+        href = attrs.get("href") or ""
+        if rel == "image_src" and href:
+            normalized = _normalize_candidate_image_url(href, base_url=page_url)
+            if normalized:
+                return normalized
+    return ""
+
+
+def fetch_og_image_url(article_url: str, source_name: str = "", timeout: int = 8) -> tuple[str, str, str]:
+    """
+    Safely fetch an article page and extract its Open Graph / Twitter Card HTTPS hero image.
+    Returns (image_url, image_license_note, error_reason).
+    """
+    target = (article_url or "").strip()
+    if not target:
+        return "", "", "Article has no canonical URL."
+    if urlparse(target).scheme == "http":
+        return "", "", "Article URL uses HTTP rather than HTTPS; skipped for security."
+    if urlparse(target).scheme != "https":
+        return "", "", "Article URL scheme is not HTTPS."
+    try:
+        resp = safe_http_get(
+            target,
+            timeout=timeout,
+            headers={
+                "User-Agent": "Mozilla/5.0 (compatible; NewsPilotAI/1.0; +https://newspilot.ai)",
+                "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
+            },
+            max_bytes=350 * 1024,
+        )
+    except Exception as exc:
+        reason = f"Open Graph page fetch blocked/failed: {str(exc)[:140]}"
+        logger.info("OG image fetch skipped for %s: %s", target[:100], reason)
+        return "", "", reason
+
+    try:
+        if resp.status_code >= 400:
+            return "", "", f"Article page returned HTTP {resp.status_code} while reading Open Graph metadata."
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if ctype and ("html" not in ctype and "xml" not in ctype):
+            return "", "", f"Article page returned non-HTML content type ({ctype.split(';')[0]})."
+        og_url = _extract_og_image_from_html(resp.text, page_url=resp.url or target)
+        if not og_url:
+            return "", "", "No valid HTTPS og:image or twitter:image meta tag found on the article page."
+        lic_label = f"Open Graph ({source_name}) — verify editorial rights" if source_name else "Open Graph — verify editorial rights"
+        return og_url, lic_label, ""
+    finally:
+        resp.close()
+
+
+def _extract_rss_image_url(entry: dict[str, Any], source_name: str, base_url: str = "") -> tuple[str, str]:
     """
     Extract the best editorial HTTPS image URL from a parsed RSS/Atom entry.
     Checks media:content, media:thumbnail, enclosures/links, and inline HTML <img>.
@@ -142,16 +284,9 @@ def _extract_rss_image_url(entry: dict[str, Any], source_name: str) -> tuple[str
     candidates: list[tuple[int, str]] = []
 
     def _consider(raw_url: Any, width_hint: int = 0) -> None:
-        url = str(raw_url or "").strip()
-        if not url:
-            return
-        parsed = urlparse(url)
-        if parsed.scheme != "https" or not parsed.netloc:
-            return
-        low = url.lower()
-        if any(frag in low for frag in _BLOCKED_IMG_FRAGMENTS):
-            return
-        candidates.append((int(width_hint or 0), url[:600]))
+        normalized = _normalize_candidate_image_url(raw_url, base_url=base_url)
+        if normalized:
+            candidates.append((int(width_hint or 0), normalized))
 
     for item in entry.get("media_content") or []:
         if not isinstance(item, dict):
@@ -203,13 +338,13 @@ def _extract_rss_image_url(entry: dict[str, Any], source_name: str) -> tuple[str
 
 # Agent 1 — News Research Agent
 def collect_news_for_source(source: NewsSource, max_age_hours: int = 36) -> dict[str, int]:
-    """Fetch RSS entries safely with per-hop SSRF validation, deduplication, and age filtering."""
+    """Fetch RSS entries safely with per-hop SSRF validation, deduplication, OG image backfill, and age filtering."""
     daily_collected = NewsArticle.objects.filter(
         workspace=source.workspace,
         created_at__date=dj_timezone.now().date(),
     ).count()
     remaining_quota = max(0, settings.MAX_ARTICLES_DAILY - daily_collected)
-    stats = {"collected": 0, "duplicates": 0, "skipped_outdated": 0, "quota_limited": 0}
+    stats = {"collected": 0, "duplicates": 0, "skipped_outdated": 0, "quota_limited": 0, "images_backfilled": 0}
     if remaining_quota == 0:
         stats["quota_limited"] = 1
         return stats
@@ -222,6 +357,7 @@ def collect_news_for_source(source: NewsSource, max_age_hours: int = 36) -> dict
     resp.raise_for_status()
     parsed = feedparser.parse(resp.content)
     cutoff = dj_timezone.now() - timedelta(hours=max_age_hours)
+    og_fetches_remaining = 12  # Keep feed sync snappy & polite to publisher servers
 
     for entry in parsed.entries[:40]:
         url = (entry.get("link") or "").strip()
@@ -248,7 +384,19 @@ def collect_news_for_source(source: NewsSource, max_age_hours: int = 36) -> dict
             content_hash=content_hash,
         ).first()
 
-        if NewsArticle.objects.filter(workspace=source.workspace, canonical_url=url).exists():
+        existing_exact = NewsArticle.objects.filter(workspace=source.workspace, canonical_url=url).first()
+        if existing_exact:
+            # Backfill missing image_url on previously collected articles without duplicating them
+            if not (existing_exact.image_url or "").strip():
+                backfill_url, backfill_lic = _extract_rss_image_url(entry, source.name, base_url=url)
+                if not backfill_url and og_fetches_remaining > 0:
+                    og_fetches_remaining -= 1
+                    backfill_url, backfill_lic, _ = fetch_og_image_url(url, source.name)
+                if backfill_url:
+                    existing_exact.image_url = backfill_url
+                    existing_exact.image_license = backfill_lic
+                    existing_exact.save(update_fields=["image_url", "image_license", "updated_at"])
+                    stats["images_backfilled"] += 1
             stats["duplicates"] += 1
             continue
 
@@ -268,7 +416,10 @@ def collect_news_for_source(source: NewsSource, max_age_hours: int = 36) -> dict
             source_region=source.region,
             entry_tags=entry_tags,
         )
-        rss_image_url, rss_image_license = _extract_rss_image_url(entry, source.name)
+        rss_image_url, rss_image_license = _extract_rss_image_url(entry, source.name, base_url=url)
+        if not rss_image_url and og_fetches_remaining > 0:
+            og_fetches_remaining -= 1
+            rss_image_url, rss_image_license, _ = fetch_og_image_url(url, source.name)
         article = NewsArticle.objects.create(
             workspace=source.workspace,
             primary_source=source,

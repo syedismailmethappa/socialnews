@@ -28,10 +28,10 @@ SAFE_MARGIN_RIGHT_IG = 132  # Clears IG Reels like/comment/share rail below y=11
 CONTENT_WIDTH = TARGET_WIDTH - SAFE_MARGIN_LEFT - SAFE_MARGIN_RIGHT  # 952px
 CONTENT_WIDTH_IG = TARGET_WIDTH - SAFE_MARGIN_LEFT - SAFE_MARGIN_RIGHT_IG  # 884px
 
-DEFAULT_BRAND_NAME = "ISMA NEWS"
+DEFAULT_BRAND_NAME = "ISMA TAMIL NEWS"
 
 # Explicit non-overlapping vertical bands on 1080x1920 (Instagram Reels safe margins)
-# Top bar: y=76..176 (100px prominent channel logo + ISMA NEWS header)
+# Top bar: y=76..176 (100px prominent channel logo + ISMA TAMIL NEWS header)
 # Badge row: y=194..252 (58px localized EN/TA/HI category badge + date)
 # Visual media stage: y=268..958 (690px = 35.9% of canvas height, crisp 952x690 photo/visual frame!)
 # Headline hook/body: y=986..1188 (tightly anchored right beneath media stage — zero empty void)
@@ -91,15 +91,15 @@ CATEGORY_BADGES_BY_LANG: dict[str, dict[str, str]] = {
     "economy": {"en": "ECONOMY", "ta": "பொருளாதாரம்", "hi": "अर्थव्यवस्था"},
     "markets": {"en": "MARKETS", "ta": "பங்குச் சந்தை", "hi": "बाज़ार"},
     "politics": {"en": "POLITICS", "ta": "அரசியல்", "hi": "राजनीति"},
-    "world": {"en": "WORLD NEWS", "ta": "உலகச் செய்திகள்", "hi": "विश्व समाचार"},
-    "international": {"en": "WORLD NEWS", "ta": "உலகச் செய்திகள்", "hi": "विश्व समाचार"},
+    "world": {"en": "WORLD NEWS", "ta": "உலக செய்திகள்", "hi": "विश्व समाचार"},
+    "international": {"en": "WORLD NEWS", "ta": "உலக செய்திகள்", "hi": "विश्व समाचार"},
     "india": {"en": "INDIA NEWS", "ta": "இந்தியச் செய்திகள்", "hi": "भारत समाचार"},
     "national": {"en": "NATIONAL", "ta": "தேசியச் செய்திகள்", "hi": "राष्ट्रीय"},
     "tamil_nadu": {"en": "TAMIL NADU", "ta": "தமிழ்நாடு", "hi": "तमिलनाडु"},
     "regional": {"en": "REGIONAL", "ta": "மாநிலச் செய்திகள்", "hi": "क्षेत्रीय"},
     "sports": {"en": "SPORTS", "ta": "விளையாட்டு", "hi": "खेल"},
     "entertainment": {"en": "ENTERTAINMENT", "ta": "பொழுதுபோக்கு", "hi": "मनोरंजन"},
-    "health": {"en": "HEALTH", "ta": "நலம் & மருத்துவம்", "hi": "स्वास्थ्य"},
+    "health": {"en": "HEALTH", "ta": "சுகாதாரம்", "hi": "स्वास्थ्य"},
     "education": {"en": "EDUCATION", "ta": "கல்வி", "hi": "शिक्षा"},
     "weather": {"en": "WEATHER", "ta": "வானிலை", "hi": "मौसम"},
     "environment": {"en": "CLIMATE", "ta": "சுற்றுச்சூழல்", "hi": "पर्यावरण"},
@@ -124,7 +124,11 @@ def localize_category_badge(category: str | None, language: str = "en", template
         if dict_key in key and len(dict_key) >= 4:
             return labels[lang]
     if raw:
-        return raw.replace("_", " ").upper() if lang == "en" else raw.replace("_", " ")
+        # Never leak raw English category IDs into Tamil or Hindi broadcast badges
+        if lang == "en":
+            return raw.replace("_", " ").upper()
+        if not raw.isascii():
+            return raw.replace("_", " ")
     if template_id == "breaking_news":
         return BREAKING_BADGE_BY_LANG[lang]
     if template_id == "tamil_news" and lang == "ta":
