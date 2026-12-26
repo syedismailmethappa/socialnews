@@ -46,6 +46,7 @@ from safe_media import (
     UnsafeMediaError,
     download_secure_asset,
     fetch_og_image_url,
+    inspect_and_normalize_image,
     render_temp_workspace,
 )
 from tts_provider import (
@@ -1073,6 +1074,21 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                     if diag_status == "fallback_no_url":
                         diag_status = "fallback_og_failed"
 
+            norm_dir = cache_dir / "norm"
+            downloaded_ok = bool(bg_photo_path and bg_photo_path.exists())
+            render_photo_path = bg_photo_path
+            norm_dims = (0, 0)
+            if downloaded_ok and bg_photo_path is not None:
+                norm_path, norm_dims, norm_err = inspect_and_normalize_image(bg_photo_path, norm_dir)
+                if norm_path:
+                    render_photo_path = norm_path
+                else:
+                    render_photo_path = None
+                    downloaded_ok = False
+                    diag_status = "download_failed"
+                    diag_reason = norm_err or "Downloaded image failed dimension or decode validation."
+                    warnings.append(f"Rejected scene {idx} photo: {diag_reason}")
+
             bg_png = work_dir / f"scene_{idx:02d}_bg.png"
             stage_png = work_dir / f"scene_{idx:02d}_stage.png"
             badge_png = work_dir / f"scene_{idx:02d}_badge.png"
@@ -1083,13 +1099,40 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 stage_png,
                 design=design,
                 scene_index=idx,
-                background_image_path=bg_photo_path,
+                background_image_path=render_photo_path,
                 category_label=badge_label,
                 language=language,
             )
-            if bg_photo_path and not used_real_photo:
-                diag_status = "fallback_invalid_format"
-                diag_reason = "Downloaded image could not be decoded by Pillow; fell back to broadcast graphic."
+            if render_photo_path and not used_real_photo:
+                diag_status = "download_failed"
+                diag_reason = "Downloaded image could not be rendered onto the media stage; fell back to broadcast graphic."
+
+            final_dims = norm_dims if (norm_dims[0] and norm_dims[1]) else src_dims
+            # Normalize status cleanly while keeping reason clear for Video Studio & auto-publish checks
+            if used_real_photo:
+                final_diag_status = "rendered"
+            elif diag_status == "fallback_no_url":
+                final_diag_status = "restricted" if ("aggregator" in diag_reason.lower() or "restricted" in diag_reason.lower()) else "missing"
+            elif diag_status in ("fallback_ineligible_url",) and ("aggregator" in diag_reason.lower() or "http instead of https" in diag_reason.lower()):
+                final_diag_status = "restricted"
+            elif diag_status in ("fallback_og_failed",):
+                final_diag_status = "restricted" if "aggregator" in diag_reason.lower() else "missing"
+            else:
+                final_diag_status = "download_failed"
+
+            raw_rights = str(scene.get("image_rights_status") or "").strip().lower()
+            if not used_real_photo:
+                eff_rights = "missing"
+            elif raw_rights in ("authorized", "rights_pending"):
+                eff_rights = raw_rights
+            else:
+                lic_low = photo_credit.lower()
+                if lic_low and "verify editorial rights" not in lic_low and any(
+                    k in lic_low for k in ("cc-by", "cc0", "creative commons", "public domain", "owned", "licensed", "authorized")
+                ):
+                    eff_rights = "authorized"
+                else:
+                    eff_rights = "rights_pending"
 
             image_diagnostics.append(
                 {
@@ -1097,11 +1140,14 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                     "scene_index": idx,
                     "origin": origin,
                     "source_url": chosen_url,
-                    "status": "downloaded" if used_real_photo else diag_status,
+                    "status": final_diag_status,
+                    "downloaded": downloaded_ok,
+                    "rendered": used_real_photo,
+                    "rights_status": eff_rights,
                     "reason": "" if used_real_photo else (diag_reason or "No licensed image available."),
                     "photo_credit": photo_credit if used_real_photo else "",
                     "file_bytes": bg_photo_path.stat().st_size if (bg_photo_path and bg_photo_path.exists()) else 0,
-                    "dimensions": f"{src_dims[0]}x{src_dims[1]}" if src_dims[0] and src_dims[1] else "",
+                    "dimensions": f"{final_dims[0]}x{final_dims[1]}" if final_dims[0] and final_dims[1] else "",
                 }
             )
 
@@ -1109,7 +1155,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 bg_png,
                 design=design,
                 scene_index=idx,
-                background_image_path=bg_photo_path if used_real_photo else None,
+                background_image_path=render_photo_path if used_real_photo else None,
             )
             render_scene_badge_layer(
                 badge_png,
@@ -1201,7 +1247,15 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
         ffprobe_report["subtitle_format"] = "ass_v4plus"
         ffprobe_report["subtitle_alignment"] = ass_method
         ffprobe_report["image_diagnostics"] = image_diagnostics
-        ffprobe_report["images_downloaded"] = sum(1 for d in image_diagnostics if d["status"] == "downloaded")
+        ffprobe_report["images_downloaded"] = sum(
+            1 for d in image_diagnostics if d.get("downloaded") or d["status"] in ("downloaded", "rendered")
+        )
+        ffprobe_report["images_rendered"] = sum(
+            1 for d in image_diagnostics if d.get("rendered") or d["status"] == "rendered"
+        )
+        ffprobe_report["rights_pending_count"] = sum(
+            1 for d in image_diagnostics if d.get("rights_status") == "rights_pending"
+        )
         ffprobe_report["images_total"] = len(image_diagnostics)
 
         # Upload final Reel MP4 to Cloudinary & verify URL reachability

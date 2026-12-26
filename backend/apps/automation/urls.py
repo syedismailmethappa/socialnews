@@ -12,7 +12,12 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.routers import DefaultRouter
 from rest_framework.views import APIView
-from apps.ai_agents.services import collect_news_for_source, rank_daily_headlines, verify_article
+from apps.ai_agents.services import (
+    classify_image_rights,
+    collect_news_for_source,
+    rank_daily_headlines,
+    verify_article,
+)
 from apps.instagram.client import (
     InstagramAPIError,
     execute_scheduled_publish,
@@ -359,6 +364,8 @@ class WorkerJobContextView(APIView):
         articles_data = []
         for art in articles:
             s = summaries.get(art.id)
+            art_img_url = (art.image_url or "").strip()
+            art_rights = classify_image_rights(art.image_license or "") if art_img_url else "missing"
             articles_data.append(
                 {
                     "id": str(art.id),
@@ -372,8 +379,9 @@ class WorkerJobContextView(APIView):
                     "language": language if s else art.language,
                     "publisher_name": art.publisher_name,
                     "canonical_url": art.canonical_url,
-                    "image_url": art.image_url,
+                    "image_url": art_img_url,
                     "image_license": art.image_license,
+                    "image_rights_status": art_rights,
                     "verification_status": art.verification_status,
                     "is_sensitive": art.is_sensitive,
                 }
@@ -398,6 +406,7 @@ class WorkerJobContextView(APIView):
                 or _normalize_broadcast_template_id(vp.template_id)
                 or pick_default_template_id(language, video_type=vp.video_type, category=default_category)
             )
+            text_only_approved = bool(ds.get("text_only_approved", False))
             video_project_data = {
                 "id": str(vp.id),
                 "title": vp.title,
@@ -405,6 +414,7 @@ class WorkerJobContextView(APIView):
                 "template_id": resolved_vp_tpl_id,
                 "broadcast_template": broadcast_tpl_data,
                 "design_settings": ds,
+                "text_only_approved": text_only_approved,
                 "opening_hook": vp.opening_hook,
                 "narration_script": vp.narration_script,
                 "target_duration_seconds": vp.target_duration_seconds,
@@ -417,17 +427,42 @@ class WorkerJobContextView(APIView):
             for idx, sc in enumerate(vp.scenes.select_related("media_asset").all().order_by("order_index")):
                 sc_id = str(sc.id)
                 sc_article = articles[idx % len(articles)] if articles else None
-                sc_img = (
-                    str(scene_overrides.get(sc_id) or "").strip()
-                    or (sc.media_asset.url if sc.media_asset else "")
-                    or (article_visuals[idx % len(article_visuals)][0] if article_visuals else "")
-                    or default_bg_url
-                )
-                sc_lic = (
-                    (sc.media_asset.license_name or sc.media_asset.attribution_text)
-                    if sc.media_asset
-                    else (article_visuals[idx % len(article_visuals)][1] if article_visuals else "")
-                )
+                override_url = str(scene_overrides.get(sc_id) or "").strip()
+                asset_url = sc.media_asset.url if (sc.media_asset and sc.media_asset.url) else ""
+                sc_art_img = (sc_article.image_url or "").strip() if sc_article else ""
+
+                if override_url:
+                    sc_img = override_url
+                    sc_origin = "scene_override"
+                    sc_lic = sc.source_credit or ""
+                    sc_rights = classify_image_rights(sc_lic) if sc_lic else "rights_pending"
+                elif asset_url:
+                    sc_img = asset_url
+                    sc_origin = "media_asset"
+                    sc_lic = (sc.media_asset.license_name or sc.media_asset.attribution_text) if sc.media_asset else ""
+                    sc_rights = classify_image_rights(sc_lic) if sc_lic else "rights_pending"
+                elif sc_art_img:
+                    sc_img = sc_art_img
+                    sc_origin = "article_image"
+                    sc_lic = (sc_article.image_license or "") if sc_article else ""
+                    sc_rights = classify_image_rights(sc_lic)
+                elif article_visuals:
+                    art_img_fallback, art_lic_fallback = article_visuals[idx % len(article_visuals)]
+                    sc_img = art_img_fallback
+                    sc_origin = "article_image"
+                    sc_lic = art_lic_fallback or ""
+                    sc_rights = classify_image_rights(sc_lic)
+                elif default_bg_url:
+                    sc_img = default_bg_url
+                    sc_origin = "background_default"
+                    sc_lic = ""
+                    sc_rights = "rights_pending"
+                else:
+                    sc_img = ""
+                    sc_origin = "none"
+                    sc_lic = ""
+                    sc_rights = "missing"
+
                 scenes_data.append(
                     {
                         "id": sc_id,
@@ -441,7 +476,10 @@ class WorkerJobContextView(APIView):
                         "transition": sc.transition,
                         "category": default_category,
                         "image_url": sc_img,
-                        "image_license": sc_lic or "",
+                        "image_origin": sc_origin,
+                        "image_license": sc_lic,
+                        "image_rights_status": sc_rights,
+                        "article_image_url": sc_art_img,
                         "article_url": (sc_article.canonical_url if sc_article else ""),
                         "article_publisher": (sc_article.publisher_name if sc_article else ""),
                     }
@@ -542,21 +580,59 @@ class WorkerCreateDraftView(APIView):
         media_asset_uuids = _parse_uuid_list(request.data.get("media_asset_ids") or [])
         vp_uuid = _parse_uuid((job.payload or {}).get("video_project_id"))
         articles = list(NewsArticle.objects.filter(workspace=ws, id__in=article_uuids)) if article_uuids else []
-        if not articles and vp_uuid:
-            vp_for_links = VideoProject.objects.filter(id=vp_uuid, workspace=ws).first()
-            if vp_for_links:
-                articles = list(vp_for_links.source_articles.all())
+        vp_for_links = VideoProject.objects.filter(id=vp_uuid, workspace=ws).first() if vp_uuid else None
+        if not articles and vp_for_links:
+            articles = list(vp_for_links.source_articles.all())
         assets = list(MediaAsset.objects.filter(workspace=ws, id__in=media_asset_uuids)) if media_asset_uuids else []
 
         has_sensitive_or_unverified = any(
             a.is_sensitive or a.verification_status in {"unverified", "conflicting_reports", "needs_human_review"}
             for a in articles
         )
+
+        # Block automatic scheduling/publishing when required news photos are missing or rights are pending
+        # unless the editor explicitly enabled text_only_approved on the VideoProject.
+        auto_publish_blocked_reason = ""
+        incoming_report = request.data.get("ffprobe_report")
+        effective_report = incoming_report if isinstance(incoming_report, dict) else (
+            vp_for_links.ffprobe_report if (vp_for_links and isinstance(vp_for_links.ffprobe_report, dict)) else {}
+        )
+        vp_ds = vp_for_links.design_settings if (vp_for_links and isinstance(vp_for_links.design_settings, dict)) else {}
+        text_only_approved = bool(vp_ds.get("text_only_approved", False))
+        if vp_for_links and not text_only_approved:
+            diags = effective_report.get("image_diagnostics") if isinstance(effective_report.get("image_diagnostics"), list) else []
+            rendered_count = sum(
+                1 for d in diags if isinstance(d, dict) and (d.get("rendered") or d.get("status") in ("rendered", "downloaded"))
+            )
+            pending_rights = any(
+                isinstance(d, dict) and d.get("rights_status") == "rights_pending"
+                for d in diags
+            ) or any(
+                bool((a.image_url or "").strip()) and classify_image_rights(a.image_license or "") == "rights_pending"
+                for a in articles
+            )
+            if diags and rendered_count == 0:
+                auto_publish_blocked_reason = (
+                    "Automatic publishing blocked: no verified news photo was rendered. "
+                    "Upload a licensed photo or explicitly enable text-only approval in Video Studio."
+                )
+            elif not diags and articles and not any((a.image_url or "").strip() for a in articles):
+                auto_publish_blocked_reason = (
+                    "Automatic publishing blocked: linked news articles are missing photographs. "
+                    "Upload a licensed photo or explicitly enable text-only approval in Video Studio."
+                )
+            elif pending_rights:
+                auto_publish_blocked_reason = (
+                    "Automatic publishing blocked: one or more images have pending/unverified licensing rights. "
+                    "Verify license attribution in Video Studio before auto-publishing."
+                )
+
         auto_eligible = (
             want_schedule
             and not ws.automation_paused
             and ws.automation_mode == Workspace.AutomationMode.AUTOMATIC
             and not has_sensitive_or_unverified
+            and not auto_publish_blocked_reason
         )
 
         initial_status = (
@@ -646,6 +722,7 @@ class WorkerCreateDraftView(APIView):
                 "status": draft.status,
                 "scheduled_post_id": scheduled_id,
                 "dry_run": dry_run,
+                "auto_publish_blocked_reason": auto_publish_blocked_reason,
             },
             status=status.HTTP_201_CREATED,
         )

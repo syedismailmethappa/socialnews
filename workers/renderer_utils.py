@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, features
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps, features
 
 from video_templates import (
     CONTENT_WIDTH,
@@ -650,8 +650,9 @@ def render_media_stage_layer(
     if background_image_path and background_image_path.exists():
         try:
             with Image.open(background_image_path) as raw:
-                src_dims = raw.size
-                photo = raw.convert("RGBA")
+                oriented = ImageOps.exif_transpose(raw)
+                src_dims = oriented.size
+                photo = oriented.convert("RGBA")
                 stage = _cover_crop(photo, out_w, out_h, focus_y=0.35)
             # Light inner bottom vignette only inside bottom 24% so corner photo credit reads crisply
             vig = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
@@ -693,7 +694,8 @@ def render_scene_background(
     if background_image_path and background_image_path.exists():
         try:
             with Image.open(background_image_path) as raw:
-                aura = _cover_crop(raw.convert("RGBA"), width, height, focus_y=0.4)
+                oriented = ImageOps.exif_transpose(raw)
+                aura = _cover_crop(oriented.convert("RGBA"), width, height, focus_y=0.4)
             aura = aura.filter(ImageFilter.GaussianBlur(radius=42))
             tint = Image.new("RGBA", (width, height), primary_rgb + (208,))
             base = Image.alpha_composite(aura, tint)

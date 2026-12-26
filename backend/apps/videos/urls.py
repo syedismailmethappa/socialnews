@@ -9,7 +9,12 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.routers import DefaultRouter
 from rest_framework.views import APIView
-from apps.ai_agents.services import fetch_og_image_url, generate_video_script
+from apps.ai_agents.services import (
+    classify_image_rights,
+    generate_video_script,
+    is_aggregator_article_url,
+    resolve_article_image,
+)
 from apps.automation.models import AutomationJob
 from apps.media.models import MediaAsset
 from apps.media.urls import _configure_cloudinary
@@ -28,29 +33,77 @@ from .models import VideoProject, VideoScene, VoiceConfiguration
 ALLOWED_VIDEO_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 ALLOWED_VIDEO_IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp"}
 MAX_VIDEO_IMAGE_BYTES = 15 * 1024 * 1024  # 15 MB
+MAX_UPLOAD_IMAGE_PIXELS = 40_000_000
 
 
 def _build_article_image_status(project: VideoProject) -> list[dict]:
+    report = project.ffprobe_report if isinstance(project.ffprobe_report, dict) else {}
+    diags = report.get("image_diagnostics") if isinstance(report.get("image_diagnostics"), list) else []
+    diag_by_url: dict[str, dict] = {}
+    any_download_failed = False
+    for d in diags:
+        if isinstance(d, dict):
+            s_url = str(d.get("source_url") or "").strip()
+            if s_url:
+                diag_by_url[s_url] = d
+            if str(d.get("status") or "").startswith("fallback_") or d.get("status") == "download_failed":
+                if s_url:
+                    any_download_failed = True
+
     items: list[dict] = []
     for art in project.source_articles.all():
         url = (art.image_url or "").strip()
+        lic = (art.image_license or "").strip()
+        matched_diag = diag_by_url.get(url) if url else None
+        rendered = bool(matched_diag and (matched_diag.get("rendered") or matched_diag.get("status") in ("rendered", "downloaded")))
+
         if not url:
-            img_status = "missing"
-            reason = "No image URL was extracted from the RSS feed or article record."
+            if is_aggregator_article_url(art.canonical_url):
+                img_status = "restricted"
+                diag_status = "restricted"
+                rights_status = "missing"
+                reason = "Aggregator wrapper URL (e.g. Google News) hides direct publisher photo metadata; upload a licensed photo manually."
+            else:
+                img_status = "missing"
+                diag_status = "missing"
+                rights_status = "missing"
+                reason = "No image URL was extracted from the RSS feed or article record."
         elif not url.startswith("https://"):
             img_status = "insecure_url"
+            diag_status = "download_failed"
+            rights_status = "missing"
             reason = "Image URL is not HTTPS and is blocked by the worker for security."
         else:
+            rights_status = classify_image_rights(lic)
             img_status = "available"
-            reason = ""
+            if rendered:
+                diag_status = "rendered"
+                reason = ""
+            elif matched_diag and matched_diag.get("status") in ("download_failed", "fallback_timeout", "fallback_download_failed", "fallback_invalid_format", "fallback_ineligible_url", "fallback_og_failed"):
+                diag_status = "download_failed"
+                reason = str(matched_diag.get("reason") or "Worker failed to download or decode the image.")
+            elif matched_diag and str(matched_diag.get("status") or "").startswith("fallback_http_"):
+                diag_status = "download_failed"
+                reason = str(matched_diag.get("reason") or "Image server rejected the worker download request.")
+            elif rights_status == "rights_pending":
+                diag_status = "rights_pending"
+                reason = "Image URL found, but editorial/licensing rights are pending verification before automatic publishing."
+            else:
+                diag_status = "found"
+                reason = ""
+
         items.append({
             "article_id": str(art.id),
             "title": art.title[:120],
             "publisher": art.publisher_name,
             "has_image": img_status == "available",
             "image_url": url if url.startswith("https://") else "",
-            "image_license": art.image_license or "",
+            "image_license": lic,
+            "rights_status": rights_status,
             "status": img_status,
+            "diagnostic_status": diag_status,
+            "rendered": rendered,
+            "any_download_failed": any_download_failed,
             "reason": reason,
         })
     return items
@@ -762,13 +815,49 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
             if not scene:
                 return Response({"detail": "Scene not found on this video project."}, status=status.HTTP_404_NOT_FOUND)
 
+        # Validate magic bytes & decoded image dimensions before uploading
+        raw_bytes = upload_file.read()
+        upload_file.seek(0)
+        is_magic_ok = (
+            raw_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+            or raw_bytes.startswith(b"\xff\xd8\xff")
+            or (len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP")
+        )
+        if not is_magic_ok:
+            return Response(
+                {"detail": "Uploaded file failed PNG/JPEG/WebP binary signature verification."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if target != "logo":
+            try:
+                import io
+                from PIL import Image
+                Image.MAX_IMAGE_PIXELS = MAX_UPLOAD_IMAGE_PIXELS
+                with Image.open(io.BytesIO(raw_bytes)) as img:
+                    img.verify()
+                with Image.open(io.BytesIO(raw_bytes)) as img:
+                    w, h = img.size
+                if w < 200 or h < 120:
+                    return Response(
+                        {"detail": f"Uploaded photo is too small ({w}x{h}); minimum 200x120 pixels."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+            except ImportError:
+                pass
+            except Exception as exc:
+                return Response(
+                    {"detail": f"Uploaded image could not be decoded safely: {str(exc)[:140]}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
         if not _configure_cloudinary():
             return Response(
                 {"detail": "Cloudinary credentials are not configured on the backend. Add them to backend/.env or provide a licensed HTTPS image URL instead."},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
-        license_name = str(request.data.get("license_name") or "Manual Upload (Licensed)").strip()[:120]
+        # Preserve explicit license/attribution entered by the editor; never fabricate licensing rights.
+        license_name = str(request.data.get("license_name") or "").strip()[:120]
         attribution_text = str(request.data.get("attribution_text") or "").strip()[:300]
         asset_type = "logo" if target == "logo" else "image"
         try:
@@ -821,14 +910,38 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         project.design_settings = merged_design
         project.save(update_fields=["design_settings", "updated_at"])
 
+        # Optional: persist manually uploaded photo directly to a linked workspace article
+        applied_article_id = None
+        apply_to_article = str(request.data.get("apply_to_article") or "").strip().lower() in ("1", "true", "yes")
+        if apply_to_article and target != "logo":
+            raw_art_id = str(request.data.get("article_id") or "").strip()
+            target_art = None
+            if raw_art_id:
+                try:
+                    art_uuid = uuid.UUID(raw_art_id)
+                    target_art = project.source_articles.filter(id=art_uuid, workspace=project.workspace).first()
+                except (TypeError, ValueError):
+                    target_art = None
+            if target_art is None:
+                target_art = project.source_articles.filter(workspace=project.workspace).first()
+            if target_art:
+                target_art.image_url = secure_url[:600]
+                if license_name or attribution_text:
+                    combined = " — ".join(p for p in [license_name, attribution_text] if p)
+                    target_art.image_license = combined[:160]
+                target_art.save(update_fields=["image_url", "image_license", "updated_at"])
+                applied_article_id = str(target_art.id)
+
         return Response(
             {
                 "url": secure_url,
                 "target": target,
                 "scene_id": str(scene.id) if scene else None,
                 "media_asset_id": str(asset.id),
+                "applied_article_id": applied_article_id,
                 "license_name": asset.license_name,
                 "attribution_text": asset.attribution_text,
+                "rights_status": classify_image_rights(asset.license_name),
                 "project": VideoProjectSerializer(project).data,
             },
             status=status.HTTP_201_CREATED,
@@ -836,7 +949,7 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"], url_path="refresh-images")
     def refresh_images(self, request, pk=None):
-        """Fetch Open Graph / Twitter Card HTTPS images for linked articles that are missing photos."""
+        """Fetch Open Graph / Twitter Card / Schema.org NewsArticle HTTPS images for linked articles."""
         project = self.get_object()
         results: list[dict] = []
         updated_count = 0
@@ -846,29 +959,40 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                 results.append({
                     "article_id": str(art.id),
                     "status": "already_available",
+                    "rights_status": classify_image_rights(art.image_license or ""),
                     "image_url": existing,
                     "reason": "",
                 })
                 continue
-            og_url, og_lic, err = fetch_og_image_url(art.canonical_url, art.publisher_name)
-            if og_url:
-                art.image_url = og_url
-                art.image_license = og_lic
+            diag = resolve_article_image(
+                article_url=art.canonical_url,
+                source_name=art.publisher_name,
+                timeout=10,
+                validate_image=True,
+                license_hint=(art.image_license or "").strip(),
+            )
+            if diag["status"] == "found" and diag["image_url"]:
+                art.image_url = diag["image_url"][:600]
+                art.image_license = diag["image_license"][:160]
                 art.save(update_fields=["image_url", "image_license", "updated_at"])
                 updated_count += 1
                 results.append({
                     "article_id": str(art.id),
-                    "status": "fetched_og",
-                    "image_url": og_url,
-                    "image_license": og_lic,
+                    "status": "found",
+                    "origin": diag["origin"],
+                    "rights_status": diag["rights_status"],
+                    "image_url": art.image_url,
+                    "image_license": art.image_license,
+                    "dimensions": diag["dimensions"],
                     "reason": "",
                 })
             else:
                 results.append({
                     "article_id": str(art.id),
-                    "status": "not_found",
+                    "status": diag["status"],
+                    "rights_status": diag["rights_status"],
                     "image_url": "",
-                    "reason": err,
+                    "reason": diag["reason"],
                 })
         return Response({
             "updated_count": updated_count,
@@ -883,6 +1007,7 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         latest_job = _find_latest_render_job(project)
         report = project.ffprobe_report if isinstance(project.ffprobe_report, dict) else {}
         diags = report.get("image_diagnostics")
+        ds = project.design_settings if isinstance(project.design_settings, dict) else {}
         return Response({
             "id": str(project.id),
             "status": project.status,
@@ -894,6 +1019,7 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
             "ffprobe_report": project.ffprobe_report,
             "image_diagnostics": diags if isinstance(diags, list) else [],
             "article_image_status": _build_article_image_status(project),
+            "text_only_approved": bool(ds.get("text_only_approved", False)),
             "active_job": _serialize_job(latest_job),
             "updated_at": project.updated_at.isoformat() if project.updated_at else None,
         })

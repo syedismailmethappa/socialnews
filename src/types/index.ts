@@ -216,6 +216,7 @@ export interface VideoDesignSettings {
   background_image_url?: string;
   include_closing_card?: boolean;
   closing_cta_text?: string;
+  text_only_approved?: boolean;
   scene_image_overrides?: Record<string, string>;
 }
 
@@ -234,7 +235,11 @@ export interface ArticleImageStatus {
   has_image: boolean;
   image_url: string;
   image_license: string;
-  status: 'available' | 'missing' | 'insecure_url';
+  rights_status?: 'authorized' | 'rights_pending' | 'missing' | 'restricted';
+  status: 'available' | 'missing' | 'insecure_url' | 'restricted';
+  diagnostic_status?: 'found' | 'missing' | 'download_failed' | 'rights_pending' | 'restricted' | 'rendered';
+  rendered?: boolean;
+  any_download_failed?: boolean;
   reason: string;
 }
 
@@ -244,6 +249,9 @@ export interface VideoImageDiagnostic {
   origin: string;
   source_url: string;
   status: string;
+  rendered?: boolean;
+  downloaded?: boolean;
+  rights_status?: 'authorized' | 'rights_pending' | 'missing' | 'restricted';
   reason: string;
   photo_credit: string;
   file_bytes: number;
