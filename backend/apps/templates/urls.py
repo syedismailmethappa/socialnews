@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import uuid
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -25,6 +26,17 @@ from .font_engine import FontRenderingError, get_font_diagnostics
 from .models import ContentTemplate, TemplateVersion
 from .presets import ensure_system_presets, select_preset_for_category
 from .renderer import render_news_graphic
+
+
+def _parse_uuid(value: object) -> uuid.UUID | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, uuid.UUID):
+        return value
+    try:
+        return uuid.UUID(str(value).strip())
+    except (TypeError, ValueError, AttributeError):
+        return None
 
 
 class TemplateAccessPermission(permissions.BasePermission):
@@ -286,7 +298,12 @@ class ContentTemplateViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet
         if not article_id:
             return Response({"detail": "article_id is required to generate a news graphic."}, status=status.HTTP_400_BAD_REQUEST)
 
-        article = NewsArticle.objects.filter(id=article_id, workspace=workspace).first()
+        article_uuid = _parse_uuid(article_id)
+        article = (
+            NewsArticle.objects.filter(id=article_uuid, workspace=workspace).first()
+            if article_uuid
+            else None
+        )
         if not article:
             return Response({"detail": "Article not found in this workspace."}, status=status.HTTP_404_NOT_FOUND)
 
@@ -319,9 +336,11 @@ class ContentTemplateViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet
         template = explicit_template
         template_id = request.data.get("template_id")
         if template is None and template_id:
-            template = ContentTemplate.objects.filter(
-                Q(id=template_id) & (Q(workspace=workspace) | Q(is_system_preset=True))
-            ).first()
+            template_uuid = _parse_uuid(template_id)
+            if template_uuid is not None:
+                template = ContentTemplate.objects.filter(
+                    Q(id=template_uuid) & (Q(workspace=workspace) | Q(is_system_preset=True))
+                ).first()
         if template is None:
             template = select_preset_for_category(context["category"])
         if template is None:

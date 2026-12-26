@@ -540,8 +540,9 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
         or "en"
     ).lower()
 
+    broadcast_tpl = context.get("broadcast_template") or video_project.get("broadcast_template") or {}
     design = resolve_effective_design(
-        template_id=video_project.get("template_id") or payload.get("template_id"),
+        template_id=video_project.get("template_id") or broadcast_tpl.get("id") or payload.get("template_id"),
         design_settings=video_project.get("design_settings"),
         brand_kit=brand,
         language=language,

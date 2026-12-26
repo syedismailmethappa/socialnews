@@ -6,8 +6,11 @@ from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from apps.automation.models import AutomationJob
 from apps.news.models import NewsArticle, NewsSource, NewsSummary
+from apps.templates.models import ContentTemplate
 from apps.videos.broadcast_templates import BROADCAST_TEMPLATES, sanitize_design_settings
+from apps.videos.models import VideoProject
 from apps.workspaces.models import Workspace, WorkspaceMember
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -163,6 +166,180 @@ def test_templates_endpoint_design_persistence_and_worker_context():
     assert ctx_resp.status_code == 200
     ctx = ctx_resp.json()
     assert ctx["video_project"]["template_id"] == "breaking_news"
+    assert ctx["video_project"]["broadcast_template"]["id"] == "breaking_news"
+    assert ctx["broadcast_template"]["id"] == "breaking_news"
+    assert ctx["template"] == {}
     assert ctx["video_project"]["design_settings"]["headline_font_size"] == 72
     assert ctx["scenes"][0]["image_url"] == "https://cdn.example.com/chip.jpg"
     assert ctx["scenes"][0]["id"]
+
+
+@pytest.mark.django_db
+@override_settings(GEMINI_API_KEY="", WORKER_SERVICE_TOKEN=WORKER_TOKEN)
+@pytest.mark.parametrize(
+    "template_id",
+    [
+        "breaking_news",
+        "modern_news",
+        "tamil_news",
+        "cinematic_news",
+        "technology_news",
+        "business_news",
+    ],
+)
+def test_worker_context_resolves_all_broadcast_template_ids(template_id: str):
+    _, ws, client = _make_auth_ws(f"{template_id}@newspilot.test", f"WS {template_id}")
+    lang = "ta" if template_id == "tamil_news" else "en"
+    art = _make_approved_article(ws, title=f"Headline for {template_id}", lang=lang)
+    gen_resp = client.post(
+        "/api/v1/videos/generate/",
+        {"article_ids": [str(art.id)], "language": lang, "template_id": template_id},
+        format="json",
+    )
+    assert gen_resp.status_code == 201
+    project_id = gen_resp.json()["id"]
+
+    render_resp = client.post(f"/api/v1/videos/{project_id}/render/", {"dry_run": True}, format="json")
+    assert render_resp.status_code == 202
+    job_id = render_resp.json()["job_id"]
+
+    worker = APIClient()
+    worker.credentials(HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}")
+    ctx_resp = worker.get(f"/api/v1/automation/internal/jobs/{job_id}/context/")
+    assert ctx_resp.status_code == 200
+    ctx = ctx_resp.json()
+    assert ctx["broadcast_template"]["id"] == template_id
+    assert ctx["video_project"]["template_id"] == template_id
+    assert ctx["video_project"]["broadcast_template"]["id"] == template_id
+    assert ctx["template"] == {}
+
+
+@pytest.mark.django_db
+@override_settings(GEMINI_API_KEY="", WORKER_SERVICE_TOKEN=WORKER_TOKEN)
+def test_worker_context_valid_uuid_invalid_uuid_missing_and_cross_workspace_isolation():
+    _, ws_a, client_a = _make_auth_ws("wsa@newspilot.test", "Workspace A")
+    _, ws_b, _ = _make_auth_ws("wsb@newspilot.test", "Workspace B")
+    art_a = _make_approved_article(ws_a, title="Workspace A Story", lang="en", category="business")
+
+    tpl_a = ContentTemplate.objects.create(
+        workspace=ws_a,
+        name="WS A Private Card",
+        format=ContentTemplate.Format.PORTRAIT,
+        canvas_json={"accentColor": "#10B981"},
+    )
+    tpl_b = ContentTemplate.objects.create(
+        workspace=ws_b,
+        name="WS B Private Card",
+        format=ContentTemplate.Format.PORTRAIT,
+        canvas_json={"accentColor": "#F43F5E"},
+    )
+    preset = ContentTemplate.objects.create(
+        workspace=None,
+        name="Shared System Preset",
+        is_system_preset=True,
+        format=ContentTemplate.Format.PORTRAIT,
+        canvas_json={"accentColor": "#3B82F6"},
+    )
+
+    worker = APIClient()
+    worker.credentials(HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}")
+
+    # 1. Valid same-workspace ContentTemplate UUID (backward compatible image job)
+    job_own = AutomationJob.objects.create(
+        workspace=ws_a,
+        job_type=AutomationJob.JobType.RENDER_IMAGE,
+        payload={"template_id": str(tpl_a.id), "article_ids": [str(art_a.id)]},
+        idempotency_key="ctx-own-uuid",
+    )
+    r_own = worker.get(f"/api/v1/automation/internal/jobs/{job_own.id}/context/")
+    assert r_own.status_code == 200
+    assert r_own.json()["template"]["id"] == str(tpl_a.id)
+    assert r_own.json()["template"]["name"] == "WS A Private Card"
+
+    # 2. Valid system preset UUID
+    job_preset = AutomationJob.objects.create(
+        workspace=ws_a,
+        job_type=AutomationJob.JobType.RENDER_IMAGE,
+        payload={"template_id": str(preset.id), "article_ids": [str(art_a.id)]},
+        idempotency_key="ctx-preset-uuid",
+    )
+    r_preset = worker.get(f"/api/v1/automation/internal/jobs/{job_preset.id}/context/")
+    assert r_preset.status_code == 200
+    assert r_preset.json()["template"]["id"] == str(preset.id)
+
+    # 3. Cross-workspace ContentTemplate UUID MUST NOT leak Workspace B template
+    job_cross = AutomationJob.objects.create(
+        workspace=ws_a,
+        job_type=AutomationJob.JobType.RENDER_IMAGE,
+        payload={"template_id": str(tpl_b.id), "article_ids": [str(art_a.id)]},
+        idempotency_key="ctx-cross-ws-uuid",
+    )
+    r_cross = worker.get(f"/api/v1/automation/internal/jobs/{job_cross.id}/context/")
+    assert r_cross.status_code == 200
+    assert r_cross.json()["template"] == {}
+
+    # 4. Malformed / unknown template_id and malformed video_project_id/article_ids never return 500
+    for idx, bad_tpl in enumerate(["not-a-valid-uuid", "unknown_broadcast_slug", "", None]):
+        payload = {"template_id": bad_tpl, "video_project_id": "bad-vp-uuid", "article_ids": ["bad-art-uuid"]}
+        job_bad = AutomationJob.objects.create(
+            workspace=ws_a,
+            job_type=AutomationJob.JobType.RENDER_VIDEO,
+            payload=payload,
+            idempotency_key=f"ctx-bad-{idx}",
+        )
+        r_bad = worker.get(f"/api/v1/automation/internal/jobs/{job_bad.id}/context/")
+        assert r_bad.status_code == 200
+        body = r_bad.json()
+        assert body["template"] == {}
+        assert body["broadcast_template"]["id"] in {t["id"] for t in BROADCAST_TEMPLATES}
+
+    # 5. Template generation endpoint ignores non-UUID template_id instead of raising 500
+    gen_bad_art = client_a.post(
+        "/api/v1/templates/generate/",
+        {"article_id": "not-a-uuid", "template_id": "breaking_news"},
+        format="json",
+    )
+    assert gen_bad_art.status_code == 404
+
+
+@pytest.mark.django_db
+@override_settings(GEMINI_API_KEY="", WORKER_SERVICE_TOKEN=WORKER_TOKEN)
+def test_failed_reel_project_can_be_retried_without_recreating():
+    _, ws, client = _make_auth_ws("retry@newspilot.test", "Retry WS")
+    art = _make_approved_article(ws, title="Retryable Reel Headline", lang="en", category="breaking")
+    gen_resp = client.post(
+        "/api/v1/videos/generate/",
+        {
+            "article_ids": [str(art.id)],
+            "language": "en",
+            "template_id": "breaking_news",
+            "design_settings": {"headline_font_size": 70, "transition_style": "slide"},
+        },
+        format="json",
+    )
+    assert gen_resp.status_code == 201
+    project_id = gen_resp.json()["id"]
+
+    # Simulate a previously failed render caused by the old UUID ValidationError
+    VideoProject.objects.filter(id=project_id).update(
+        status=VideoProject.Status.FAILED,
+        error_message="['“breaking_news” is not a valid UUID.']",
+        progress_percent=10,
+    )
+
+    retry_resp = client.post(f"/api/v1/videos/{project_id}/retry/", {"dry_run": True}, format="json")
+    assert retry_resp.status_code == 202
+    assert retry_resp.json()["project_status"] == VideoProject.Status.QUEUED
+    assert VideoProject.objects.filter(workspace=ws).count() == 1
+
+    worker = APIClient()
+    worker.credentials(HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}")
+    ctx_resp = worker.get(f"/api/v1/automation/internal/jobs/{retry_resp.json()['job_id']}/context/")
+    assert ctx_resp.status_code == 200
+    ctx = ctx_resp.json()
+    assert ctx["video_project"]["id"] == project_id
+    assert ctx["video_project"]["template_id"] == "breaking_news"
+    assert ctx["broadcast_template"]["id"] == "breaking_news"
+    assert ctx["video_project"]["design_settings"]["headline_font_size"] == 70
+    assert ctx["video_project"]["design_settings"]["transition_style"] == "slide"
+
