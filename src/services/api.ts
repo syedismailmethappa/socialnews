@@ -340,11 +340,22 @@ export const newspilotApi = {
     createDraft: (payload: Record<string, unknown>) => apiClient.post('/publishing/drafts/', payload),
     updateDraft: (id: string, payload: Record<string, unknown>) => apiClient.patch(`/publishing/drafts/${id}/`, payload),
     approveDraft: (id: string) => apiClient.post(`/publishing/drafts/${id}/approve/`),
+    draftPreflight: (
+      id: string,
+      params?: { instagram_account_id?: string; dry_run?: boolean; live_publish_authorized?: boolean }
+    ) => apiClient.get(`/publishing/drafts/${id}/preflight/`, { params }),
     schedule: () => apiClient.get('/publishing/schedule/'),
     createSchedule: (payload: Record<string, unknown>) => apiClient.post('/publishing/schedule/', payload),
     updateSchedule: (id: string, payload: Record<string, unknown>) => apiClient.patch(`/publishing/schedule/${id}/`, payload),
+    cancelSchedule: (id: string) => apiClient.post(`/publishing/schedule/${id}/cancel/`),
     deleteSchedule: (id: string) => apiClient.delete(`/publishing/schedule/${id}/`),
-    publishNow: (id: string) => apiClient.post(`/publishing/schedule/${id}/publish/`),
+    schedulePreflight: (
+      id: string,
+      params?: { dry_run?: boolean; live_publish_authorized?: boolean }
+    ) => apiClient.get(`/publishing/schedule/${id}/preflight/`, { params }),
+    reconcile: (id: string) => apiClient.post(`/publishing/schedule/${id}/reconcile/`),
+    publishNow: (id: string, payload: { dry_run: boolean; live_publish_authorized: boolean }) =>
+      apiClient.post(`/publishing/schedule/${id}/publish/`, payload),
     retry: (id: string) => apiClient.post(`/publishing/schedule/${id}/retry/`),
     history: () => apiClient.get('/publishing/history/'),
   },

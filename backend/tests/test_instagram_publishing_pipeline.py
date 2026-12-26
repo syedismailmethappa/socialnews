@@ -667,3 +667,294 @@ def test_worker_respects_env_dry_run_allow_live_auth_and_single_reel_cap():
     assert c4.executed == ["j4"]
     assert s4["published"] == 1
     assert s4["processed"] == 1
+
+
+@override_settings(DRY_RUN=True, ALLOW_LIVE_PUBLISHING=False)
+@pytest.mark.django_db
+def test_calendar_schedule_api_persists_and_returns_enriched_fields():
+    fx = _create_publish_fixture(approved=True)
+    # Remove fixture's default schedule so we exercise real POST /publishing/schedule/
+    fx["scheduled"].delete()
+    fx["draft"].status = ContentDraft.Status.APPROVED
+    fx["draft"].save(update_fields=["status", "updated_at"])
+
+    api = APIClient()
+    api.force_authenticate(user=fx["user"])
+    target_iso = (timezone.now() + timedelta(hours=2)).isoformat()
+    create_res = api.post(
+        "/api/v1/publishing/schedule/",
+        {
+            "draft": str(fx["draft"].id),
+            "instagram_account": str(fx["account"].id),
+            "scheduled_for": target_iso,
+        },
+        format="json",
+        HTTP_X_WORKSPACE_ID=str(fx["workspace"].id),
+    )
+    assert create_res.status_code == 201
+    assert create_res.data["account_handle"] == "news.isma"
+    assert create_res.data["media_thumbnail_url"] == fx["asset"].url
+    assert create_res.data["media_type"] == MediaAsset.AssetType.VIDEO
+    assert len(create_res.data["media_items"]) == 1
+    assert create_res.data["duplicate_article_warnings"] == []
+
+    fx["draft"].refresh_from_db()
+    assert fx["draft"].status == ContentDraft.Status.SCHEDULED
+    assert fx["draft"].approved_by_id == fx["user"].id
+    assert fx["draft"].approved_at is not None
+
+    # Reschedule via PATCH saves updated timestamp
+    new_iso = (timezone.now() + timedelta(hours=5)).isoformat()
+    patch_res = api.patch(
+        f"/api/v1/publishing/schedule/{create_res.data['id']}/",
+        {"scheduled_for": new_iso},
+        format="json",
+        HTTP_X_WORKSPACE_ID=str(fx["workspace"].id),
+    )
+    assert patch_res.status_code == 200
+    assert patch_res.data["id"] == create_res.data["id"]
+
+    # Draft list exposes enriched media, schedule summary & approval metadata consumed by CalendarPage
+    draft_list = api.get("/api/v1/publishing/drafts/", HTTP_X_WORKSPACE_ID=str(fx["workspace"].id))
+    assert draft_list.status_code == 200
+    rows = draft_list.data["results"] if isinstance(draft_list.data, dict) else draft_list.data
+    matched = next(d for d in rows if d["id"] == str(fx["draft"].id))
+    assert matched["active_schedule"]["id"] == create_res.data["id"]
+    assert matched["media_items"][0]["url"] == fx["asset"].url
+    assert matched["approved_by_email"] == fx["user"].email
+
+
+@override_settings(DRY_RUN=True, ALLOW_LIVE_PUBLISHING=False)
+@pytest.mark.django_db
+def test_calendar_prevents_duplicate_and_unapproved_scheduling():
+    fx = _create_publish_fixture(approved=True)
+    api = APIClient()
+    api.force_authenticate(user=fx["user"])
+
+    # Second active schedule for the same draft must return 409
+    dup_res = api.post(
+        "/api/v1/publishing/schedule/",
+        {
+            "draft": str(fx["draft"].id),
+            "instagram_account": str(fx["account"].id),
+            "scheduled_for": (timezone.now() + timedelta(hours=3)).isoformat(),
+        },
+        format="json",
+        HTTP_X_WORKSPACE_ID=str(fx["workspace"].id),
+    )
+    assert dup_res.status_code == 409
+
+    # Unapproved draft must not be schedulable
+    unapproved = _create_publish_fixture(approved=False)
+    unapproved["scheduled"].delete()
+    unapproved["draft"].status = ContentDraft.Status.AWAITING_REVIEW
+    unapproved["draft"].save(update_fields=["status", "updated_at"])
+    unapp_api = APIClient()
+    unapp_api.force_authenticate(user=unapproved["user"])
+    unapp_res = unapp_api.post(
+        "/api/v1/publishing/schedule/",
+        {
+            "draft": str(unapproved["draft"].id),
+            "instagram_account": str(unapproved["account"].id),
+            "scheduled_for": (timezone.now() + timedelta(hours=1)).isoformat(),
+        },
+        format="json",
+        HTTP_X_WORKSPACE_ID=str(unapproved["workspace"].id),
+    )
+    assert unapp_res.status_code == 409
+
+    # Already-published draft cannot be scheduled, edited, or re-approved
+    PublishedPost.objects.create(
+        workspace=fx["workspace"],
+        draft=fx["draft"],
+        instagram_account=fx["account"],
+        post_type=fx["draft"].post_type,
+        ig_media_id=f"ig_pub_{uuid.uuid4().hex[:10]}",
+        permalink="https://www.instagram.com/reel/PUBTEST/",
+        published_at=timezone.now(),
+    )
+    fx["draft"].status = ContentDraft.Status.PUBLISHED
+    fx["draft"].save(update_fields=["status", "updated_at"])
+    assert api.patch(
+        f"/api/v1/publishing/drafts/{fx['draft'].id}/",
+        {"caption": "Edited after publish"},
+        format="json",
+        HTTP_X_WORKSPACE_ID=str(fx["workspace"].id),
+    ).status_code == 409
+    assert api.post(
+        f"/api/v1/publishing/drafts/{fx['draft'].id}/approve/",
+        HTTP_X_WORKSPACE_ID=str(fx["workspace"].id),
+    ).status_code == 409
+
+
+@override_settings(DRY_RUN=True, ALLOW_LIVE_PUBLISHING=False)
+@pytest.mark.django_db
+def test_calendar_cancel_restores_approved_draft_and_cancels_queued_job():
+    fx = _create_publish_fixture(approved=True)
+    sched = fx["scheduled"]
+    fx["draft"].status = ContentDraft.Status.SCHEDULED
+    fx["draft"].save(update_fields=["status", "updated_at"])
+    job = AutomationJob.objects.create(
+        workspace=fx["workspace"],
+        job_type=AutomationJob.JobType.PUBLISH_POST,
+        payload={"scheduled_post_id": str(sched.id), "dry_run": True},
+        idempotency_key=f"pub-cancel-{uuid.uuid4().hex}",
+        status=AutomationJob.Status.QUEUED,
+        run_after=timezone.now() + timedelta(minutes=30),
+    )
+
+    api = APIClient()
+    api.force_authenticate(user=fx["user"])
+    cancel_res = api.post(
+        f"/api/v1/publishing/schedule/{sched.id}/cancel/",
+        HTTP_X_WORKSPACE_ID=str(fx["workspace"].id),
+    )
+    assert cancel_res.status_code == 200
+    assert cancel_res.data["status"] == ContentDraft.Status.CANCELLED
+    fx["draft"].refresh_from_db()
+    assert fx["draft"].status == ContentDraft.Status.APPROVED
+    job.refresh_from_db()
+    assert job.status == AutomationJob.Status.CANCELLED
+
+    # Draft can be cleanly rescheduled again after cancelling
+    re_res = api.post(
+        "/api/v1/publishing/schedule/",
+        {
+            "draft": str(fx["draft"].id),
+            "instagram_account": str(fx["account"].id),
+            "scheduled_for": (timezone.now() + timedelta(hours=4)).isoformat(),
+        },
+        format="json",
+        HTTP_X_WORKSPACE_ID=str(fx["workspace"].id),
+    )
+    assert re_res.status_code == 201
+
+
+@override_settings(DRY_RUN=True, ALLOW_LIVE_PUBLISHING=False)
+@pytest.mark.django_db
+def test_calendar_cancel_blocks_reconciliation_required_and_published():
+    fx = _create_publish_fixture(approved=True)
+    sched = fx["scheduled"]
+    sched.reconciliation_required = True
+    sched.save(update_fields=["reconciliation_required", "updated_at"])
+
+    api = APIClient()
+    api.force_authenticate(user=fx["user"])
+    blocked = api.post(
+        f"/api/v1/publishing/schedule/{sched.id}/cancel/",
+        HTTP_X_WORKSPACE_ID=str(fx["workspace"].id),
+    )
+    assert blocked.status_code == 409
+
+    sched.reconciliation_required = False
+    sched.status = ContentDraft.Status.PUBLISHED
+    sched.save(update_fields=["reconciliation_required", "status", "updated_at"])
+    blocked_pub = api.post(
+        f"/api/v1/publishing/schedule/{sched.id}/cancel/",
+        HTTP_X_WORKSPACE_ID=str(fx["workspace"].id),
+    )
+    assert blocked_pub.status_code == 409
+
+
+@override_settings(DRY_RUN=True, ALLOW_LIVE_PUBLISHING=False)
+@pytest.mark.django_db
+def test_draft_preflight_endpoint_is_read_only_and_workspace_isolated():
+    fx = _create_publish_fixture(approved=True)
+    fx["scheduled"].delete()
+    fx["draft"].status = ContentDraft.Status.APPROVED
+    fx["draft"].save(update_fields=["status", "updated_at"])
+
+    api = APIClient()
+    api.force_authenticate(user=fx["user"])
+    res = api.get(
+        f"/api/v1/publishing/drafts/{fx['draft'].id}/preflight/",
+        {"instagram_account_id": str(fx["account"].id), "dry_run": "false", "live_publish_authorized": "true"},
+        HTTP_X_WORKSPACE_ID=str(fx["workspace"].id),
+    )
+    assert res.status_code == 200
+    assert res.data["ready_for_live_publish"] is False
+    assert res.data["env_dry_run"] is True
+    assert res.data["allow_live_publishing_env"] is False
+    assert res.data["explicitly_approved"] is True
+    assert res.data["account_username"] == "news.isma"
+    assert fx["raw_token"] not in str(res.data)
+    # Must NOT have created any ScheduledPost row
+    assert ScheduledPost.objects.filter(draft=fx["draft"]).count() == 0
+
+    # Dry-run check on publish endpoint must return 200 skipped without creating PublishedPost
+    sched = ScheduledPost.objects.create(
+        workspace=fx["workspace"],
+        draft=fx["draft"],
+        instagram_account=fx["account"],
+        scheduled_for=timezone.now(),
+        idempotency_key=f"drycheck-{uuid.uuid4().hex}",
+        status=ContentDraft.Status.SCHEDULED,
+    )
+    dry_pub = api.post(
+        f"/api/v1/publishing/schedule/{sched.id}/publish/",
+        {"dry_run": True, "live_publish_authorized": False},
+        format="json",
+        HTTP_X_WORKSPACE_ID=str(fx["workspace"].id),
+    )
+    assert dry_pub.status_code == 200
+    assert dry_pub.data["dry_run"] is True
+    assert dry_pub.data["skipped_publish"] is True
+    assert PublishedPost.objects.filter(draft=fx["draft"]).count() == 0
+
+    # Other workspace cannot access preflight
+    other_user = User.objects.create_user(email=f"iso-{uuid.uuid4().hex[:6]}@example.com", password="StrongPassword!123")
+    other_ws = Workspace.objects.create(name="Isolated Desk", owner=other_user)
+    WorkspaceMember.objects.create(workspace=other_ws, user=other_user, role="owner")
+    api.force_authenticate(user=other_user)
+    denied = api.get(
+        f"/api/v1/publishing/drafts/{fx['draft'].id}/preflight/",
+        HTTP_X_WORKSPACE_ID=str(other_ws.id),
+    )
+    assert denied.status_code == 404
+
+
+@override_settings(DRY_RUN=True, ALLOW_LIVE_PUBLISHING=False)
+@pytest.mark.django_db
+def test_duplicate_article_warnings_returned_for_overlapping_drafts():
+    fx1 = _create_publish_fixture(approved=True)
+    shared_article = NewsArticle.objects.create(
+        workspace=fx1["workspace"],
+        title="Metro Phase 2 Corridor Update",
+        canonical_url=f"https://example.org/{uuid.uuid4().hex}",
+        content_hash=uuid.uuid4().hex,
+        publisher_name="Wire",
+        category="chennai",
+        published_at=timezone.now(),
+    )
+    fx1["draft"].articles.add(shared_article)
+
+    second_draft = ContentDraft.objects.create(
+        workspace=fx1["workspace"],
+        title="Second Reel Same Story",
+        post_type=ContentDraft.PostType.REEL,
+        language="ta",
+        caption="Repeated story caption",
+        status=ContentDraft.Status.APPROVED,
+        approved_by=fx1["user"],
+        approved_at=timezone.now(),
+    )
+    second_draft.articles.add(shared_article)
+
+    api = APIClient()
+    api.force_authenticate(user=fx1["user"])
+    draft_res = api.get(
+        f"/api/v1/publishing/drafts/{second_draft.id}/",
+        HTTP_X_WORKSPACE_ID=str(fx1["workspace"].id),
+    )
+    assert draft_res.status_code == 200
+    assert len(draft_res.data["duplicate_article_warnings"]) == 1
+    assert draft_res.data["duplicate_article_warnings"][0]["other_draft_id"] == str(fx1["draft"].id)
+
+    sched_res = api.get(
+        f"/api/v1/publishing/schedule/{fx1['scheduled'].id}/",
+        HTTP_X_WORKSPACE_ID=str(fx1["workspace"].id),
+    )
+    assert sched_res.status_code == 200
+    assert len(sched_res.data["duplicate_article_warnings"]) == 1
+    assert sched_res.data["duplicate_article_warnings"][0]["other_draft_id"] == str(second_draft.id)
+
