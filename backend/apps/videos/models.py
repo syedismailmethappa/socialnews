@@ -57,6 +57,8 @@ class VideoProject(UUIDTimeStampedModel):
     aspect_ratio = models.CharField(max_length=12, default="9:16")
     fps = models.PositiveSmallIntegerField(default=30)
     bitrate = models.CharField(max_length=16, default="5000k")
+    template_id = models.CharField(max_length=64, default="modern_news")
+    design_settings = models.JSONField(default=dict, blank=True)
     voice_config = models.ForeignKey(VoiceConfiguration, on_delete=models.SET_NULL, null=True, blank=True)
     source_articles = models.ManyToManyField(NewsArticle, blank=True, related_name="video_projects")
     opening_hook = models.TextField(blank=True)

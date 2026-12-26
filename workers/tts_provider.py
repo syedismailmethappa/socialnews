@@ -120,6 +120,217 @@ def build_srt_subtitles(
     return "\n".join(srt_lines), method
 
 
+def format_ass_timestamp(seconds: float) -> str:
+    cs_total = max(0, int(round(seconds * 100)))
+    hours, rem = divmod(cs_total, 360_000)
+    minutes, rem = divmod(rem, 6_000)
+    secs, cs = divmod(rem, 100)
+    return f"{hours}:{minutes:02d}:{secs:02d}.{cs:02d}"
+
+
+def _escape_ass_text(raw: str) -> str:
+    return (
+        (raw or "")
+        .replace("\\", "")
+        .replace("{", "(")
+        .replace("}", ")")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .strip()
+    )
+
+
+def _split_two_lines(words: list[str], max_chars_per_line: int) -> str:
+    """Wrap a short subtitle phrase cleanly into at most 2 balanced lines using ASS \\N."""
+    if not words:
+        return ""
+    joined = " ".join(words)
+    if len(joined) <= max_chars_per_line or len(words) <= 1:
+        return joined
+    best_split = 1
+    best_diff = 10_000
+    for i in range(1, len(words)):
+        left = " ".join(words[:i])
+        right = " ".join(words[i:])
+        diff = abs(len(left) - len(right))
+        if len(left) <= max_chars_per_line + 4 and len(right) <= max_chars_per_line + 4 and diff < best_diff:
+            best_diff = diff
+            best_split = i
+    if best_diff == 10_000:
+        best_split = max(1, len(words) // 2)
+    return " ".join(words[:best_split]) + r"\N" + " ".join(words[best_split:])
+
+
+def _hex_to_ass_rgba(hex_color: str, alpha_byte: int = 0) -> str:
+    cleaned = (hex_color or "").strip().lstrip("#")
+    if len(cleaned) == 3:
+        cleaned = "".join(c * 2 for c in cleaned)
+    if len(cleaned) != 6:
+        r, g, b = (11, 25, 51)
+    else:
+        try:
+            r, g, b = int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16)
+        except ValueError:
+            r, g, b = (11, 25, 51)
+    a = max(0, min(255, int(alpha_byte)))
+    return f"&H{a:02X}{b:02X}{g:02X}{r:02X}"
+
+
+def _hex_to_ass_inline(hex_color: str) -> str:
+    cleaned = (hex_color or "").strip().lstrip("#")
+    if len(cleaned) == 3:
+        cleaned = "".join(c * 2 for c in cleaned)
+    if len(cleaned) != 6:
+        r, g, b = (59, 130, 246)
+    else:
+        try:
+            r, g, b = int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16)
+        except ValueError:
+            r, g, b = (59, 130, 246)
+    return f"&H{b:02X}{g:02X}{r:02X}&"
+
+
+def build_ass_subtitles(
+    text: str,
+    duration_seconds: float,
+    *,
+    language: str = "en",
+    word_timings: list[WordTiming] | None = None,
+    font_size: int = 46,
+    margin_v: int = 430,
+    accent_color: str = "#3B82F6",
+    bg_color: str = "#060D1B",
+    bg_alpha_byte: int = 90,
+    highlight_active_word: bool = True,
+    max_end_seconds: float | None = None,
+) -> tuple[str, str]:
+    """
+    Generate pixel-exact ASS v4+ subtitles rendered on PlayRes 1080x1920.
+    Guarantees:
+      - Dedicated lower-middle safe zone (never overlaps headline, branding, or IG UI)
+      - Max 2 balanced lines per cue
+      - Short phrase chunks matched to English / Tamil / Hindi widths
+      - Dark semi-transparent box behind white text (BorderStyle=3)
+      - Real WordBoundary active-word highlight in brand accent color when available
+      - Hard cutoff at end timestamp so closing frame remains clean and readable
+    """
+    lang = (language or "en").lower()
+    font_name = {
+        "ta": "Noto Sans Tamil",
+        "hi": "Noto Sans Devanagari",
+        "en": "Noto Sans",
+    }.get(lang, "Noto Sans")
+
+    # Conservative character/word caps prevent overflow on 852px safe subtitle width
+    words_per_cue = 6 if lang in ("ta", "hi") else 8
+    max_chars_line = 22 if lang in ("ta", "hi") else 30
+    cutoff = float(max_end_seconds if max_end_seconds is not None else duration_seconds)
+    cutoff = max(0.5, min(cutoff, float(duration_seconds) + 0.05))
+
+    safe_font_size = max(38, min(54, int(font_size)))
+    safe_margin_v = max(330, min(620, int(margin_v)))
+    accent_tag = _hex_to_ass_inline(accent_color)
+    white_tag = "&HFFFFFF&"
+    box_color = _hex_to_ass_rgba(bg_color, alpha_byte=max(40, min(140, int(bg_alpha_byte))))
+
+    header = (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        "PlayResX: 1080\n"
+        "PlayResY: 1920\n"
+        "WrapStyle: 2\n"
+        "ScaledBorderAndShadow: yes\n"
+        "YCbCr Matrix: TV.709\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: BroadcastSub,{font_name},{safe_font_size},&H00FFFFFF,{_hex_to_ass_rgba(accent_color, 0)},"
+        f"{box_color},{box_color},-1,0,0,0,100,100,0,0,3,14,0,2,84,144,{safe_margin_v},1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+
+    events: list[str] = []
+    if word_timings:
+        method = "word_boundary_ass"
+        # Group into crisp short phrases strictly respecting punctuation and max word count
+        phrases: list[list[WordTiming]] = []
+        current: list[WordTiming] = []
+        for wt in word_timings:
+            clean_w = _escape_ass_text(wt.text)
+            if not clean_w:
+                continue
+            current.append(WordTiming(text=clean_w, start_sec=wt.start_sec, end_sec=max(wt.end_sec, wt.start_sec + 0.08)))
+            ends_sentence = clean_w.endswith((".", "!", "?", "।", ",", ";"))
+            char_len = sum(len(x.text) + 1 for x in current)
+            if len(current) >= words_per_cue or char_len >= (max_chars_line * 2 - 4) or (ends_sentence and len(current) >= 3):
+                phrases.append(current)
+                current = []
+        if current:
+            phrases.append(current)
+
+        for phrase in phrases:
+            p_start = phrase[0].start_sec
+            if p_start >= cutoff:
+                break
+            p_end = min(cutoff, max(phrase[-1].end_sec, p_start + 0.5))
+            if highlight_active_word and len(phrase) <= 10:
+                # Word-synced active highlight: highlight the currently spoken word in brand accent
+                for idx, wt in enumerate(phrase):
+                    ev_start = max(p_start, wt.start_sec)
+                    ev_end = phrase[idx + 1].start_sec if idx + 1 < len(phrase) else p_end
+                    ev_end = min(cutoff, max(ev_end, ev_start + 0.08))
+                    if ev_start >= cutoff:
+                        break
+                    styled_words: list[str] = []
+                    for j, token in enumerate(phrase):
+                        if j == idx:
+                            styled_words.append(rf"{{\c{accent_tag}}}{token.text}{{\c{white_tag}}}")
+                        else:
+                            styled_words.append(token.text)
+                    # Determine line break using plain character lengths so ASS tags never bias wrapping
+                    plain_words = [t.text for t in phrase]
+                    split_line = _split_two_lines(plain_words, max_chars_line)
+                    if r"\N" in split_line:
+                        left_count = len(split_line.split(r"\N")[0].split())
+                        text_line = " ".join(styled_words[:left_count]) + r"\N" + " ".join(styled_words[left_count:])
+                    else:
+                        text_line = " ".join(styled_words)
+                    events.append(
+                        f"Dialogue: 0,{format_ass_timestamp(ev_start)},{format_ass_timestamp(ev_end)},BroadcastSub,,0,0,0,,{text_line}"
+                    )
+            else:
+                text_line = _split_two_lines([t.text for t in phrase], max_chars_line)
+                events.append(
+                    f"Dialogue: 0,{format_ass_timestamp(p_start)},{format_ass_timestamp(p_end)},BroadcastSub,,0,0,0,,{text_line}"
+                )
+    else:
+        method = "proportional_estimate_ass"
+        words = [_escape_ass_text(w) for w in text.split() if _escape_ass_text(w)]
+        if not words:
+            return header, method
+        phrases_plain: list[list[str]] = []
+        for i in range(0, len(words), words_per_cue):
+            phrases_plain.append(words[i:i + words_per_cue])
+        total_chars = max(1, sum(len(" ".join(p)) for p in phrases_plain))
+        cursor = 0.0
+        for p in phrases_plain:
+            if cursor >= cutoff:
+                break
+            chunk_str = " ".join(p)
+            share = (len(chunk_str) / total_chars) * cutoff
+            end = min(cutoff, cursor + max(0.9, share))
+            line = _split_two_lines(p, max_chars_line)
+            events.append(
+                f"Dialogue: 0,{format_ass_timestamp(cursor)},{format_ass_timestamp(end)},BroadcastSub,,0,0,0,,{line}"
+            )
+            cursor = end
+
+    return header + "\n".join(events) + "\n", method
+
+
+
 class TTSProvider(ABC):
     @abstractmethod
     def synthesize(

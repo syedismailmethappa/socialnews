@@ -276,6 +276,20 @@ export function mapApiVideoProject(raw: Record<string, unknown>): VideoProject {
     actualDurationSeconds: raw.actual_duration_seconds != null ? Number(raw.actual_duration_seconds) : undefined,
     aspectRatio: raw.aspect_ratio ? String(raw.aspect_ratio) : '9:16',
     fps: raw.fps != null ? Number(raw.fps) : 30,
+    templateId: raw.template_id ? String(raw.template_id) : 'modern_news',
+    designSettings:
+      raw.design_settings && typeof raw.design_settings === 'object'
+        ? (raw.design_settings as VideoProject['designSettings'])
+        : {},
+    availableArticleImages: Array.isArray(raw.available_article_images)
+      ? (raw.available_article_images as Record<string, unknown>[]).map((img) => ({
+          article_id: String(img.article_id || ''),
+          url: String(img.url || ''),
+          title: String(img.title || ''),
+          publisher: String(img.publisher || ''),
+          license: String(img.license || ''),
+        }))
+      : [],
     voiceConfigId: raw.voice_config ? String(raw.voice_config) : undefined,
     voiceId: raw.voice_id ? String(raw.voice_id) : undefined,
     voiceName: String(raw.voice_name || 'Default Workspace Voice'),

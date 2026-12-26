@@ -11,6 +11,12 @@ from apps.ai_agents.services import generate_video_script
 from apps.automation.models import AutomationJob
 from apps.news.models import NewsArticle, NewsSummary
 from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, WorkspaceScopedQuerySetMixin
+from .broadcast_templates import (
+    BROADCAST_TEMPLATES,
+    BROADCAST_TEMPLATE_MAP,
+    pick_default_template_id,
+    sanitize_design_settings,
+)
 from .models import VideoProject, VideoScene, VoiceConfiguration
 
 DEFAULT_EDGE_VOICE_PRESETS = [
@@ -243,6 +249,7 @@ class VideoProjectSerializer(serializers.ModelSerializer):
     voice_name = serializers.CharField(source="voice_config.name", read_only=True, default="")
     voice_id = serializers.CharField(source="voice_config.voice_id", read_only=True, default="")
     source_article_ids = serializers.SerializerMethodField()
+    available_article_images = serializers.SerializerMethodField()
     active_job = serializers.SerializerMethodField()
 
     class Meta:
@@ -250,11 +257,45 @@ class VideoProjectSerializer(serializers.ModelSerializer):
         fields = "__all__"
         extra_kwargs = {"workspace": {"required": False}}
 
+    def validate_template_id(self, value: str) -> str:
+        cleaned = (value or "").strip().lower()
+        if cleaned and cleaned not in BROADCAST_TEMPLATE_MAP:
+            raise serializers.ValidationError(
+                f"Unknown video template '{cleaned}'. Choose from: {', '.join(BROADCAST_TEMPLATE_MAP.keys())}."
+            )
+        return cleaned or "modern_news"
+
+    def validate_design_settings(self, value):
+        return sanitize_design_settings(value)
+
     def get_source_article_ids(self, obj: VideoProject) -> list[str]:
         return [str(aid) for aid in obj.source_articles.values_list("id", flat=True)]
 
+    def get_available_article_images(self, obj: VideoProject) -> list[dict]:
+        items: list[dict] = []
+        seen: set[str] = set()
+        for art in obj.source_articles.all():
+            url = (art.image_url or "").strip()
+            if url and url.startswith("https://") and url not in seen:
+                seen.add(url)
+                items.append({
+                    "article_id": str(art.id),
+                    "url": url,
+                    "title": art.title[:120],
+                    "publisher": art.publisher_name,
+                    "license": art.image_license or "",
+                })
+        return items
+
     def get_active_job(self, obj: VideoProject) -> dict | None:
         return _serialize_job(_find_latest_render_job(obj))
+
+
+class VideoTemplatesView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        return Response({"results": BROADCAST_TEMPLATES})
 
 
 class VoiceConfigurationSerializer(serializers.ModelSerializer):
@@ -349,7 +390,13 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         voice_config = serializer.validated_data.get("voice_config")
         if voice_config and voice_config.workspace_id != serializer.instance.workspace_id:
             raise serializers.ValidationError({"voice_config": "Selected voice does not belong to this workspace."})
-        serializer.save(workspace=serializer.instance.workspace)
+        # Merge incoming design_settings cleanly with existing saved overrides
+        save_kwargs = {"workspace": serializer.instance.workspace}
+        if "design_settings" in serializer.validated_data:
+            merged = dict(serializer.instance.design_settings or {})
+            merged.update(serializer.validated_data["design_settings"])
+            save_kwargs["design_settings"] = merged
+        serializer.save(**save_kwargs)
 
     def _enqueue_render(self, project: VideoProject, *, dry_run: bool = True) -> Response:
         scenes = list(project.scenes.order_by("order_index"))
@@ -396,6 +443,7 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                 "video_project_id": str(project.id),
                 "article_ids": [str(a.id) for a in linked_articles],
                 "language": project.language,
+                "template_id": project.template_id or "modern_news",
                 "dry_run": bool(dry_run),
                 "schedule": False,
             },
@@ -518,6 +566,16 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         if video_type not in allowed_types:
             video_type = "single"
 
+        requested_tpl = str(request.data.get("template_id") or "").strip().lower()
+        template_id = (
+            requested_tpl
+            if requested_tpl in BROADCAST_TEMPLATE_MAP
+            else pick_default_template_id(language, video_type=video_type, category=articles[0].category)
+        )
+        design_settings = sanitize_design_settings(request.data.get("design_settings"))
+        if "transition_style" not in design_settings:
+            design_settings["transition_style"] = "crossfade"
+
         draft_srt = _build_draft_srt(narration_script, float(target_seconds))
         project = VideoProject.objects.create(
             workspace=workspace,
@@ -527,6 +585,8 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
             target_duration_seconds=target_seconds,
             aspect_ratio="9:16",
             fps=30,
+            template_id=template_id,
+            design_settings=design_settings,
             voice_config=voice_config,
             opening_hook=opening_hook,
             narration_script=narration_script,
@@ -606,6 +666,7 @@ router.register(r"voices", VoiceConfigurationViewSet, basename="voice-config")
 router.register(r"scenes", VideoSceneViewSet, basename="video-scene")
 router.register(r"", VideoProjectViewSet, basename="video-project")
 urlpatterns = [
+    path("templates/", VideoTemplatesView.as_view(), name="video-templates"),
     path("voice-preview/", VoicePreviewView.as_view(), name="voice-preview"),
     path("", include(router.urls)),
 ]
