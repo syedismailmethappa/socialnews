@@ -6,6 +6,7 @@ import { useAppStore, mapApiArticle, mapApiVideoProject } from '../stores/useApp
 import { extractApiError, newspilotApi } from '../services/api';
 import type { LanguageCode, NewsArticle } from '../types';
 import { formatIstTime, labelVerification } from '../utils/cn';
+import { ImageRightsPanel } from '../components/news/ImageRightsPanel';
 
 export function NewsEditorialPage() {
   const {
@@ -40,6 +41,9 @@ export function NewsEditorialPage() {
         : 'manual_required');
     const labels: Record<string, { label: string; className: string }> = {
       available: { label: 'Exact photo available', className: 'text-emerald-600 dark:text-emerald-400' },
+      authorized: { label: 'Rights approved', className: 'text-emerald-600 dark:text-emerald-400' },
+      text_only_approved: { label: 'Text-only approved', className: 'text-sky-600 dark:text-sky-400' },
+      rights_rejected: { label: 'Rights rejected', className: 'text-red-600 dark:text-red-400' },
       unresolved_publisher_url: { label: 'Publisher URL unresolved', className: 'text-amber-600 dark:text-amber-400' },
       extraction_failed: { label: 'Image extraction failed', className: 'text-red-600 dark:text-red-400' },
       rights_pending: { label: 'Image rights pending', className: 'text-amber-600 dark:text-amber-400' },
@@ -430,6 +434,12 @@ export function NewsEditorialPage() {
                   )}
                 </div>
               )}
+
+              <ImageRightsPanel
+                article={selected}
+                isDemoMode={isDemoMode}
+                onArticleUpdated={(updated) => upsertArticle(updated)}
+              />
 
               <div className="p-6 space-y-6">
                 <div className="space-y-2">

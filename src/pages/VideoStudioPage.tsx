@@ -498,6 +498,14 @@ export function VideoStudioPage() {
         articleImageStatus: Array.isArray(data.article_image_status)
           ? (data.article_image_status as VideoProject['articleImageStatus'])
           : current.articleImageStatus,
+        requiresRerender:
+          data.requires_rerender != null ? Boolean(data.requires_rerender) : current.requiresRerender,
+        rerenderReason:
+          typeof data.rerender_reason === 'string' ? data.rerender_reason : current.rerenderReason,
+        imageChangedAt:
+          typeof data.image_changed_at === 'string' ? data.image_changed_at : current.imageChangedAt,
+        textOnlyApproved:
+          data.text_only_approved != null ? Boolean(data.text_only_approved) : current.textOnlyApproved,
         activeJob: rawJob
           ? {
               id: String(rawJob.id || ''),
@@ -923,12 +931,24 @@ export function VideoStudioPage() {
   const articleImgStatus = project?.articleImageStatus || [];
   const imageDiags = project?.imageDiagnostics || [];
   const needsPhotoOrRightsApproval = useMemo(() => {
-    const missingArticle = articleImgStatus.some((item) => !item.has_image || item.diagnostic_status === 'missing' || item.diagnostic_status === 'restricted');
-    const pendingArticle = articleImgStatus.some((item) => item.rights_status === 'rights_pending' || item.diagnostic_status === 'rights_pending');
-    const pendingDiag = imageDiags.some((d) => d.rights_status === 'rights_pending');
+    const missingArticle = articleImgStatus.some(
+      (item) =>
+        !item.text_only_approved &&
+        (!item.has_image ||
+          item.diagnostic_status === 'missing' ||
+          item.diagnostic_status === 'restricted' ||
+          item.rights_status === 'rejected')
+    );
+    const pendingArticle = articleImgStatus.some(
+      (item) =>
+        !item.text_only_approved &&
+        (item.rights_status === 'rights_pending' || item.diagnostic_status === 'rights_pending')
+    );
+    const pendingDiag = imageDiags.some((d) => d.rights_status === 'rights_pending' || d.rights_status === 'rejected');
     const missingScenePhoto = scenes.some(
       (sc) =>
         sc.sourceArticleId &&
+        !sc.sourceArticleTextOnlyApproved &&
         !design.scene_image_overrides?.[sc.id] &&
         !sc.sourceArticleImageUrl &&
         !availableImages.some((img) => img.article_id === sc.sourceArticleId)
@@ -939,11 +959,20 @@ export function VideoStudioPage() {
 
   const formatImageDiagnosticBadge = (rawStatus: string, rendered?: boolean): { label: string; tone: string } => {
     const st = (rawStatus || '').toLowerCase();
+    if (st === 'text_only_approved') {
+      return { label: 'Text-only approved', tone: 'bg-sky-500/15 text-sky-600 dark:text-sky-400' };
+    }
+    if (st === 'rights_rejected' || st === 'rejected') {
+      return { label: 'Rights rejected', tone: 'bg-red-500/15 text-red-600 dark:text-red-400' };
+    }
     if (rendered || st === 'rendered' || st === 'downloaded') {
       return { label: 'Image rendered successfully', tone: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' };
     }
     if (st === 'rights_pending') {
       return { label: 'Image rights pending', tone: 'bg-amber-500/15 text-amber-600 dark:text-amber-400' };
+    }
+    if (st === 'authorized') {
+      return { label: 'Rights approved', tone: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' };
     }
     if (st === 'found' || st === 'available') {
       return { label: 'Image found', tone: 'bg-blue-500/15 text-blue-600 dark:text-blue-400' };
@@ -1146,6 +1175,33 @@ export function VideoStudioPage() {
         </div>
       ) : (
         <>
+          {(project.requiresRerender || Boolean(design.requires_rerender)) && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-800 dark:text-amber-200">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+                <div>
+                  <p className="font-semibold">Re-render required before publishing</p>
+                  <p className="text-[11px] opacity-90">
+                    {project.rerenderReason ||
+                      design.rerender_reason ||
+                      'A source article photo or approval changed after the last render. Re-render to sync the updated photo and refresh rights diagnostics.'}
+                  </p>
+                </div>
+              </div>
+              {!isDemoMode && (
+                <button
+                  type="button"
+                  disabled={!backendConnected || busy !== null || isJobActive}
+                  onClick={() => void handleQueueRender(false)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 text-white text-[11px] font-semibold hover:bg-amber-700 disabled:opacity-45"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Re-render Video</span>
+                </button>
+              )}
+            </div>
+          )}
+
           {/* Real Backend Render Progress & Status Banner */}
           <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -1611,7 +1667,7 @@ export function VideoStudioPage() {
                   <div className="flex items-center gap-2">
                     <a
                       href={project.outputMediaUrl}
-                      download={`newspilot-reel-${project.id}.mp4`}
+                      download={`ismanews-reel-${project.id}.mp4`}
                       target="_blank"
                       rel="noreferrer"
                       className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700"
@@ -1950,8 +2006,13 @@ export function VideoStudioPage() {
                               <span className={`font-mono text-[10px] px-2 py-0.5 rounded ${badge.tone}`}>
                                 {badge.label}
                               </span>
-                              {item.image_license && (
-                                <p className="w-full text-[10px] text-slate-500">Rights / License: {item.image_license}</p>
+                              {(item.image_credit || item.image_license) && (
+                                <p className="w-full text-[10px] text-slate-500">
+                                  Rights / License: {item.rights_label ? `${item.rights_label} · ` : ''}
+                                  {item.image_credit ? `Credit: ${item.image_credit} · ` : ''}
+                                  {item.image_license}
+                                  {item.image_source ? ` (${item.image_source})` : ''}
+                                </p>
                               )}
                               {item.reason && <p className="w-full text-[10px] text-slate-500">{item.reason}</p>}
                             </div>
@@ -2081,6 +2142,13 @@ export function VideoStudioPage() {
                                     scene.sourceArticleImageUrl ||
                                     (scene.sourceArticleId && availableImages.some((img) => img.article_id === scene.sourceArticleId))
                                 );
+                                if (scene.sourceArticleTextOnlyApproved) {
+                                  return (
+                                    <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium bg-sky-500/15 text-sky-600 dark:text-sky-400">
+                                      Text-only approved
+                                    </span>
+                                  );
+                                }
                                 if (scene.sourceArticleId && !hasExactPhoto) {
                                   return (
                                     <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium bg-amber-500/15 text-amber-600 dark:text-amber-400">
@@ -2089,10 +2157,24 @@ export function VideoStudioPage() {
                                     </span>
                                   );
                                 }
+                                if (scene.sourceArticleImageRights === 'rejected') {
+                                  return (
+                                    <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium bg-red-500/15 text-red-600 dark:text-red-400">
+                                      Rights rejected
+                                    </span>
+                                  );
+                                }
                                 if (scene.sourceArticleImageRights === 'rights_pending' && !design.scene_image_overrides?.[scene.id]) {
                                   return (
                                     <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium bg-amber-500/15 text-amber-600 dark:text-amber-400">
                                       Rights pending
+                                    </span>
+                                  );
+                                }
+                                if (scene.sourceArticleImageRights === 'authorized') {
+                                  return (
+                                    <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                                      Rights approved{scene.sourceArticleImageCredit ? ` · ${scene.sourceArticleImageCredit}` : ''}
                                     </span>
                                   );
                                 }

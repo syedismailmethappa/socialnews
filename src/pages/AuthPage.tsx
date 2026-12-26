@@ -90,7 +90,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
       <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-8 space-y-6">
         <div>
           <Link to="/" className="font-display font-bold text-lg text-slate-900 dark:text-white">
-            NewsPilot AI
+            IsmaNews
           </Link>
           <h1 className="font-display text-2xl font-bold mt-4 text-slate-900 dark:text-white">
             {mode === 'login' ? 'Sign in to your newsroom' : 'Create your workspace'}

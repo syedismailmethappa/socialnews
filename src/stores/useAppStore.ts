@@ -213,6 +213,33 @@ export function mapApiArticle(raw: Record<string, unknown>): NewsArticle {
     publishedAt: raw.published_at ? String(raw.published_at) : new Date().toISOString(),
     imageUrl: raw.image_url ? String(raw.image_url) : undefined,
     imageLicense: String(raw.image_license || ''),
+    imageSource: raw.image_source ? String(raw.image_source) : undefined,
+    imageCredit: raw.image_credit ? String(raw.image_credit) : undefined,
+    imageLicenseType: raw.image_license_type ? String(raw.image_license_type) : undefined,
+    imagePermissionEvidence: raw.image_permission_evidence ? String(raw.image_permission_evidence) : undefined,
+    imageRightsStatus: raw.effective_image_rights_status
+      ? (String(raw.effective_image_rights_status) as NewsArticle['imageRightsStatus'])
+      : raw.image_rights_status
+      ? (String(raw.image_rights_status) as NewsArticle['imageRightsStatus'])
+      : undefined,
+    imageRightsLabel: raw.image_rights_label ? String(raw.image_rights_label) : undefined,
+    imageRightsNote: raw.image_rights_note ? String(raw.image_rights_note) : undefined,
+    imageRightsApprovedByEmail: raw.image_rights_approved_by_email ? String(raw.image_rights_approved_by_email) : undefined,
+    imageRightsApprovedAt: raw.image_rights_approved_at ? String(raw.image_rights_approved_at) : undefined,
+    textOnlyApproved: Boolean(raw.text_only_approved),
+    textOnlyApprovedByEmail: raw.text_only_approved_by_email ? String(raw.text_only_approved_by_email) : undefined,
+    textOnlyApprovedAt: raw.text_only_approved_at ? String(raw.text_only_approved_at) : undefined,
+    textOnlyReason: raw.text_only_reason ? String(raw.text_only_reason) : undefined,
+    imageUpdatedAt: raw.image_updated_at ? String(raw.image_updated_at) : undefined,
+    imageRightsAudit: Array.isArray(raw.image_rights_audit)
+      ? (raw.image_rights_audit as Record<string, unknown>[]).map((a) => ({
+          id: String(a.id || ''),
+          action: String(a.action || ''),
+          actor_email: String(a.actor_email || ''),
+          details: a.details && typeof a.details === 'object' ? (a.details as Record<string, unknown>) : {},
+          created_at: a.created_at ? String(a.created_at) : null,
+        }))
+      : undefined,
     aggregatorUrl: raw.aggregator_url ? String(raw.aggregator_url) : undefined,
     imageStatus: raw.effective_image_status
       ? String(raw.effective_image_status)
@@ -278,10 +305,15 @@ function mapApiVideoScene(raw: Record<string, unknown>): VideoScene {
     sourceArticlePublisher: raw.source_article_publisher ? String(raw.source_article_publisher) : undefined,
     sourceArticleCategory: raw.source_article_category ? String(raw.source_article_category) : undefined,
     sourceArticleImageUrl: raw.source_article_image_url ? String(raw.source_article_image_url) : undefined,
+    sourceArticleImageSource: raw.source_article_image_source ? String(raw.source_article_image_source) : undefined,
+    sourceArticleImageCredit: raw.source_article_image_credit ? String(raw.source_article_image_credit) : undefined,
     sourceArticleImageLicense: raw.source_article_image_license ? String(raw.source_article_image_license) : undefined,
+    sourceArticleImageLicenseType: raw.source_article_image_license_type ? String(raw.source_article_image_license_type) : undefined,
     sourceArticleImageRights: raw.source_article_image_rights
       ? (String(raw.source_article_image_rights) as VideoScene['sourceArticleImageRights'])
       : undefined,
+    sourceArticleImageRightsLabel: raw.source_article_image_rights_label ? String(raw.source_article_image_rights_label) : undefined,
+    sourceArticleTextOnlyApproved: Boolean(raw.source_article_text_only_approved),
   };
 }
 
@@ -302,16 +334,42 @@ export function mapApiVideoProject(raw: Record<string, unknown>): VideoProject {
       raw.design_settings && typeof raw.design_settings === 'object'
         ? (raw.design_settings as VideoProject['designSettings'])
         : {},
+    requiresRerender: Boolean(
+      raw.requires_rerender ??
+        (raw.design_settings && typeof raw.design_settings === 'object'
+          ? (raw.design_settings as Record<string, unknown>).requires_rerender
+          : false)
+    ),
+    rerenderReason: raw.rerender_reason
+      ? String(raw.rerender_reason)
+      : raw.design_settings && typeof raw.design_settings === 'object' && (raw.design_settings as Record<string, unknown>).rerender_reason
+      ? String((raw.design_settings as Record<string, unknown>).rerender_reason)
+      : undefined,
+    imageChangedAt: raw.image_changed_at
+      ? String(raw.image_changed_at)
+      : raw.design_settings && typeof raw.design_settings === 'object' && (raw.design_settings as Record<string, unknown>).image_changed_at
+      ? String((raw.design_settings as Record<string, unknown>).image_changed_at)
+      : undefined,
+    textOnlyApproved: Boolean(
+      raw.text_only_approved ??
+        (raw.design_settings && typeof raw.design_settings === 'object'
+          ? (raw.design_settings as Record<string, unknown>).text_only_approved
+          : false)
+    ),
     availableArticleImages: Array.isArray(raw.available_article_images)
       ? (raw.available_article_images as Record<string, unknown>[]).map((img) => ({
           article_id: String(img.article_id || ''),
           url: String(img.url || ''),
           title: String(img.title || ''),
           publisher: String(img.publisher || ''),
+          image_source: img.image_source ? String(img.image_source) : undefined,
+          image_credit: img.image_credit ? String(img.image_credit) : undefined,
           license: String(img.license || ''),
+          license_type: img.license_type ? String(img.license_type) : undefined,
           rights_status: img.rights_status
-            ? (String(img.rights_status) as 'authorized' | 'rights_pending' | 'missing' | 'restricted')
+            ? (String(img.rights_status) as 'authorized' | 'rights_pending' | 'text_only_approved' | 'rejected' | 'missing' | 'restricted')
             : undefined,
+          rights_label: img.rights_label ? String(img.rights_label) : undefined,
         }))
       : [],
     articleImageStatus: Array.isArray(raw.article_image_status)
@@ -321,13 +379,18 @@ export function mapApiVideoProject(raw: Record<string, unknown>): VideoProject {
           publisher: String(item.publisher || ''),
           has_image: Boolean(item.has_image),
           image_url: String(item.image_url || ''),
+          image_source: item.image_source ? String(item.image_source) : undefined,
+          image_credit: item.image_credit ? String(item.image_credit) : undefined,
           image_license: String(item.image_license || ''),
+          image_license_type: item.image_license_type ? String(item.image_license_type) : undefined,
           rights_status: item.rights_status
-            ? (String(item.rights_status) as 'authorized' | 'rights_pending' | 'missing' | 'restricted')
+            ? (String(item.rights_status) as 'authorized' | 'rights_pending' | 'text_only_approved' | 'rejected' | 'missing' | 'restricted')
             : undefined,
-          status: (item.status as 'available' | 'missing' | 'insecure_url' | 'restricted') || 'missing',
+          rights_label: item.rights_label ? String(item.rights_label) : undefined,
+          text_only_approved: item.text_only_approved != null ? Boolean(item.text_only_approved) : undefined,
+          status: (item.status as 'available' | 'missing' | 'insecure_url' | 'restricted' | 'text_only_approved' | 'rights_rejected') || 'missing',
           diagnostic_status: item.diagnostic_status
-            ? (String(item.diagnostic_status) as 'found' | 'missing' | 'download_failed' | 'rights_pending' | 'restricted' | 'rendered')
+            ? (String(item.diagnostic_status) as 'found' | 'missing' | 'download_failed' | 'rights_pending' | 'restricted' | 'rendered' | 'text_only_approved' | 'rights_rejected')
             : undefined,
           rendered: item.rendered != null ? Boolean(item.rendered) : undefined,
           any_download_failed: item.any_download_failed != null ? Boolean(item.any_download_failed) : undefined,

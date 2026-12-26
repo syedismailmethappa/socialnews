@@ -19,6 +19,13 @@ from apps.automation.models import AutomationJob
 from apps.media.models import MediaAsset
 from apps.media.urls import _configure_cloudinary
 from apps.news.models import NewsArticle, NewsSummary
+from apps.news.rights import (
+    apply_image_change_invalidation,
+    get_article_effective_rights_status,
+    get_article_rights_label,
+    record_image_audit,
+    sync_article_to_video_projects,
+)
 from apps.workspaces.models import BrandKit
 from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, WorkspaceScopedQuerySetMixin
 from .broadcast_templates import (
@@ -58,10 +65,26 @@ def _build_article_image_status(project: VideoProject) -> list[dict]:
     for art in project.source_articles.all():
         url = (art.image_url or "").strip()
         lic = (art.image_license or "").strip()
+        art_source = (getattr(art, "image_source", "") or "").strip()
+        art_credit = (getattr(art, "image_credit", "") or "").strip()
+        art_lic_type = (getattr(art, "image_license_type", "") or "").strip()
+        art_text_only = bool(getattr(art, "text_only_approved", False))
+        eff_rights = get_article_effective_rights_status(art)
+        rights_label = get_article_rights_label(art)
         matched_diag = diag_by_article.get(str(art.id)) or (diag_by_url.get(url) if url else None)
         rendered = bool(matched_diag and (matched_diag.get("rendered") or matched_diag.get("status") in ("rendered", "downloaded")))
 
-        if not url:
+        if art_text_only and (not url or eff_rights == "text_only_approved"):
+            img_status = "text_only_approved"
+            diag_status = "text_only_approved"
+            rights_status = "text_only_approved"
+            reason = getattr(art, "text_only_reason", "") or "Text-only news coverage explicitly approved."
+        elif eff_rights == "rejected":
+            img_status = "rights_rejected"
+            diag_status = "rights_rejected"
+            rights_status = "rejected"
+            reason = "Image rights were rejected; replace the photo or approve text-only coverage."
+        elif not url:
             if is_aggregator_article_url(art.canonical_url):
                 img_status = "restricted"
                 diag_status = "restricted"
@@ -78,7 +101,7 @@ def _build_article_image_status(project: VideoProject) -> list[dict]:
             rights_status = "missing"
             reason = "Image URL is not HTTPS and is blocked by the worker for security."
         else:
-            rights_status = classify_image_rights(lic)
+            rights_status = eff_rights
             img_status = "available"
             if rendered:
                 diag_status = "rendered"
@@ -102,8 +125,13 @@ def _build_article_image_status(project: VideoProject) -> list[dict]:
             "publisher": art.publisher_name,
             "has_image": img_status == "available",
             "image_url": url if url.startswith("https://") else "",
+            "image_source": art_source,
+            "image_credit": art_credit,
             "image_license": lic,
+            "image_license_type": art_lic_type,
             "rights_status": rights_status,
+            "rights_label": rights_label,
+            "text_only_approved": art_text_only,
             "status": img_status,
             "diagnostic_status": diag_status,
             "rendered": rendered,
@@ -340,8 +368,13 @@ class VideoSceneSerializer(serializers.ModelSerializer):
     source_article_publisher = serializers.CharField(source="source_article.publisher_name", read_only=True, default="")
     source_article_category = serializers.CharField(source="source_article.category", read_only=True, default="")
     source_article_image_url = serializers.SerializerMethodField()
+    source_article_image_source = serializers.CharField(source="source_article.image_source", read_only=True, default="")
+    source_article_image_credit = serializers.CharField(source="source_article.image_credit", read_only=True, default="")
     source_article_image_license = serializers.CharField(source="source_article.image_license", read_only=True, default="")
+    source_article_image_license_type = serializers.CharField(source="source_article.image_license_type", read_only=True, default="")
     source_article_image_rights = serializers.SerializerMethodField()
+    source_article_image_rights_label = serializers.SerializerMethodField()
+    source_article_text_only_approved = serializers.BooleanField(source="source_article.text_only_approved", read_only=True, default=False)
 
     class Meta:
         model = VideoScene
@@ -356,9 +389,15 @@ class VideoSceneSerializer(serializers.ModelSerializer):
 
     def get_source_article_image_rights(self, obj: VideoScene) -> str:
         art = obj.source_article
-        if not art or not (art.image_url or "").strip():
+        if not art:
             return "missing"
-        return classify_image_rights(art.image_license or "")
+        return get_article_effective_rights_status(art)
+
+    def get_source_article_image_rights_label(self, obj: VideoScene) -> str:
+        art = obj.source_article
+        if not art:
+            return "Missing photo"
+        return get_article_rights_label(art)
 
 
 class VideoProjectSerializer(serializers.ModelSerializer):
@@ -370,6 +409,11 @@ class VideoProjectSerializer(serializers.ModelSerializer):
     available_article_images = serializers.SerializerMethodField()
     article_image_status = serializers.SerializerMethodField()
     image_diagnostics = serializers.SerializerMethodField()
+    requires_rerender = serializers.SerializerMethodField()
+    rerender_reason = serializers.SerializerMethodField()
+    image_changed_at = serializers.SerializerMethodField()
+    synced_article_images = serializers.SerializerMethodField()
+    text_only_approved = serializers.SerializerMethodField()
     active_job = serializers.SerializerMethodField()
 
     class Meta:
@@ -401,8 +445,12 @@ class VideoProjectSerializer(serializers.ModelSerializer):
                     "url": url,
                     "title": art.title[:120],
                     "publisher": art.publisher_name,
+                    "image_source": getattr(art, "image_source", "") or "",
+                    "image_credit": getattr(art, "image_credit", "") or "",
                     "license": art.image_license or "",
-                    "rights_status": classify_image_rights(art.image_license or ""),
+                    "license_type": getattr(art, "image_license_type", "") or "",
+                    "rights_status": get_article_effective_rights_status(art),
+                    "rights_label": get_article_rights_label(art),
                 })
         return items
 
@@ -413,6 +461,27 @@ class VideoProjectSerializer(serializers.ModelSerializer):
         report = obj.ffprobe_report if isinstance(obj.ffprobe_report, dict) else {}
         diags = report.get("image_diagnostics")
         return diags if isinstance(diags, list) else []
+
+    def get_requires_rerender(self, obj: VideoProject) -> bool:
+        ds = obj.design_settings if isinstance(obj.design_settings, dict) else {}
+        return bool(ds.get("requires_rerender", False))
+
+    def get_rerender_reason(self, obj: VideoProject) -> str:
+        ds = obj.design_settings if isinstance(obj.design_settings, dict) else {}
+        return str(ds.get("rerender_reason") or "")
+
+    def get_image_changed_at(self, obj: VideoProject) -> str:
+        ds = obj.design_settings if isinstance(obj.design_settings, dict) else {}
+        return str(ds.get("image_changed_at") or "")
+
+    def get_synced_article_images(self, obj: VideoProject) -> dict:
+        ds = obj.design_settings if isinstance(obj.design_settings, dict) else {}
+        val = ds.get("synced_article_images")
+        return val if isinstance(val, dict) else {}
+
+    def get_text_only_approved(self, obj: VideoProject) -> bool:
+        ds = obj.design_settings if isinstance(obj.design_settings, dict) else {}
+        return bool(ds.get("text_only_approved", False))
 
     def get_active_job(self, obj: VideoProject) -> dict | None:
         return _serialize_job(_find_latest_render_job(obj))
@@ -966,10 +1035,19 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         )
 
         merged_design = dict(project.design_settings or {})
+        has_render = bool(
+            project.output_media_id
+            or project.status == VideoProject.Status.COMPLETED
+            or (isinstance(project.ffprobe_report, dict) and project.ffprobe_report.get("image_diagnostics"))
+        )
         if target == "logo":
             merged_design["brand_logo_url"] = secure_url
         elif target == "background":
             merged_design["background_image_url"] = secure_url
+            if has_render:
+                merged_design["requires_rerender"] = True
+                merged_design["rerender_reason"] = "Background image changed. Re-render required before publishing."
+                merged_design["image_changed_at"] = timezone.now().isoformat()
         elif target == "scene" and scene is not None:
             scene.media_asset = asset
             if attribution_text and not scene.source_credit:
@@ -980,12 +1058,17 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
             overrides = dict(merged_design.get("scene_image_overrides") or {})
             overrides[str(scene.id)] = secure_url
             merged_design["scene_image_overrides"] = overrides
+            if has_render:
+                merged_design["requires_rerender"] = True
+                merged_design["rerender_reason"] = f"Scene {scene.order_index} image changed. Re-render required before publishing."
+                merged_design["image_changed_at"] = timezone.now().isoformat()
 
         project.design_settings = merged_design
         project.save(update_fields=["design_settings", "updated_at"])
 
         # Optional: persist manually uploaded photo directly to a linked workspace article
         applied_article_id = None
+        returned_rights_status = classify_image_rights(asset.license_name)
         apply_to_article = str(request.data.get("apply_to_article") or "").strip().lower() in ("1", "true", "yes")
         if apply_to_article and target != "logo":
             raw_art_id = str(request.data.get("article_id") or "").strip()
@@ -1001,12 +1084,42 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
             if target_art is None and project.source_articles.count() == 1:
                 target_art = project.source_articles.filter(workspace=project.workspace).first()
             if target_art:
-                target_art.image_url = secure_url[:600]
-                if license_name or attribution_text:
-                    combined = " — ".join(p for p in [license_name, attribution_text] if p)
-                    target_art.image_license = combined[:160]
-                target_art.save(update_fields=["image_url", "image_license", "updated_at"])
+                prev_url = (target_art.image_url or "").strip()
+                prev_rights = get_article_effective_rights_status(target_art)
+                combined_license = " — ".join(p for p in [license_name, attribution_text] if p)
+                changed_fields = apply_image_change_invalidation(
+                    target_art,
+                    new_image_url=secure_url,
+                    new_source="manual_upload",
+                    credit=attribution_text,
+                    license_label=combined_license or "Manual upload — verify editorial rights",
+                )
+                changed_fields.append("updated_at")
+                target_art.save(update_fields=changed_fields)
+                record_image_audit(
+                    workspace=project.workspace,
+                    actor=request.user,
+                    action="news_image_uploaded",
+                    article=target_art,
+                    request=request,
+                    details={
+                        "previous_image_url": prev_url,
+                        "previous_rights_status": prev_rights,
+                        "new_image_url": secure_url,
+                        "video_project_id": str(project.id),
+                        "media_asset_id": str(asset.id),
+                        "auto_approved": False,
+                    },
+                )
+                sync_article_to_video_projects(
+                    target_art,
+                    image_changed=True,
+                    clear_scene_overrides=False,
+                    reason=f"Photo uploaded for '{target_art.title[:80]}'. Re-render required before publishing.",
+                )
+                project.refresh_from_db()
                 applied_article_id = str(target_art.id)
+                returned_rights_status = "rights_pending"
 
         return Response(
             {
@@ -1017,7 +1130,7 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                 "applied_article_id": applied_article_id,
                 "license_name": asset.license_name,
                 "attribution_text": asset.attribution_text,
-                "rights_status": classify_image_rights(asset.license_name),
+                "rights_status": returned_rights_status,
                 "project": VideoProjectSerializer(project).data,
             },
             status=status.HTTP_201_CREATED,
@@ -1035,7 +1148,7 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                 results.append({
                     "article_id": str(art.id),
                     "status": "already_available",
-                    "rights_status": classify_image_rights(art.image_license or ""),
+                    "rights_status": get_article_effective_rights_status(art),
                     "image_url": existing,
                     "reason": "",
                 })
@@ -1048,15 +1161,45 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                 license_hint=(art.image_license or "").strip(),
             )
             if diag["status"] == "found" and diag["image_url"]:
-                art.image_url = diag["image_url"][:600]
-                art.image_license = diag["image_license"][:160]
-                art.save(update_fields=["image_url", "image_license", "updated_at"])
+                prev_url = existing
+                prev_rights = get_article_effective_rights_status(art)
+                origin = str(diag.get("origin") or "og_image")[:64]
+                changed_fields = apply_image_change_invalidation(
+                    art,
+                    new_image_url=diag["image_url"],
+                    new_source=origin,
+                    credit="",
+                    license_label=diag["image_license"],
+                )
+                changed_fields.append("updated_at")
+                art.save(update_fields=changed_fields)
+                record_image_audit(
+                    workspace=project.workspace,
+                    actor=request.user,
+                    action="news_image_replaced",
+                    article=art,
+                    request=request,
+                    details={
+                        "previous_image_url": prev_url,
+                        "previous_rights_status": prev_rights,
+                        "new_image_url": art.image_url,
+                        "image_source": origin,
+                        "video_project_id": str(project.id),
+                        "auto_approved": False,
+                    },
+                )
+                sync_article_to_video_projects(
+                    art,
+                    image_changed=True,
+                    clear_scene_overrides=False,
+                    reason=f"Source image refreshed for '{art.title[:80]}'. Re-render required before publishing.",
+                )
                 updated_count += 1
                 results.append({
                     "article_id": str(art.id),
                     "status": "found",
-                    "origin": diag["origin"],
-                    "rights_status": diag["rights_status"],
+                    "origin": origin,
+                    "rights_status": "rights_pending",
                     "image_url": art.image_url,
                     "image_license": art.image_license,
                     "dimensions": diag["dimensions"],
@@ -1066,10 +1209,11 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                 results.append({
                     "article_id": str(art.id),
                     "status": diag["status"],
-                    "rights_status": diag["rights_status"],
+                    "rights_status": get_article_effective_rights_status(art),
                     "image_url": "",
                     "reason": diag["reason"],
                 })
+        project.refresh_from_db()
         return Response({
             "updated_count": updated_count,
             "results": results,
@@ -1096,6 +1240,10 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
             "image_diagnostics": diags if isinstance(diags, list) else [],
             "article_image_status": _build_article_image_status(project),
             "text_only_approved": bool(ds.get("text_only_approved", False)),
+            "requires_rerender": bool(ds.get("requires_rerender", False)),
+            "rerender_reason": str(ds.get("rerender_reason") or ""),
+            "image_changed_at": str(ds.get("image_changed_at") or ""),
+            "synced_article_images": ds.get("synced_article_images") if isinstance(ds.get("synced_article_images"), dict) else {},
             "active_job": _serialize_job(latest_job),
             "updated_at": project.updated_at.isoformat() if project.updated_at else None,
         })

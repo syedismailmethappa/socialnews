@@ -494,7 +494,7 @@ export async function buildNewsGraphicCanvas(
 
   canvas.add(
     tagObject(
-      new Textbox(content.brandName || 'NewsPilot AI', {
+      new Textbox(content.brandName || 'IsmaNews', {
         left: contentRight - Math.round(contentWidth * 0.36),
         top: footerTopY + 40,
         width: Math.round(contentWidth * 0.36),
@@ -508,7 +508,7 @@ export async function buildNewsGraphicCanvas(
       true
     ),
     tagObject(
-      new Textbox('NewsPilot AI  ·  Verify original publisher attribution before publishing', {
+      new Textbox('IsmaNews  ·  Verify original publisher attribution before publishing', {
         left: contentLeft,
         top: height - 64,
         width: contentWidth,

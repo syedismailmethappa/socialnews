@@ -1532,6 +1532,7 @@ def collect_news_for_source(source: NewsSource, max_age_hours: int = 36) -> dict
         ]
         rss_image_url = ""
         rss_image_license = ""
+        rss_image_source = ""
         img_status_val = "manual_required"
         img_error_val = ""
         if og_fetches_remaining > 0:
@@ -1553,6 +1554,7 @@ def collect_news_for_source(source: NewsSource, max_age_hours: int = 36) -> dict
                 pub_status = img_diag.get("publisher_url_status") or pub_status
             rss_image_url = img_diag["image_url"] if img_diag["status"] == "found" else ""
             rss_image_license = img_diag["image_license"] if img_diag["status"] == "found" else ""
+            rss_image_source = str(img_diag.get("origin") or "og_image")[:64] if rss_image_url else ""
             img_status_val = compute_article_image_status(
                 article_url=resolved_canonical_url,
                 image_url=rss_image_url,
@@ -1563,6 +1565,7 @@ def collect_news_for_source(source: NewsSource, max_age_hours: int = 36) -> dict
             img_error_val = "" if rss_image_url else str(img_diag.get("reason") or "")[:300]
         else:
             rss_image_url, rss_image_license = _extract_rss_image_url(entry, source.name, base_url=resolved_canonical_url)
+            rss_image_source = "rss" if rss_image_url else ""
             img_status_val = compute_article_image_status(
                 article_url=resolved_canonical_url,
                 image_url=rss_image_url,
@@ -1592,7 +1595,9 @@ def collect_news_for_source(source: NewsSource, max_age_hours: int = 36) -> dict
             region=classification["region"],
             language=source.language,
             image_url=rss_image_url,
+            image_source=rss_image_source,
             image_license=rss_image_license,
+            image_rights_status="rights_pending" if rss_image_url else "missing",
             image_status=img_status_val,
             image_error=img_error_val,
             published_at=published_at,

@@ -19,6 +19,7 @@ from apps.instagram.client import (
     sanitize_meta_error,
 )
 from apps.instagram.models import InstagramAccount
+from apps.news.rights import get_article_effective_rights_status, get_article_rights_label
 from apps.workspaces.models import WorkspaceMember
 from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, WorkspaceScopedQuerySetMixin
 from .models import ContentDraft, PublishedPost, ScheduledPost
@@ -77,6 +78,10 @@ def _serialize_article_items(draft: ContentDraft) -> list[dict]:
                 "category": article.category,
                 "verification_status": article.verification_status,
                 "is_sensitive": bool(article.is_sensitive),
+                "image_rights_status": get_article_effective_rights_status(article),
+                "image_rights_label": get_article_rights_label(article),
+                "image_credit": getattr(article, "image_credit", "") or "",
+                "text_only_approved": bool(getattr(article, "text_only_approved", False)),
             }
         )
     return items

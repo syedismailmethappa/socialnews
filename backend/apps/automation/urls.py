@@ -28,6 +28,11 @@ from apps.instagram.client import (
 from apps.instagram.models import InstagramAccount
 from apps.media.models import MediaAsset
 from apps.news.models import DailyNewsSelection, NewsArticle, NewsSummary
+from apps.news.rights import (
+    check_article_rights_for_publishing,
+    clear_video_rerender_flag,
+    get_article_effective_rights_status,
+)
 from apps.publishing.models import ContentDraft, ScheduledPost
 from apps.publishing.scheduler import (
     format_ist,
@@ -413,7 +418,7 @@ class WorkerJobContextView(APIView):
         for art in articles:
             s = summaries.get(art.id)
             art_img_url = (art.image_url or "").strip()
-            art_rights = classify_image_rights(art.image_license or "") if art_img_url else "missing"
+            art_rights = get_article_effective_rights_status(art)
             articles_data.append(
                 {
                     "id": str(art.id),
@@ -429,9 +434,13 @@ class WorkerJobContextView(APIView):
                     "canonical_url": art.canonical_url,
                     "aggregator_url": getattr(art, "aggregator_url", "") or "",
                     "image_url": art_img_url,
+                    "image_source": getattr(art, "image_source", "") or "",
+                    "image_credit": getattr(art, "image_credit", "") or "",
                     "image_license": art.image_license,
+                    "image_license_type": getattr(art, "image_license_type", "") or "",
                     "image_rights_status": art_rights,
                     "image_status": getattr(art, "image_status", "") or "",
+                    "text_only_approved": bool(getattr(art, "text_only_approved", False)),
                     "verification_status": art.verification_status,
                     "is_sensitive": art.is_sensitive,
                 }
@@ -497,7 +506,7 @@ class WorkerJobContextView(APIView):
                     sc_img = sc_art_img
                     sc_origin = "article_image"
                     sc_lic = (sc_article.image_license or "") if sc_article else ""
-                    sc_rights = classify_image_rights(sc_lic)
+                    sc_rights = get_article_effective_rights_status(sc_article) if sc_article else "missing"
                 elif sc_article is None and default_bg_url:
                     sc_img = default_bg_url
                     sc_origin = "background_default"
@@ -539,7 +548,11 @@ class WorkerJobContextView(APIView):
                         "image_url": sc_img,
                         "image_origin": sc_origin,
                         "image_license": sc_lic,
+                        "image_source": (getattr(sc_article, "image_source", "") or "") if sc_article else "",
+                        "image_credit": (getattr(sc_article, "image_credit", "") or "") if sc_article else "",
+                        "image_license_type": (getattr(sc_article, "image_license_type", "") or "") if sc_article else "",
                         "image_rights_status": sc_rights,
+                        "text_only_approved": bool(getattr(sc_article, "text_only_approved", False)) if sc_article else False,
                         "article_image_url": sc_art_img,
                         "article_url": (sc_article.canonical_url if sc_article else ""),
                         "article_publisher": (sc_article.publisher_name if sc_article else ""),
@@ -668,11 +681,16 @@ class WorkerCreateDraftView(APIView):
             missing_scene_count = sum(
                 1 for d in diags if isinstance(d, dict) and not (d.get("rendered") or d.get("status") in ("rendered", "downloaded"))
             )
+            article_rights_errors = []
+            for a in articles:
+                ok_rights, err_rights = check_article_rights_for_publishing(a)
+                if not ok_rights:
+                    article_rights_errors.append(err_rights)
             pending_rights = any(
                 isinstance(d, dict) and d.get("rights_status") == "rights_pending"
                 for d in diags
             ) or any(
-                bool((a.image_url or "").strip()) and classify_image_rights(a.image_license or "") == "rights_pending"
+                bool((a.image_url or "").strip()) and get_article_effective_rights_status(a) in {"rights_pending", "rejected"}
                 for a in articles
             )
             if diags and rendered_count == 0:
@@ -685,17 +703,14 @@ class WorkerCreateDraftView(APIView):
                     f"Automatic publishing blocked: {missing_scene_count} scene(s) are missing their exact article photo. "
                     "Upload licensed photos or explicitly enable text-only approval in Video Studio."
                 )
-            elif not diags and articles and not all((a.image_url or "").strip() for a in articles):
-                auto_publish_blocked_reason = (
-                    "Automatic publishing blocked: one or more linked news articles are missing photographs. "
-                    "Upload a licensed photo or explicitly enable text-only approval in Video Studio."
-                )
+            elif not diags and article_rights_errors:
+                auto_publish_blocked_reason = f"Automatic publishing blocked: {article_rights_errors[0]}"
             elif pending_rights:
                 auto_publish_blocked_reason = (
-                    "Automatic publishing blocked: one or more images have pending/unverified licensing rights. "
-                    "Verify license attribution in Video Studio before auto-publishing."
+                    "Automatic publishing blocked: one or more images have pending or rejected licensing rights. "
+                    "Verify license attribution and record permission before auto-publishing."
                 )
-            elif any(
+            elif article_rights_errors and any(
                 (getattr(a, "image_status", "") or "") in {
                     "unresolved_publisher_url",
                     "extraction_failed",
@@ -749,6 +764,9 @@ class WorkerCreateDraftView(APIView):
             if request.data.get("ffprobe_report"):
                 update_fields["ffprobe_report"] = request.data["ffprobe_report"]
             VideoProject.objects.filter(id=vp_uuid, workspace=ws).update(**update_fields)
+            if vp_for_links:
+                vp_for_links.refresh_from_db()
+                clear_video_rerender_flag(vp_for_links)
 
         scheduled_id = None
         if auto_eligible:

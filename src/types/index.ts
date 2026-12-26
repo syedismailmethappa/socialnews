@@ -111,6 +111,27 @@ export interface NewsArticle {
   publishedAt: string;
   imageUrl?: string;
   imageLicense: string;
+  imageSource?: string;
+  imageCredit?: string;
+  imageLicenseType?: string;
+  imagePermissionEvidence?: string;
+  imageRightsStatus?: 'authorized' | 'rights_pending' | 'text_only_approved' | 'rejected' | 'missing';
+  imageRightsLabel?: string;
+  imageRightsNote?: string;
+  imageRightsApprovedByEmail?: string;
+  imageRightsApprovedAt?: string;
+  textOnlyApproved?: boolean;
+  textOnlyApprovedByEmail?: string;
+  textOnlyApprovedAt?: string;
+  textOnlyReason?: string;
+  imageUpdatedAt?: string;
+  imageRightsAudit?: Array<{
+    id: string;
+    action: string;
+    actor_email: string;
+    details: Record<string, unknown>;
+    created_at: string | null;
+  }>;
   aggregatorUrl?: string;
   imageStatus?: string;
   imageStatusLabel?: string;
@@ -167,8 +188,13 @@ export interface VideoScene {
   sourceArticlePublisher?: string;
   sourceArticleCategory?: string;
   sourceArticleImageUrl?: string;
+  sourceArticleImageSource?: string;
+  sourceArticleImageCredit?: string;
   sourceArticleImageLicense?: string;
-  sourceArticleImageRights?: 'authorized' | 'rights_pending' | 'missing' | 'restricted';
+  sourceArticleImageLicenseType?: string;
+  sourceArticleImageRights?: 'authorized' | 'rights_pending' | 'text_only_approved' | 'rejected' | 'missing' | 'restricted';
+  sourceArticleImageRightsLabel?: string;
+  sourceArticleTextOnlyApproved?: boolean;
 }
 
 export interface VideoJobInfo {
@@ -228,6 +254,9 @@ export interface VideoDesignSettings {
   include_closing_card?: boolean;
   closing_cta_text?: string;
   text_only_approved?: boolean;
+  requires_rerender?: boolean;
+  rerender_reason?: string;
+  image_changed_at?: string;
   scene_image_overrides?: Record<string, string>;
 }
 
@@ -236,8 +265,12 @@ export interface ArticleImageOption {
   url: string;
   title: string;
   publisher: string;
+  image_source?: string;
+  image_credit?: string;
   license: string;
-  rights_status?: 'authorized' | 'rights_pending' | 'missing' | 'restricted';
+  license_type?: string;
+  rights_status?: 'authorized' | 'rights_pending' | 'text_only_approved' | 'rejected' | 'missing' | 'restricted';
+  rights_label?: string;
 }
 
 export interface ArticleImageStatus {
@@ -246,10 +279,15 @@ export interface ArticleImageStatus {
   publisher: string;
   has_image: boolean;
   image_url: string;
+  image_source?: string;
+  image_credit?: string;
   image_license: string;
-  rights_status?: 'authorized' | 'rights_pending' | 'missing' | 'restricted';
-  status: 'available' | 'missing' | 'insecure_url' | 'restricted';
-  diagnostic_status?: 'found' | 'missing' | 'download_failed' | 'rights_pending' | 'restricted' | 'rendered';
+  image_license_type?: string;
+  rights_status?: 'authorized' | 'rights_pending' | 'text_only_approved' | 'rejected' | 'missing' | 'restricted';
+  rights_label?: string;
+  text_only_approved?: boolean;
+  status: 'available' | 'missing' | 'insecure_url' | 'restricted' | 'text_only_approved' | 'rights_rejected';
+  diagnostic_status?: 'found' | 'missing' | 'download_failed' | 'rights_pending' | 'restricted' | 'rendered' | 'text_only_approved' | 'rights_rejected';
   rendered?: boolean;
   any_download_failed?: boolean;
   reason: string;
@@ -264,7 +302,7 @@ export interface VideoImageDiagnostic {
   status: string;
   rendered?: boolean;
   downloaded?: boolean;
-  rights_status?: 'authorized' | 'rights_pending' | 'missing' | 'restricted';
+  rights_status?: 'authorized' | 'rights_pending' | 'text_only_approved' | 'rejected' | 'missing' | 'restricted';
   reason: string;
   photo_credit: string;
   file_bytes: number;
@@ -282,6 +320,10 @@ export interface VideoProject {
   fps?: number;
   templateId?: string;
   designSettings?: VideoDesignSettings;
+  requiresRerender?: boolean;
+  rerenderReason?: string;
+  imageChangedAt?: string;
+  textOnlyApproved?: boolean;
   availableArticleImages?: ArticleImageOption[];
   articleImageStatus?: ArticleImageStatus[];
   imageDiagnostics?: VideoImageDiagnostic[];

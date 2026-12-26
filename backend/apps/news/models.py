@@ -19,6 +19,13 @@ class NewsArticle(UUIDTimeStampedModel):
         REJECTED = "rejected", "Rejected"
         FLAGGED = "flagged", "Flagged"
 
+    class ImageRightsStatus(models.TextChoices):
+        MISSING = "missing", "Missing photo"
+        RIGHTS_PENDING = "rights_pending", "Rights pending review"
+        APPROVED = "approved", "Rights approved"
+        TEXT_ONLY_APPROVED = "text_only_approved", "Text-only approved"
+        REJECTED = "rejected", "Rights rejected"
+
     workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE, related_name="articles")
     primary_source = models.ForeignKey(NewsSource, on_delete=models.SET_NULL, null=True, related_name="articles")
     title = models.CharField(max_length=320)
@@ -32,6 +39,36 @@ class NewsArticle(UUIDTimeStampedModel):
     published_at = models.DateTimeField(db_index=True)
     image_url = models.URLField(max_length=600, blank=True)
     image_license = models.CharField(max_length=160, blank=True)
+    image_source = models.CharField(max_length=64, blank=True)
+    image_credit = models.CharField(max_length=180, blank=True)
+    image_license_type = models.CharField(max_length=64, blank=True)
+    image_permission_evidence = models.TextField(blank=True)
+    image_rights_status = models.CharField(
+        max_length=24,
+        choices=ImageRightsStatus.choices,
+        blank=True,
+        db_index=True,
+    )
+    image_rights_note = models.TextField(blank=True)
+    image_rights_approved_by = models.ForeignKey(
+        "accounts.User",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="approved_article_image_rights",
+    )
+    image_rights_approved_at = models.DateTimeField(null=True, blank=True)
+    text_only_approved = models.BooleanField(default=False)
+    text_only_approved_by = models.ForeignKey(
+        "accounts.User",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="approved_text_only_articles",
+    )
+    text_only_approved_at = models.DateTimeField(null=True, blank=True)
+    text_only_reason = models.TextField(blank=True)
+    image_updated_at = models.DateTimeField(null=True, blank=True)
     aggregator_url = models.URLField(max_length=600, blank=True)
     image_status = models.CharField(max_length=32, blank=True, db_index=True)
     image_error = models.CharField(max_length=300, blank=True)

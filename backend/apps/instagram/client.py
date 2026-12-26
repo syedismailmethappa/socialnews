@@ -25,6 +25,7 @@ from django.utils import timezone
 from apps.ai_agents.services import classify_image_rights
 from apps.core.security import validate_external_url
 from apps.instagram.models import InstagramAccount
+from apps.news.rights import check_article_rights_for_publishing, get_article_effective_rights_status
 from apps.publishing.models import ContentDraft, PublishedPost, PublishingAttempt, ScheduledPost
 from apps.videos.models import VideoProject
 from apps.workspaces.models import Workspace
@@ -104,6 +105,12 @@ def _validate_media_and_image_rights(
     )
     vp_ds = linked_vp.design_settings if (linked_vp and isinstance(linked_vp.design_settings, dict)) else {}
     text_only_approved = bool(vp_ds.get("text_only_approved", False))
+    if linked_vp and bool(vp_ds.get("requires_rerender", False)):
+        rerender_msg = str(vp_ds.get("rerender_reason") or "").strip()
+        issues.append(
+            rerender_msg
+            or "Video source image changed since the last render. Re-render this video in Video Studio before publishing."
+        )
     vp_rendered_photo = False
     if linked_vp and not text_only_approved:
         report = linked_vp.ffprobe_report if isinstance(linked_vp.ffprobe_report, dict) else {}
@@ -132,13 +139,16 @@ def _validate_media_and_image_rights(
     articles = list(draft.articles.all())
     if articles and not text_only_approved:
         for art in articles:
-            art_img = str(art.image_url or "").strip()
-            if not art_img.startswith("https://") and not vp_rendered_photo:
+            rights_ok, rights_err = check_article_rights_for_publishing(art)
+            if not rights_ok:
+                art_eff = get_article_effective_rights_status(art)
+                # Legacy fallback only for missing URL when the rendered video contains verified photo frames
+                if art_eff != "missing" or not vp_rendered_photo:
+                    issues.append(rights_err)
+            elif not str(art.image_url or "").strip() and not bool(getattr(art, "text_only_approved", False)) and not vp_rendered_photo:
                 issues.append(
                     f"Required news image is missing for article '{art.title[:60]}'; upload a licensed photo or enable text-only approval."
                 )
-            elif art_img and classify_image_rights(art.image_license or "") == "rights_pending":
-                issues.append(f"Image rights are unresolved for article '{art.title[:60]}'.")
 
     # Sensitive/unverified articles remain blocked unless explicitly approved by an editor
     for article in articles:

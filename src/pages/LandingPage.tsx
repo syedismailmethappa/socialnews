@@ -34,7 +34,7 @@ const WORKFLOW_STEPS = [
 
 const FAQS = [
   {
-    q: 'Does NewsPilot AI require paid Redis, Celery, or OpenAI subscriptions?',
+    q: 'Does IsmaNews require paid Redis, Celery, or OpenAI subscriptions?',
     a: 'No. The architecture uses Django 5.2 LTS, Neon PostgreSQL job locking, GitHub Actions free-tier cron/video workers, Cloudinary media storage, and Google Gemini.',
   },
   {
@@ -72,7 +72,7 @@ export function LandingPage() {
       <header className="sticky top-0 z-40 border-b border-slate-200 dark:border-[#1F2A40] bg-white/85 dark:bg-[#090D16]/85 backdrop-blur-md">
         <div className="max-w-7xl mx-auto h-16 px-6 flex items-center justify-between gap-8">
           <Link to="/" className="font-display text-lg font-bold tracking-tight whitespace-nowrap shrink-0">
-            NewsPilot AI
+            IsmaNews
           </Link>
 
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-300">
@@ -475,7 +475,7 @@ export function LandingPage() {
       {/* Quiet Footer */}
       <footer className="border-t border-slate-200 dark:border-[#1F2A40] py-10">
         <div className="max-w-7xl mx-auto px-6 flex flex-wrap items-center justify-between gap-6 text-xs text-slate-500">
-          <span>NewsPilot AI · Autonomous Newsroom Platform</span>
+          <span>IsmaNews · Autonomous Newsroom Platform</span>
           <div className="flex flex-wrap items-center gap-6">
             <Link to="/privacy" className="hover:text-slate-900 dark:hover:text-white">Privacy Policy</Link>
             <Link to="/terms" className="hover:text-slate-900 dark:hover:text-white">Terms of Service</Link>

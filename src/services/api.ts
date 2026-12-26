@@ -281,6 +281,29 @@ export const newspilotApi = {
     reject: (id: string) => apiClient.post(`/news/${id}/reject/`),
     retryImage: (id: string, payload?: { original_url?: string; force?: boolean }) =>
       apiClient.post(`/news/${id}/retry-image/`, payload || {}),
+    uploadPhoto: (id: string, formData: FormData) =>
+      apiClient.post(`/news/${id}/upload-photo/`, formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+      }),
+    replaceImage: (id: string, payload: { image_url: string; image_source?: string; credit?: string; note?: string }) =>
+      apiClient.post(`/news/${id}/replace-image/`, payload),
+    approveImageRights: (
+      id: string,
+      payload: {
+        decision: 'approve' | 'reject';
+        license_type?: string;
+        attribution?: string;
+        credit?: string;
+        permission_evidence?: string;
+        note?: string;
+        confirmed?: boolean;
+      }
+    ) => apiClient.post(`/news/${id}/approve-image-rights/`, payload),
+    approveTextOnly: (
+      id: string,
+      payload: { enabled?: boolean; reason?: string; confirmed?: boolean }
+    ) => apiClient.post(`/news/${id}/approve-text-only/`, payload),
+    imageRightsAudit: (id: string) => apiClient.get(`/news/${id}/image-rights-audit/`),
   },
   templates: {
     list: () => apiClient.get('/templates/'),

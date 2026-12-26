@@ -326,7 +326,7 @@ export const DEMO_ARTICLES: NewsArticle[] = [
         headline: 'Sensitive: Municipal polling allegation under review',
         summary:
           'Automated publishing blocked pending human editorial verification and multi-source confirmation of the official compliance statement.',
-        keyFacts: ['Flagged automatically under NewsPilot election-integrity rule.'],
+        keyFacts: ['Flagged automatically under IsmaNews election-integrity rule.'],
         caption: '',
         hashtags: [],
       },

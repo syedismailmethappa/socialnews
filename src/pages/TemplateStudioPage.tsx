@@ -104,7 +104,7 @@ function buildContentFromArticle(
       kicker: getHonestKicker(article),
       date: formatIstDateOnly(article.publishedAt),
       source: article.publisher || 'Source',
-      brandName: brandName || 'NewsPilot AI',
+      brandName: brandName || 'IsmaNews',
       logoUrl: logoUrl || '',
     },
     warning,
@@ -153,7 +153,7 @@ export function TemplateStudioPage() {
   const [summaryText, setSummaryText] = useState(queryArticleId ? '' : activeTemplate.summarySample);
   const [dateText, setDateText] = useState(formatIstDateOnly());
   const [sourceText, setSourceText] = useState(brandKit.brandName || 'Verified Source');
-  const [brandNameText, setBrandNameText] = useState(brandKit.brandName || 'NewsPilot AI');
+  const [brandNameText, setBrandNameText] = useState(brandKit.brandName || 'IsmaNews');
   const [logoUrl, setLogoUrl] = useState(brandKit.logoUrl || '');
   const [accentColor, setAccentColor] = useState(activeTemplate.accentColor);
   const [secondaryColor, setSecondaryColor] = useState(activeTemplate.secondaryColor || activeTemplate.accentColor);
@@ -286,7 +286,7 @@ export function TemplateStudioPage() {
       const populated = buildContentFromArticle(
         art,
         targetLang,
-        brandKit.brandName || 'NewsPilot AI',
+        brandKit.brandName || 'IsmaNews',
         brandKit.logoUrl || ''
       );
       setHeadlineText(populated.content.headline);
@@ -356,7 +356,7 @@ export function TemplateStudioPage() {
     const populated = buildContentFromArticle(
       loadedArticle,
       language,
-      brandKit.brandName || brandNameText || 'NewsPilot AI',
+      brandKit.brandName || brandNameText || 'IsmaNews',
       brandKit.logoUrl || logoUrl || ''
     );
     setHeadlineText(populated.content.headline);
@@ -445,7 +445,7 @@ export function TemplateStudioPage() {
       kicker: kickerText,
       date: dateText,
       source: sourceText,
-      brandName: brandNameText || brandKit.brandName || 'NewsPilot AI',
+      brandName: brandNameText || brandKit.brandName || 'IsmaNews',
       logoUrl: logoUrl || brandKit.logoUrl || '',
     };
     const style: StudioStyleState = {
@@ -639,7 +639,7 @@ export function TemplateStudioPage() {
     setSecondaryColor(brandKit.secondaryColor || '#151E30');
     setTextColor(isLightHex(brandKit.backgroundColor || '#0F1624') ? '#0F172A' : '#F8FAFC');
     setMutedColor(isLightHex(brandKit.backgroundColor || '#0F1624') ? '#475569' : '#94A3B8');
-    setBrandNameText(brandKit.brandName || 'NewsPilot AI');
+    setBrandNameText(brandKit.brandName || 'IsmaNews');
     setLogoUrl(brandKit.logoUrl || '');
     toast.success('Applied workspace Brand Kit styling.');
   };
@@ -665,7 +665,7 @@ export function TemplateStudioPage() {
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-|-$/g, '')
       .slice(0, 48);
-    a.download = `${slug || 'newspilot-graphic'}-${logicalDims.width}x${logicalDims.height}.png`;
+    a.download = `${slug || 'ismanews-graphic'}-${logicalDims.width}x${logicalDims.height}.png`;
     a.click();
     toast.success(`Downloaded exact ${logicalDims.width}×${logicalDims.height} PNG.`);
   };
@@ -1451,7 +1451,7 @@ export function TemplateStudioPage() {
             <div className="px-4 py-3 border-t border-slate-200 dark:border-[#1F2A40] flex justify-end gap-2">
               <a
                 href={serverPreview.url}
-                download={`newspilot-server-${serverPreview.width}x${serverPreview.height}.png`}
+                download={`ismanews-server-${serverPreview.width}x${serverPreview.height}.png`}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold hover:bg-[#2563EB]"
               >
                 <Download className="w-3.5 h-3.5" />

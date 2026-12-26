@@ -6,7 +6,7 @@ const CONTENT = {
   privacy: {
     title: 'Privacy Policy',
     body: [
-      'NewsPilot AI processes only the account, workspace, news source, and Meta OAuth token data required to operate editorial automation and publishing workflows.',
+      'IsmaNews processes only the account, workspace, news source, and Meta OAuth token data required to operate editorial automation and publishing workflows.',
       'Access tokens issued by Meta are encrypted at rest with Fernet symmetric encryption using your server-side FIELD_ENCRYPTION_KEY and are never exposed in frontend bundles.',
       'Fetched RSS articles and excerpts are treated as untrusted external data and isolated per workspace. We never sell workspace data to third parties.',
     ],
@@ -15,7 +15,7 @@ const CONTENT = {
     title: 'Terms of Service',
     body: [
       'Workspace owners are responsible for reviewing editorial compliance, publisher licensing, copyright terms, and Meta Platform Policy eligibility prior to publishing.',
-      'NewsPilot AI must only be used with official Meta Graph API endpoints and verified news sources. Unofficial automation, scraping, or disinformation publishing is prohibited.',
+      'IsmaNews must only be used with official Meta Graph API endpoints and verified news sources. Unofficial automation, scraping, or disinformation publishing is prohibited.',
       'Free-tier deployments on Render, Neon, Cloudinary, and GitHub Actions are subject to provider rate limits and potential scheduling delays.',
     ],
   },
@@ -35,7 +35,7 @@ export function LegalPage({ type }: { type: 'privacy' | 'terms' | 'deletion' | '
   return (
     <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#090D16] text-slate-900 dark:text-slate-100">
       <header className="border-b border-slate-200 dark:border-[#1F2A40] h-16 px-6 flex items-center justify-between max-w-5xl mx-auto">
-        <Link to="/" className="font-display font-bold">NewsPilot AI</Link>
+        <Link to="/" className="font-display font-bold">IsmaNews</Link>
         <Link to="/app" className="text-sm font-medium text-[#3B82F6] hover:underline">Open Newsroom</Link>
       </header>
       <main className="max-w-3xl mx-auto px-6 py-16 space-y-6">
