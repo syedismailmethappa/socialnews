@@ -801,7 +801,13 @@ export function VideoStudioPage() {
       const formData = new FormData();
       formData.append('file', file);
       formData.append('target', target);
-      if (target === 'scene' && sceneId) formData.append('scene_id', sceneId);
+      if (target === 'scene' && sceneId) {
+        formData.append('scene_id', sceneId);
+        const targetScene = scenes.find((s) => s.id === sceneId);
+        if (targetScene?.sourceArticleId) {
+          formData.append('article_id', targetScene.sourceArticleId);
+        }
+      }
       formData.append('license_name', uploadLicense.trim());
       formData.append('attribution_text', uploadCredit.trim());
       const resp = await newspilotApi.videos.uploadImage(project.id, formData);
@@ -890,20 +896,27 @@ export function VideoStudioPage() {
   const effCtaText = design.closing_cta_text || DEFAULT_CLOSING_CTA[language];
   const effHighlight = design.subtitle_highlight_enabled ?? true;
   const availableImages = project?.availableArticleImages || [];
-  const linkedArticleCategory = useMemo(() => {
-    const firstId = project?.sourceArticleIds?.[0];
-    return articles.find((a) => a.id === firstId)?.category || project?.videoType || 'news';
-  }, [articles, project?.sourceArticleIds, project?.videoType]);
-  const effBadgeLabel = localizeCategoryBadge(linkedArticleCategory, language, templateId);
   const activeScene = scenes[activeSceneIndex] ?? scenes[0];
-  const activeImgOption = availableImages[activeSceneIndex % Math.max(1, availableImages.length)];
+  const linkedArticleCategory = useMemo(() => {
+    if (activeScene?.sourceArticleCategory) return activeScene.sourceArticleCategory;
+    const firstId = activeScene?.sourceArticleId || project?.sourceArticleIds?.[0];
+    return articles.find((a) => a.id === firstId)?.category || project?.videoType || 'news';
+  }, [activeScene?.sourceArticleCategory, activeScene?.sourceArticleId, articles, project?.sourceArticleIds, project?.videoType]);
+  const effBadgeLabel = localizeCategoryBadge(linkedArticleCategory, language, templateId);
+  const activeImgOption = activeScene?.sourceArticleId
+    ? availableImages.find((img) => img.article_id === activeScene.sourceArticleId)
+    : availableImages.length === 1
+      ? availableImages[0]
+      : undefined;
   const sceneImageUrl =
     (activeScene && design.scene_image_overrides?.[activeScene.id]) ||
+    activeScene?.sourceArticleImageUrl ||
     activeImgOption?.url ||
-    design.background_image_url ||
+    (!activeScene?.sourceArticleId && availableImages.length === 0 ? design.background_image_url : '') ||
     '';
   const activePhotoCredit =
     (activeScene && design.scene_image_overrides?.[activeScene.id] && uploadCredit) ||
+    activeScene?.sourceArticlePublisher ||
     activeImgOption?.publisher ||
     activeScene?.sourceCredit ||
     '';
@@ -913,9 +926,16 @@ export function VideoStudioPage() {
     const missingArticle = articleImgStatus.some((item) => !item.has_image || item.diagnostic_status === 'missing' || item.diagnostic_status === 'restricted');
     const pendingArticle = articleImgStatus.some((item) => item.rights_status === 'rights_pending' || item.diagnostic_status === 'rights_pending');
     const pendingDiag = imageDiags.some((d) => d.rights_status === 'rights_pending');
-    const noneRendered = imageDiags.length > 0 && !imageDiags.some((d) => d.rendered || d.status === 'rendered' || d.status === 'downloaded');
-    return missingArticle || pendingArticle || pendingDiag || noneRendered;
-  }, [articleImgStatus, imageDiags]);
+    const missingScenePhoto = scenes.some(
+      (sc) =>
+        sc.sourceArticleId &&
+        !design.scene_image_overrides?.[sc.id] &&
+        !sc.sourceArticleImageUrl &&
+        !availableImages.some((img) => img.article_id === sc.sourceArticleId)
+    );
+    const anyFailedDiag = imageDiags.some((d) => !d.rendered && d.status !== 'downloaded' && d.status !== 'rendered');
+    return missingArticle || pendingArticle || pendingDiag || missingScenePhoto || anyFailedDiag;
+  }, [articleImgStatus, availableImages, design.scene_image_overrides, imageDiags, scenes]);
 
   const formatImageDiagnosticBadge = (rawStatus: string, rendered?: boolean): { label: string; tone: string } => {
     const st = (rawStatus || '').toLowerCase();
@@ -1454,6 +1474,14 @@ export function VideoStudioPage() {
                               return <Newspaper className="w-10 h-10 text-slate-200" strokeWidth={1.6} />;
                             })()}
                           </div>
+                          {activeScene?.sourceArticleId && (
+                            <div className="absolute bottom-1.5 inset-x-2 flex justify-center">
+                              <span className="inline-flex items-center gap-1 rounded bg-amber-500/20 border border-amber-400/40 px-1.5 py-0.5 text-[6.5px] font-semibold text-amber-200">
+                                <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                                Missing article photo
+                              </span>
+                            </div>
+                          )}
                         </div>
                       )}
                       {sceneImageUrl && activePhotoCredit && (
@@ -1862,7 +1890,7 @@ export function VideoStudioPage() {
                           const selectedBg = design.background_image_url === img.url;
                           return (
                             <button
-                              key={img.url}
+                              key={`${img.article_id}-${img.url}`}
                               onClick={() => updateDesign({ background_image_url: selectedBg ? '' : img.url })}
                               className={`relative rounded-lg overflow-hidden border h-20 ${selectedBg ? 'border-[#3B82F6] ring-2 ring-[#3B82F6]/30' : 'border-slate-200 dark:border-[#1F2A40]'}`}
                             >
@@ -2045,8 +2073,31 @@ export function VideoStudioPage() {
                           }`}
                         >
                           <div className="flex flex-wrap items-center justify-between gap-3">
-                            <span className="text-xs font-semibold">
-                              Scene {scene.order} {idx === 0 ? '· Opening Hook' : ''}
+                            <span className="text-xs font-semibold inline-flex flex-wrap items-center gap-1.5">
+                              <span>Scene {scene.order} {idx === 0 ? '· Opening Hook' : ''}</span>
+                              {(() => {
+                                const hasExactPhoto = Boolean(
+                                  design.scene_image_overrides?.[scene.id] ||
+                                    scene.sourceArticleImageUrl ||
+                                    (scene.sourceArticleId && availableImages.some((img) => img.article_id === scene.sourceArticleId))
+                                );
+                                if (scene.sourceArticleId && !hasExactPhoto) {
+                                  return (
+                                    <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium bg-amber-500/15 text-amber-600 dark:text-amber-400">
+                                      <AlertTriangle className="w-2.5 h-2.5" />
+                                      Missing exact article photo
+                                    </span>
+                                  );
+                                }
+                                if (scene.sourceArticleImageRights === 'rights_pending' && !design.scene_image_overrides?.[scene.id]) {
+                                  return (
+                                    <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium bg-amber-500/15 text-amber-600 dark:text-amber-400">
+                                      Rights pending
+                                    </span>
+                                  );
+                                }
+                                return null;
+                              })()}
                             </span>
                             <div className="flex items-center gap-2 text-[11px]">
                               <label className="text-slate-500">Duration (s)</label>

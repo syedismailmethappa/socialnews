@@ -265,6 +265,15 @@ function mapApiVideoScene(raw: Record<string, unknown>): VideoScene {
     durationSeconds: Number(raw.duration_seconds || 5),
     transition: (raw.transition as VideoScene['transition']) || 'crossfade',
     sourceCredit: String(raw.source_credit || ''),
+    sourceArticleId: raw.source_article_id ? String(raw.source_article_id) : undefined,
+    sourceArticleTitle: raw.source_article_title ? String(raw.source_article_title) : undefined,
+    sourceArticlePublisher: raw.source_article_publisher ? String(raw.source_article_publisher) : undefined,
+    sourceArticleCategory: raw.source_article_category ? String(raw.source_article_category) : undefined,
+    sourceArticleImageUrl: raw.source_article_image_url ? String(raw.source_article_image_url) : undefined,
+    sourceArticleImageLicense: raw.source_article_image_license ? String(raw.source_article_image_license) : undefined,
+    sourceArticleImageRights: raw.source_article_image_rights
+      ? (String(raw.source_article_image_rights) as VideoScene['sourceArticleImageRights'])
+      : undefined,
   };
 }
 
@@ -292,6 +301,9 @@ export function mapApiVideoProject(raw: Record<string, unknown>): VideoProject {
           title: String(img.title || ''),
           publisher: String(img.publisher || ''),
           license: String(img.license || ''),
+          rights_status: img.rights_status
+            ? (String(img.rights_status) as 'authorized' | 'rights_pending' | 'missing' | 'restricted')
+            : undefined,
         }))
       : [],
     articleImageStatus: Array.isArray(raw.article_image_status)
@@ -302,7 +314,15 @@ export function mapApiVideoProject(raw: Record<string, unknown>): VideoProject {
           has_image: Boolean(item.has_image),
           image_url: String(item.image_url || ''),
           image_license: String(item.image_license || ''),
-          status: (item.status as 'available' | 'missing' | 'insecure_url') || 'missing',
+          rights_status: item.rights_status
+            ? (String(item.rights_status) as 'authorized' | 'rights_pending' | 'missing' | 'restricted')
+            : undefined,
+          status: (item.status as 'available' | 'missing' | 'insecure_url' | 'restricted') || 'missing',
+          diagnostic_status: item.diagnostic_status
+            ? (String(item.diagnostic_status) as 'found' | 'missing' | 'download_failed' | 'rights_pending' | 'restricted' | 'rendered')
+            : undefined,
+          rendered: item.rendered != null ? Boolean(item.rendered) : undefined,
+          any_download_failed: item.any_download_failed != null ? Boolean(item.any_download_failed) : undefined,
           reason: String(item.reason || ''),
         }))
       : [],
@@ -319,9 +339,15 @@ export function mapApiVideoProject(raw: Record<string, unknown>): VideoProject {
       return (list as Record<string, unknown>[]).map((d) => ({
         scene_id: String(d.scene_id || ''),
         scene_index: Number(d.scene_index || 0),
+        source_article_id: d.source_article_id ? String(d.source_article_id) : undefined,
         origin: String(d.origin || ''),
         source_url: String(d.source_url || ''),
         status: String(d.status || ''),
+        rendered: d.rendered != null ? Boolean(d.rendered) : undefined,
+        downloaded: d.downloaded != null ? Boolean(d.downloaded) : undefined,
+        rights_status: d.rights_status
+          ? (String(d.rights_status) as 'authorized' | 'rights_pending' | 'missing' | 'restricted')
+          : undefined,
         reason: String(d.reason || ''),
         photo_credit: String(d.photo_credit || ''),
         file_bytes: Number(d.file_bytes || 0),

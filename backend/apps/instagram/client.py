@@ -112,25 +112,32 @@ def _validate_media_and_image_rights(
             rendered_count = sum(
                 1 for d in diags if isinstance(d, dict) and (d.get("rendered") or d.get("status") in {"rendered", "downloaded"})
             )
+            missing_scene_count = sum(
+                1 for d in diags if isinstance(d, dict) and not (d.get("rendered") or d.get("status") in {"rendered", "downloaded"})
+            )
             vp_rendered_photo = rendered_count > 0
             if rendered_count == 0:
                 issues.append(
                     "Required news image is missing: rendered video contains no verified news photograph "
                     "(upload a licensed photo or enable text-only approval in Video Studio)."
                 )
+            elif missing_scene_count > 0:
+                issues.append(
+                    f"Required news image is missing on {missing_scene_count} rendered scene(s) "
+                    "(upload exact article photo or enable text-only approval in Video Studio)."
+                )
             if any(isinstance(d, dict) and d.get("rights_status") == "rights_pending" for d in diags):
                 issues.append("Unresolved image rights detected on rendered video scene(s); verify licensing before publishing.")
 
     articles = list(draft.articles.all())
     if articles and not text_only_approved:
-        has_any_article_https_image = any(str(a.image_url or "").strip().startswith("https://") for a in articles)
-        if not has_any_article_https_image and not vp_rendered_photo:
-            issues.append(
-                "Required news image is missing on linked article(s); upload a licensed photo or enable text-only approval."
-            )
         for art in articles:
             art_img = str(art.image_url or "").strip()
-            if art_img and classify_image_rights(art.image_license or "") == "rights_pending":
+            if not art_img.startswith("https://") and not vp_rendered_photo:
+                issues.append(
+                    f"Required news image is missing for article '{art.title[:60]}'; upload a licensed photo or enable text-only approval."
+                )
+            elif art_img and classify_image_rights(art.image_license or "") == "rights_pending":
                 issues.append(f"Image rights are unresolved for article '{art.title[:60]}'.")
 
     # Sensitive/unverified articles remain blocked unless explicitly approved by an editor

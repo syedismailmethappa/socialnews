@@ -45,7 +45,7 @@ from safe_media import (
     MAX_IMAGE_BYTES,
     UnsafeMediaError,
     download_secure_asset,
-    fetch_og_image_url,
+    fetch_og_image_candidates,
     inspect_and_normalize_image,
     render_temp_workspace,
 )
@@ -305,7 +305,12 @@ def _verify_public_video_url(url: str) -> None:
 
 
 def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) -> tuple[str, list[dict[str, Any]]]:
-    """Generate structured narration script and scene instructions using Google Gemini API."""
+    """
+    Generate structured narration script and scene instructions using Google Gemini API.
+    Strictly preserves exact NewsArticle IDs and NEVER allows Gemini to invent, generate,
+    or select image URLs.
+    """
+    article_by_id = {str(a.get("id") or ""): a for a in articles if a.get("id")}
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         scenes = []
@@ -319,12 +324,16 @@ def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) 
             scenes.append(
                 {
                     "order_index": idx,
+                    "source_article_id": str(art.get("id") or ""),
                     "headline": headline[:180],
                     "on_screen_text": summary[:220],
                     "narration_text": narration,
                     "source_credit": art.get("publisher_name") or "Verified Source",
                     "image_url": art.get("image_url") or "",
                     "image_license": art.get("image_license") or "",
+                    "image_rights_status": art.get("image_rights_status") or "",
+                    "article_url": art.get("canonical_url") or "",
+                    "article_publisher": art.get("publisher_name") or "",
                     "category": art.get("category") or "News",
                 }
             )
@@ -340,19 +349,21 @@ def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) 
     client = genai.Client(api_key=api_key)
     source_digest = [
         {
+            "article_id": str(a.get("id") or ""),
             "headline": a.get("headline") or a.get("title"),
             "summary": a.get("summary") or a.get("excerpt"),
             "publisher": a.get("publisher_name"),
             "category": a.get("category"),
-            "image_url": a.get("image_url", ""),
         }
         for a in articles[:8]
     ]
     prompt = (
         f"You are an editorial news producer. Produce a factual, concise Instagram Reel recap script "
         f"in language code '{language}' strictly from these verified stories (do not invent facts).\n"
-        f"Return JSON with keys: full_script (string), scenes (array of objects with order_index, headline, "
-        f"on_screen_text, narration_text, source_credit, category, image_url).\n"
+        f"CRITICAL: Associate every scene with its exact article_id from the input list. "
+        f"NEVER invent, generate, or return any image URLs.\n"
+        f"Return JSON with keys: full_script (string), scenes (array of objects with order_index, article_id, "
+        f"headline, on_screen_text, narration_text, source_credit, category).\n"
         f"Stories: {json.dumps(source_digest, ensure_ascii=False)}"
     )
     response = client.models.generate_content(
@@ -361,7 +372,33 @@ def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) 
         config=types.GenerateContentConfig(response_mime_type="application/json"),
     )
     parsed = json.loads(response.text)
-    scenes = parsed.get("scenes") or []
+    raw_scenes = parsed.get("scenes") or []
+    scenes: list[dict[str, Any]] = []
+    for s_idx, raw_s in enumerate(raw_scenes, start=1):
+        # Ignore any image_url Gemini might emit; resolve strictly from the matched DB article record.
+        raw_aid = str(raw_s.get("article_id") or "").strip()
+        matched = article_by_id.get(raw_aid)
+        if matched is None:
+            if len(articles) == 1:
+                matched = articles[0]
+            elif s_idx - 1 < len(articles):
+                matched = articles[s_idx - 1]
+        scenes.append(
+            {
+                "order_index": int(raw_s.get("order_index") or s_idx),
+                "source_article_id": str(matched.get("id") or "") if matched else "",
+                "headline": str(raw_s.get("headline") or (matched.get("title") if matched else "") or "")[:180],
+                "on_screen_text": str(raw_s.get("on_screen_text") or "")[:220],
+                "narration_text": str(raw_s.get("narration_text") or ""),
+                "source_credit": str(raw_s.get("source_credit") or (matched.get("publisher_name") if matched else "") or "Verified Source"),
+                "category": str((matched.get("category") if matched else "") or raw_s.get("category") or "News"),
+                "image_url": str(matched.get("image_url") or "") if matched else "",
+                "image_license": str(matched.get("image_license") or "") if matched else "",
+                "image_rights_status": str(matched.get("image_rights_status") or "") if matched else "missing",
+                "article_url": str(matched.get("canonical_url") or "") if matched else "",
+                "article_publisher": str(matched.get("publisher_name") or "") if matched else "",
+            }
+        )
     full_script = (parsed.get("full_script") or " ".join(s.get("narration_text", "") for s in scenes)).strip()
     if not scenes or not full_script:
         raise VideoWorkerError("Gemini returned empty video scene instructions.")
@@ -919,12 +956,8 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
     if not full_script or not scenes:
         raise VideoWorkerError("Narration script or scenes list is empty.")
 
-    # Resolve relevant article image URLs for every scene (no unrelated stock photos!)
-    article_images = [
-        (a.get("image_url") or "", a.get("image_license") or "", a.get("publisher_name") or "")
-        for a in articles
-        if a.get("image_url")
-    ]
+    # Index articles strictly by ID for exact per-scene lookup (never rotate unrelated photos!)
+    article_by_id = {str(a.get("id") or ""): a for a in articles if a.get("id")}
     scene_overrides = design.get("scene_image_overrides") or {}
     default_bg_url = design.get("background_image_url") or ""
 
@@ -1014,80 +1047,110 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
         sources_summary = ", ".join(all_sources[:4]) or "Verified Source"
 
         image_diagnostics: list[dict[str, Any]] = []
-        og_cache: dict[str, tuple[str, str]] = {}
+        og_cache: dict[str, tuple[list[tuple[int, str, str]], str]] = {}
         for idx, (scene, clip_dur) in enumerate(zip(scenes, scene_durations), start=1):
             scene_id = str(scene.get("id") or idx)
-            linked_art = articles[(idx - 1) % len(articles)] if articles else {}
-            article_page_url = str(scene.get("article_url") or linked_art.get("canonical_url") or "").strip()
-            article_pub = str(scene.get("article_publisher") or linked_art.get("publisher_name") or "").strip()
+            sc_article_id = str(scene.get("source_article_id") or "").strip()
+            linked_art = article_by_id.get(sc_article_id) if sc_article_id else (articles[0] if len(articles) == 1 else {})
+            if linked_art and not sc_article_id:
+                sc_article_id = str(linked_art.get("id") or "")
+            article_page_url = str(scene.get("article_url") or (linked_art.get("canonical_url") if linked_art else "") or "").strip()
+            article_pub = str(scene.get("article_publisher") or (linked_art.get("publisher_name") if linked_art else "") or "").strip()
 
             override_url = str(scene_overrides.get(scene_id) or "").strip()
+            exact_art_url = str((linked_art.get("image_url") if linked_art else "") or scene.get("article_image_url") or "").strip()
             scene_url = str(scene.get("image_url") or "").strip()
+
+            # Strict exact-article priority:
+            # 1) Explicit manual upload/override for THIS scene
+            # 2) Exact linked NewsArticle image (from DB or scene payload tied to that article)
+            # 3) Explicit default background ONLY when no NewsArticle is attached to this scene
             if override_url:
                 chosen_url, origin = override_url, "scene_override"
-            elif scene_url:
-                chosen_url, origin = scene_url, "scene_asset_or_article"
-            elif default_bg_url:
+            elif scene_url and scene.get("image_origin") in ("media_asset", "scene_override"):
+                chosen_url, origin = scene_url, str(scene.get("image_origin"))
+            elif exact_art_url:
+                chosen_url, origin = exact_art_url, "article_image"
+                if not scene.get("image_license") and linked_art:
+                    scene["image_license"] = linked_art.get("image_license") or ""
+            elif scene_url and sc_article_id:
+                chosen_url, origin = scene_url, str(scene.get("image_origin") or "article_image")
+            elif not linked_art and default_bg_url:
                 chosen_url, origin = default_bg_url, "background_default"
-            elif article_images:
-                art_img, art_lic, art_pub = article_images[(idx - 1) % len(article_images)]
-                chosen_url, origin = art_img, "article_image"
-                if not scene.get("image_license"):
-                    scene["image_license"] = art_lic or art_pub
             else:
-                chosen_url, origin = "", "none"
+                chosen_url, origin = "", "unmapped_scene" if not linked_art else "none"
 
-            photo_credit = str(scene.get("image_license") or "")
+            photo_credit = str(scene.get("image_license") or (linked_art.get("image_license") if linked_art else "") or "")
             bg_photo_path, bg_warn, diag_status, diag_reason = _try_download_diag(
                 chosen_url, cache_dir, IMAGE_FORMATS, MAX_IMAGE_BYTES
             )
             if bg_warn:
                 warnings.append(bg_warn)
 
-            # Fallback to Open Graph hero image from the article page when RSS image is missing or failed
-            if not bg_photo_path and article_page_url and origin != "scene_override":
-                if article_page_url in og_cache:
-                    og_url, og_err = og_cache[article_page_url]
-                else:
-                    og_url, og_err = fetch_og_image_url(article_page_url, timeout=10)
-                    og_cache[article_page_url] = (og_url, og_err)
-                if og_url and og_url != chosen_url:
-                    og_path, og_warn, og_status, og_dl_reason = _try_download_diag(
-                        og_url, cache_dir, IMAGE_FORMATS, MAX_IMAGE_BYTES
-                    )
-                    if og_path:
-                        bg_photo_path = og_path
-                        chosen_url = og_url
-                        origin = "article_og_image"
-                        diag_status = "downloaded"
-                        diag_reason = ""
-                        if not photo_credit:
-                            photo_credit = f"Open Graph ({article_pub})" if article_pub else "Open Graph"
-                    else:
-                        if og_warn:
-                            warnings.append(og_warn)
-                        diag_reason = f"{diag_reason} Open Graph fallback failed: {og_dl_reason}".strip()
-                        if diag_status == "fallback_no_url":
-                            diag_status = og_status
-                elif not og_url and og_err:
-                    diag_reason = f"{diag_reason} Open Graph lookup: {og_err}".strip()
-                    if diag_status == "fallback_no_url":
-                        diag_status = "fallback_og_failed"
-
             norm_dir = cache_dir / "norm"
             downloaded_ok = bool(bg_photo_path and bg_photo_path.exists())
-            render_photo_path = bg_photo_path
+            render_photo_path = None
             norm_dims = (0, 0)
             if downloaded_ok and bg_photo_path is not None:
                 norm_path, norm_dims, norm_err = inspect_and_normalize_image(bg_photo_path, norm_dir)
                 if norm_path:
                     render_photo_path = norm_path
                 else:
-                    render_photo_path = None
                     downloaded_ok = False
                     diag_status = "download_failed"
                     diag_reason = norm_err or "Downloaded image failed dimension or decode validation."
                     warnings.append(f"Rejected scene {idx} photo: {diag_reason}")
+
+            # Same-article fallback: fetch Open Graph / Twitter / Schema.org candidates ONLY from THIS scene's article URL
+            if not render_photo_path and article_page_url and origin != "scene_override":
+                if article_page_url in og_cache:
+                    og_candidates, og_err = og_cache[article_page_url]
+                else:
+                    og_candidates, og_err = fetch_og_image_candidates(article_page_url, timeout=10)
+                    og_cache[article_page_url] = (og_candidates, og_err)
+
+                best_og: tuple[int, Path, Path, tuple[int, int], str, str] | None = None
+                last_og_err = og_err
+                for _w_hint, og_url, og_origin in og_candidates[:5]:
+                    if not og_url or og_url == chosen_url:
+                        continue
+                    og_path, og_warn, _og_status, og_dl_reason = _try_download_diag(
+                        og_url, cache_dir, IMAGE_FORMATS, MAX_IMAGE_BYTES
+                    )
+                    if not og_path:
+                        if og_warn:
+                            warnings.append(og_warn)
+                        last_og_err = og_dl_reason
+                        continue
+                    norm_path, o_dims, o_err = inspect_and_normalize_image(og_path, norm_dir)
+                    if not norm_path:
+                        last_og_err = o_err
+                        continue
+                    area = o_dims[0] * o_dims[1]
+                    if best_og is None or area > best_og[0]:
+                        best_og = (area, og_path, norm_path, o_dims, og_url, og_origin)
+                    if o_dims[0] >= 1000 and o_dims[1] >= 560:
+                        break
+
+                if best_og is not None:
+                    _area, bg_photo_path, render_photo_path, norm_dims, chosen_url, og_origin = best_og
+                    downloaded_ok = True
+                    origin = f"article_{og_origin}"
+                    diag_status = "downloaded"
+                    diag_reason = ""
+                    if not photo_credit:
+                        label_map = {
+                            "og_image": "Open Graph",
+                            "twitter_image": "Twitter Card",
+                            "schema_news_article": "Schema.org",
+                            "link_image_src": "Publisher meta",
+                        }
+                        src_tag = label_map.get(og_origin, "Publisher")
+                        photo_credit = f"{src_tag} ({article_pub}) — verify editorial rights" if article_pub else f"{src_tag} — verify editorial rights"
+                elif last_og_err:
+                    diag_reason = f"{diag_reason} Same-article metadata lookup: {last_og_err}".strip()
+                    if diag_status == "fallback_no_url":
+                        diag_status = "fallback_og_failed"
 
             bg_png = work_dir / f"scene_{idx:02d}_bg.png"
             stage_png = work_dir / f"scene_{idx:02d}_stage.png"
@@ -1138,6 +1201,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 {
                     "scene_id": scene_id,
                     "scene_index": idx,
+                    "source_article_id": sc_article_id,
                     "origin": origin,
                     "source_url": chosen_url,
                     "status": final_diag_status,
