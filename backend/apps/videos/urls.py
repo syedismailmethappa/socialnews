@@ -24,6 +24,7 @@ from apps.news.rights import (
     get_article_effective_rights_status,
     get_article_rights_label,
     record_image_audit,
+    record_invalidated_media_asset,
     sync_article_to_video_projects,
 )
 from apps.workspaces.models import BrandKit
@@ -599,12 +600,37 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         # Merge incoming design_settings cleanly with existing saved overrides
         save_kwargs = {"workspace": serializer.instance.workspace}
         if "design_settings" in serializer.validated_data:
-            merged = dict(serializer.instance.design_settings or {})
+            existing_ds = dict(serializer.instance.design_settings or {})
+            prev_text_only = bool(existing_ds.get("text_only_approved", False))
+            merged = dict(existing_ds)
             merged.update(serializer.validated_data["design_settings"])
+            new_text_only = bool(merged.get("text_only_approved", False))
+            has_render = bool(
+                serializer.instance.output_media_id
+                or serializer.instance.status == VideoProject.Status.COMPLETED
+                or (
+                    isinstance(serializer.instance.ffprobe_report, dict)
+                    and serializer.instance.ffprobe_report.get("image_diagnostics")
+                )
+            )
+            if prev_text_only != new_text_only and has_render:
+                merged["requires_rerender"] = True
+                merged["rerender_reason"] = (
+                    "Text-only coverage setting changed. Re-render required before publishing."
+                )
+                merged["image_changed_at"] = timezone.now().isoformat()
+                if serializer.instance.output_media_id:
+                    record_invalidated_media_asset(merged, serializer.instance.output_media_id)
             save_kwargs["design_settings"] = merged
         serializer.save(**save_kwargs)
 
-    def _enqueue_render(self, project: VideoProject, *, dry_run: bool = True) -> Response:
+    def _enqueue_render(
+        self,
+        project: VideoProject,
+        *,
+        dry_run: bool = True,
+        target_draft_id: str | None = None,
+    ) -> Response:
         scenes = list(project.scenes.order_by("order_index"))
         if not scenes:
             return Response(
@@ -651,18 +677,34 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                 category=linked_articles[0].category if linked_articles else "",
             )
         )
+        all_articles_text_only = bool(linked_articles) and all(
+            bool(getattr(a, "text_only_approved", False)) for a in linked_articles
+        )
+        proj_ds = project.design_settings if isinstance(project.design_settings, dict) else {}
+        effective_text_only = bool(proj_ds.get("text_only_approved", False)) or all_articles_text_only
+        job_payload: dict = {
+            "video_project_id": str(project.id),
+            "article_ids": [str(a.id) for a in linked_articles],
+            "language": project.language,
+            "template_id": resolved_tpl_id,
+            "text_only_approved": effective_text_only,
+            "dry_run": bool(dry_run),
+            "schedule": False,
+        }
+        if target_draft_id:
+            from apps.publishing.models import ContentDraft
+            try:
+                draft_uuid = uuid.UUID(str(target_draft_id).strip())
+            except (TypeError, ValueError, AttributeError):
+                return Response({"detail": "Invalid draft_id UUID."}, status=status.HTTP_400_BAD_REQUEST)
+            if not ContentDraft.objects.filter(id=draft_uuid, workspace=project.workspace).exists():
+                return Response({"detail": "Target draft not found in this workspace."}, status=status.HTTP_404_NOT_FOUND)
+            job_payload["target_draft_id"] = str(draft_uuid)
         job = AutomationJob.objects.create(
             workspace=project.workspace,
             job_type=AutomationJob.JobType.RENDER_VIDEO,
             status=AutomationJob.Status.QUEUED,
-            payload={
-                "video_project_id": str(project.id),
-                "article_ids": [str(a.id) for a in linked_articles],
-                "language": project.language,
-                "template_id": resolved_tpl_id,
-                "dry_run": bool(dry_run),
-                "schedule": False,
-            },
+            payload=job_payload,
             idempotency_key=f"render-video-{project.id}-{uuid.uuid4().hex[:8]}",
             run_after=timezone.now(),
         )
@@ -849,6 +891,8 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                 design_settings["brand_name"] = DEFAULT_BRAND_NAME
         if "transition_style" not in design_settings:
             design_settings["transition_style"] = "crossfade"
+        if articles and all(bool(getattr(a, "text_only_approved", False)) for a in articles):
+            design_settings["text_only_approved"] = True
 
         draft_srt = _build_draft_srt(narration_script, float(target_seconds))
         project = VideoProject.objects.create(
@@ -895,13 +939,15 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
     def render(self, request, pk=None):
         project = self.get_object()
         dry_run = bool(request.data.get("dry_run", True))
-        return self._enqueue_render(project, dry_run=dry_run)
+        target_draft_id = str(request.data.get("draft_id") or "").strip() or None
+        return self._enqueue_render(project, dry_run=dry_run, target_draft_id=target_draft_id)
 
     @action(detail=True, methods=["post"])
     def retry(self, request, pk=None):
         project = self.get_object()
         dry_run = bool(request.data.get("dry_run", True))
-        return self._enqueue_render(project, dry_run=dry_run)
+        target_draft_id = str(request.data.get("draft_id") or "").strip() or None
+        return self._enqueue_render(project, dry_run=dry_run, target_draft_id=target_draft_id)
 
     @action(detail=True, methods=["post"], url_path="generate-subtitles")
     def generate_subtitles(self, request, pk=None):
@@ -1143,6 +1189,15 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         results: list[dict] = []
         updated_count = 0
         for art in project.source_articles.all():
+            if bool(getattr(art, "text_only_approved", False)):
+                results.append({
+                    "article_id": str(art.id),
+                    "status": "text_only_approved",
+                    "rights_status": "text_only_approved",
+                    "image_url": "",
+                    "reason": "Text-only coverage approved; skipping Open Graph photo lookup.",
+                })
+                continue
             existing = (art.image_url or "").strip()
             if existing.startswith("https://"):
                 results.append({

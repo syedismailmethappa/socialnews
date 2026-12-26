@@ -97,14 +97,37 @@ def _validate_media_and_image_rights(
         if lic_low and any(tok in lic_low for tok in _UNRESOLVED_LICENSE_TOKENS):
             issues.append(f"Media asset '{item.title[:50]}' has unresolved licensing rights ('{item.license_name[:60]}').")
 
-    # Inspect linked VideoProject image diagnostics and explicit text_only_approved override
+    # Inspect linked VideoProject image diagnostics, invalidated MP4s, and explicit text_only_approved state
+    asset_ids = [a.id for a in assets]
+    asset_id_strs = {str(aid) for aid in asset_ids}
     linked_vp = (
-        VideoProject.objects.filter(workspace_id=scheduled.workspace_id, output_media_id__in=[a.id for a in assets])
+        VideoProject.objects.filter(workspace_id=scheduled.workspace_id, output_media_id__in=asset_ids)
         .order_by("-updated_at")
         .first()
     )
+    articles = list(draft.articles.all())
+    article_map = {str(a.id): a for a in articles}
+    all_articles_text_only = bool(articles) and all(bool(getattr(a, "text_only_approved", False)) for a in articles)
+
+    # Block outdated MP4s that were invalidated after an image change or text-only approval toggle
+    candidate_vps = VideoProject.objects.filter(workspace_id=scheduled.workspace_id)
+    if articles:
+        candidate_vps = candidate_vps.filter(source_articles__in=articles).distinct()
+    invalidated_hit = False
+    for cvp in candidate_vps:
+        cds = cvp.design_settings if isinstance(cvp.design_settings, dict) else {}
+        inv_list = cds.get("invalidated_media_asset_ids") if isinstance(cds.get("invalidated_media_asset_ids"), list) else []
+        if asset_id_strs.intersection(str(x).strip() for x in inv_list if x):
+            invalidated_hit = True
+            break
+    if invalidated_hit:
+        issues.append(
+            "Outdated video blocked: this MP4 was invalidated after an image-rights change and may still contain "
+            "an unauthorized photograph. Re-render and attach the fresh MP4 before publishing."
+        )
+
     vp_ds = linked_vp.design_settings if (linked_vp and isinstance(linked_vp.design_settings, dict)) else {}
-    text_only_approved = bool(vp_ds.get("text_only_approved", False))
+    text_only_approved = bool(vp_ds.get("text_only_approved", False)) or all_articles_text_only
     if linked_vp and bool(vp_ds.get("requires_rerender", False)):
         rerender_msg = str(vp_ds.get("rerender_reason") or "").strip()
         issues.append(
@@ -112,31 +135,95 @@ def _validate_media_and_image_rights(
             or "Video source image changed since the last render. Re-render this video in Video Studio before publishing."
         )
     vp_rendered_photo = False
-    if linked_vp and not text_only_approved:
+    if linked_vp:
         report = linked_vp.ffprobe_report if isinstance(linked_vp.ffprobe_report, dict) else {}
         diags = report.get("image_diagnostics") if isinstance(report.get("image_diagnostics"), list) else []
         if diags:
+            # Always reject rendered MP4s that actually contain unauthorized/pending/rejected photos —
+            # even if text_only_approved is now enabled on the article or project!
+            rendered_unauthorized = [
+                d
+                for d in diags
+                if isinstance(d, dict)
+                and bool(d.get("rendered"))
+                and str(d.get("rights_status") or "").strip().lower() in {"rights_pending", "rejected"}
+            ]
+            if rendered_unauthorized:
+                issues.append(
+                    "Unresolved image rights detected on rendered video scene(s); this MP4 still contains "
+                    "an unauthorized photograph. Re-render in text-only mode or approve image rights before publishing."
+                )
+
+            # Reject MP4s that still contain a rendered article photo from before text-only approval
+            stale_photo_for_text_only = [
+                d
+                for d in diags
+                if isinstance(d, dict)
+                and bool(d.get("rendered"))
+                and (
+                    (bool(vp_ds.get("text_only_approved", False)) and all_articles_text_only)
+                    or (
+                        str(d.get("source_article_id") or "").strip() in article_map
+                        and bool(getattr(article_map[str(d.get("source_article_id") or "").strip()], "text_only_approved", False))
+                    )
+                )
+            ]
+            if stale_photo_for_text_only:
+                issues.append(
+                    "This rendered MP4 still contains an article photograph from before text-only approval. "
+                    "Re-render the video in text-only mode before publishing."
+                )
+
+            def _diag_is_text_only_ok(d: dict) -> bool:
+                if d.get("rendered"):
+                    return False
+                is_to = bool(
+                    d.get("text_only_approved")
+                    or d.get("status") == "text_only_approved"
+                    or d.get("origin") == "text_only_graphic"
+                )
+                if not is_to:
+                    return False
+                d_aid = str(d.get("source_article_id") or "").strip()
+                if d_aid and d_aid in article_map:
+                    return bool(getattr(article_map[d_aid], "text_only_approved", False)) or text_only_approved
+                return text_only_approved
+
             rendered_count = sum(
                 1 for d in diags if isinstance(d, dict) and (d.get("rendered") or d.get("status") in {"rendered", "downloaded"})
             )
+            satisfied_count = sum(
+                1
+                for d in diags
+                if isinstance(d, dict)
+                and (d.get("rendered") or d.get("status") in {"rendered", "downloaded"} or _diag_is_text_only_ok(d))
+            )
             missing_scene_count = sum(
-                1 for d in diags if isinstance(d, dict) and not (d.get("rendered") or d.get("status") in {"rendered", "downloaded"})
+                1
+                for d in diags
+                if isinstance(d, dict)
+                and not (d.get("rendered") or d.get("status") in {"rendered", "downloaded"} or _diag_is_text_only_ok(d))
             )
             vp_rendered_photo = rendered_count > 0
-            if rendered_count == 0:
-                issues.append(
-                    "Required news image is missing: rendered video contains no verified news photograph "
-                    "(upload a licensed photo or enable text-only approval in Video Studio)."
-                )
-            elif missing_scene_count > 0:
-                issues.append(
-                    f"Required news image is missing on {missing_scene_count} rendered scene(s) "
-                    "(upload exact article photo or enable text-only approval in Video Studio)."
-                )
-            if any(isinstance(d, dict) and d.get("rights_status") == "rights_pending" for d in diags):
+            if not text_only_approved:
+                if satisfied_count == 0:
+                    issues.append(
+                        "Required news image is missing: rendered video contains no verified news photograph "
+                        "(upload a licensed photo or enable text-only approval in Video Studio)."
+                    )
+                elif missing_scene_count > 0:
+                    issues.append(
+                        f"Required news image is missing on {missing_scene_count} rendered scene(s) "
+                        "(upload exact article photo or enable text-only approval in Video Studio)."
+                    )
+            if any(
+                isinstance(d, dict)
+                and d.get("rights_status") == "rights_pending"
+                and not _diag_is_text_only_ok(d)
+                for d in diags
+            ) and not rendered_unauthorized:
                 issues.append("Unresolved image rights detected on rendered video scene(s); verify licensing before publishing.")
 
-    articles = list(draft.articles.all())
     if articles and not text_only_approved:
         for art in articles:
             rights_ok, rights_err = check_article_rights_for_publishing(art)

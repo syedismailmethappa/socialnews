@@ -208,6 +208,18 @@ def apply_image_change_invalidation(
     ]
 
 
+def record_invalidated_media_asset(ds: dict[str, Any], media_id: object) -> None:
+    """Record an outdated rendered MediaAsset ID inside design_settings without deleting DB history."""
+    mid = str(media_id or "").strip()
+    if not mid:
+        return
+    existing = ds.get("invalidated_media_asset_ids")
+    items = [str(x).strip() for x in existing if str(x).strip()] if isinstance(existing, list) else []
+    if mid not in items:
+        items.append(mid)
+    ds["invalidated_media_asset_ids"] = items[-50:]
+
+
 def sync_article_to_video_projects(
     article: Any,
     *,
@@ -218,7 +230,8 @@ def sync_article_to_video_projects(
     """
     Synchronize an article's latest photo and licensing metadata into exact matching
     VideoScenes and linked VideoProjects in the same workspace.
-    Flags rendered projects as requiring re-render when source images change.
+    Flags rendered projects as requiring re-render and invalidates outdated MP4 IDs
+    when source images or text-only approval change.
     """
     from apps.videos.models import VideoProject, VideoScene
 
@@ -226,6 +239,8 @@ def sync_article_to_video_projects(
     rights_status = get_article_effective_rights_status(article)
     approved_credit = (article.image_credit or article.publisher_name or "").strip()[:180]
     art_id_str = str(article.id)
+    is_text_only = bool(getattr(article, "text_only_approved", False)) or rights_status == "text_only_approved"
+    should_clear_overrides = bool(clear_scene_overrides or is_text_only)
 
     matched_scenes = list(
         VideoScene.objects.select_related("project")
@@ -243,12 +258,18 @@ def sync_article_to_video_projects(
 
     for sc in matched_scenes:
         update_fields: list[str] = []
-        if approved_credit and (image_changed or rights_status == "authorized" or not sc.source_credit):
-            sc.source_credit = approved_credit
-            update_fields.append("source_credit")
-        if clear_scene_overrides and sc.media_asset_id is not None:
-            sc.media_asset = None
-            update_fields.append("media_asset")
+        if is_text_only:
+            # Ensure cached publisher/uploaded photos cannot leak into text-only re-renders
+            if sc.media_asset_id is not None:
+                sc.media_asset = None
+                update_fields.append("media_asset")
+        else:
+            if approved_credit and (image_changed or rights_status == "authorized" or not sc.source_credit):
+                sc.source_credit = approved_credit
+                update_fields.append("source_credit")
+            if should_clear_overrides and sc.media_asset_id is not None:
+                sc.media_asset = None
+                update_fields.append("media_asset")
         if update_fields:
             update_fields.append("updated_at")
             sc.save(update_fields=update_fields)
@@ -270,7 +291,7 @@ def sync_article_to_video_projects(
         }
         ds["synced_article_images"] = synced_map
 
-        if clear_scene_overrides and isinstance(ds.get("scene_image_overrides"), dict):
+        if should_clear_overrides and isinstance(ds.get("scene_image_overrides"), dict):
             overrides = dict(ds["scene_image_overrides"])
             for sc in matched_scenes:
                 if sc.project_id == proj.id:
@@ -288,19 +309,33 @@ def sync_article_to_video_projects(
                 reason or f"Source image changed for '{article.title[:80]}'. Re-render required."
             )[:240]
             ds["image_changed_at"] = now_iso
-        elif rights_status == "text_only_approved" and has_render:
+            if proj.output_media_id:
+                record_invalidated_media_asset(ds, proj.output_media_id)
+        elif is_text_only and has_render:
             ds["requires_rerender"] = True
             ds["rerender_reason"] = (
-                reason or f"Text-only coverage approved for '{article.title[:80]}'. Re-render recommended."
+                reason or f"Text-only coverage approved for '{article.title[:80]}'. Re-render required to remove publisher photos."
             )[:240]
             ds["image_changed_at"] = now_iso
+            if proj.output_media_id:
+                record_invalidated_media_asset(ds, proj.output_media_id)
 
-        # If every linked article is text-only approved, mirror only when single-article or explicitly all
+        # Mirror project-level text_only_approved cleanly based on linked articles
         linked_arts = list(proj.source_articles.all())
         if linked_arts and all(bool(a.text_only_approved) for a in linked_arts):
             ds["text_only_approved"] = True
-        elif image_changed and article.image_url and ds.get("text_only_approved") and len(linked_arts) <= 1:
+        elif not is_text_only and ds.get("text_only_approved") and len(linked_arts) <= 1:
             ds["text_only_approved"] = False
+            if has_render:
+                report = proj.ffprobe_report if isinstance(proj.ffprobe_report, dict) else {}
+                if report.get("text_only_mode"):
+                    ds["requires_rerender"] = True
+                    ds["rerender_reason"] = (
+                        reason or f"Text-only approval cleared for '{article.title[:80]}'. Re-render required."
+                    )[:240]
+                    ds["image_changed_at"] = now_iso
+                    if proj.output_media_id:
+                        record_invalidated_media_asset(ds, proj.output_media_id)
 
         proj.design_settings = ds
         proj.save(update_fields=["design_settings", "updated_at"])

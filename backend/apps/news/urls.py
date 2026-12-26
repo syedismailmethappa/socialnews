@@ -892,7 +892,8 @@ class NewsArticleViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         synced_projects = sync_article_to_video_projects(
             article,
             image_changed=False,
-            reason=f"Text-only coverage approved for '{article.title[:70]}'.",
+            clear_scene_overrides=True,
+            reason=f"Text-only coverage approved for '{article.title[:70]}'. Re-render required to remove publisher photos.",
         )
         return Response(
             {

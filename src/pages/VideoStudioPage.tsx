@@ -953,7 +953,14 @@ export function VideoStudioPage() {
         !sc.sourceArticleImageUrl &&
         !availableImages.some((img) => img.article_id === sc.sourceArticleId)
     );
-    const anyFailedDiag = imageDiags.some((d) => !d.rendered && d.status !== 'downloaded' && d.status !== 'rendered');
+    const anyFailedDiag = imageDiags.some(
+      (d) =>
+        !d.rendered &&
+        d.status !== 'downloaded' &&
+        d.status !== 'rendered' &&
+        d.status !== 'text_only_approved' &&
+        d.rights_status !== 'text_only_approved'
+    );
     return missingArticle || pendingArticle || pendingDiag || missingScenePhoto || anyFailedDiag;
   }, [articleImgStatus, availableImages, design.scene_image_overrides, imageDiags, scenes]);
 

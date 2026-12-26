@@ -370,6 +370,7 @@ def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) 
             narration = f"{headline}. {summary}".strip() if summary else headline
             if not narration:
                 continue
+            art_to = bool(art.get("text_only_approved", False))
             scenes.append(
                 {
                     "order_index": idx,
@@ -378,10 +379,11 @@ def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) 
                     "on_screen_text": summary[:220],
                     "narration_text": narration,
                     "source_credit": art.get("publisher_name") or "Verified Source",
-                    "image_url": art.get("image_url") or "",
-                    "image_license": art.get("image_license") or "",
-                    "image_rights_status": art.get("image_rights_status") or "",
-                    "article_url": art.get("canonical_url") or "",
+                    "image_url": "" if art_to else (art.get("image_url") or ""),
+                    "image_license": "" if art_to else (art.get("image_license") or ""),
+                    "image_rights_status": "text_only_approved" if art_to else (art.get("image_rights_status") or ""),
+                    "text_only_approved": art_to,
+                    "article_url": "" if art_to else (art.get("canonical_url") or ""),
                     "article_publisher": art.get("publisher_name") or "",
                     "category": art.get("category") or "News",
                 }
@@ -448,6 +450,7 @@ def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) 
                     matched = articles[0]
                 elif s_idx - 1 < len(articles):
                     matched = articles[s_idx - 1]
+            matched_to = bool(matched and matched.get("text_only_approved", False))
             built_scenes.append(
                 {
                     "order_index": int(raw_s.get("order_index") or s_idx),
@@ -457,10 +460,11 @@ def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) 
                     "narration_text": str(raw_s.get("narration_text") or ""),
                     "source_credit": str(raw_s.get("source_credit") or (matched.get("publisher_name") if matched else "") or "Verified Source"),
                     "category": str((matched.get("category") if matched else "") or raw_s.get("category") or "News"),
-                    "image_url": str(matched.get("image_url") or "") if matched else "",
-                    "image_license": str(matched.get("image_license") or "") if matched else "",
-                    "image_rights_status": str(matched.get("image_rights_status") or "") if matched else "missing",
-                    "article_url": str(matched.get("canonical_url") or "") if matched else "",
+                    "image_url": "" if matched_to else (str(matched.get("image_url") or "") if matched else ""),
+                    "image_license": "" if matched_to else (str(matched.get("image_license") or "") if matched else ""),
+                    "image_rights_status": "text_only_approved" if matched_to else (str(matched.get("image_rights_status") or "") if matched else "missing"),
+                    "text_only_approved": matched_to,
+                    "article_url": "" if matched_to else (str(matched.get("canonical_url") or "") if matched else ""),
                     "article_publisher": str(matched.get("publisher_name") or "") if matched else "",
                 }
             )
@@ -1048,8 +1052,15 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
 
     # Index articles strictly by ID for exact per-scene lookup (never rotate unrelated photos!)
     article_by_id = {str(a.get("id") or ""): a for a in articles if a.get("id")}
-    scene_overrides = design.get("scene_image_overrides") or {}
-    default_bg_url = design.get("background_image_url") or ""
+    all_articles_text_only = bool(articles) and all(bool(a.get("text_only_approved", False)) for a in articles)
+    project_text_only = bool(
+        payload.get("text_only_approved", False)
+        or video_project.get("text_only_approved", False)
+        or design.get("text_only_approved", False)
+        or all_articles_text_only
+    )
+    scene_overrides = {} if project_text_only else (design.get("scene_image_overrides") or {})
+    default_bg_url = "" if project_text_only else (design.get("background_image_url") or "")
 
     with render_temp_workspace(prefix="newspilot_vid_") as work_dir:
         cache_dir = work_dir / "cache"
@@ -1147,100 +1158,119 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             article_page_url = str(scene.get("article_url") or (linked_art.get("canonical_url") if linked_art else "") or "").strip()
             article_pub = str(scene.get("article_publisher") or (linked_art.get("publisher_name") if linked_art else "") or "").strip()
 
-            override_url = str(scene_overrides.get(scene_id) or "").strip()
-            exact_art_url = str((linked_art.get("image_url") if linked_art else "") or scene.get("article_image_url") or "").strip()
-            scene_url = str(scene.get("image_url") or "").strip()
-
-            # Strict exact-article priority:
-            # 1) Explicit manual upload/override for THIS scene
-            # 2) Exact linked NewsArticle image (from DB or scene payload tied to that article)
-            # 3) Explicit default background ONLY when no NewsArticle is attached to this scene
-            if override_url:
-                chosen_url, origin = override_url, "scene_override"
-            elif scene_url and scene.get("image_origin") in ("media_asset", "scene_override"):
-                chosen_url, origin = scene_url, str(scene.get("image_origin"))
-            elif exact_art_url:
-                chosen_url, origin = exact_art_url, "article_image"
-                if not scene.get("image_license") and linked_art:
-                    scene["image_license"] = linked_art.get("image_license") or ""
-            elif scene_url and sc_article_id:
-                chosen_url, origin = scene_url, str(scene.get("image_origin") or "article_image")
-            elif not linked_art and default_bg_url:
-                chosen_url, origin = default_bg_url, "background_default"
-            else:
-                chosen_url, origin = "", "unmapped_scene" if not linked_art else "none"
-
-            photo_credit = str(scene.get("image_license") or (linked_art.get("image_license") if linked_art else "") or "")
-            bg_photo_path, bg_warn, diag_status, diag_reason = _try_download_diag(
-                chosen_url, cache_dir, IMAGE_FORMATS, MAX_IMAGE_BYTES
+            scene_text_only = bool(
+                project_text_only
+                or scene.get("text_only_approved", False)
+                or (linked_art and linked_art.get("text_only_approved", False))
             )
-            if bg_warn:
-                warnings.append(bg_warn)
 
-            norm_dir = cache_dir / "norm"
-            downloaded_ok = bool(bg_photo_path and bg_photo_path.exists())
+            chosen_url = ""
+            origin = "text_only_graphic" if scene_text_only else "none"
+            photo_credit = ""
+            bg_photo_path = None
             render_photo_path = None
+            downloaded_ok = False
+            diag_status = "text_only_approved" if scene_text_only else "fallback_no_url"
+            diag_reason = (
+                "Text-only coverage approved; original category graphic rendered without external photos."
+                if scene_text_only
+                else ""
+            )
             norm_dims = (0, 0)
-            if downloaded_ok and bg_photo_path is not None:
-                norm_path, norm_dims, norm_err = inspect_and_normalize_image(bg_photo_path, norm_dir)
-                if norm_path:
-                    render_photo_path = norm_path
+            norm_dir = cache_dir / "norm"
+
+            if not scene_text_only:
+                override_url = str(scene_overrides.get(scene_id) or "").strip()
+                exact_art_url = str((linked_art.get("image_url") if linked_art else "") or scene.get("article_image_url") or "").strip()
+                scene_url = str(scene.get("image_url") or "").strip()
+
+                # Strict exact-article priority:
+                # 1) Explicit manual upload/override for THIS scene
+                # 2) Exact linked NewsArticle image (from DB or scene payload tied to that article)
+                # 3) Explicit default background ONLY when no NewsArticle is attached to this scene
+                if override_url:
+                    chosen_url, origin = override_url, "scene_override"
+                elif scene_url and scene.get("image_origin") in ("media_asset", "scene_override"):
+                    chosen_url, origin = scene_url, str(scene.get("image_origin"))
+                elif exact_art_url:
+                    chosen_url, origin = exact_art_url, "article_image"
+                    if not scene.get("image_license") and linked_art:
+                        scene["image_license"] = linked_art.get("image_license") or ""
+                elif scene_url and sc_article_id:
+                    chosen_url, origin = scene_url, str(scene.get("image_origin") or "article_image")
+                elif not linked_art and default_bg_url:
+                    chosen_url, origin = default_bg_url, "background_default"
                 else:
-                    downloaded_ok = False
-                    diag_status = "download_failed"
-                    diag_reason = norm_err or "Downloaded image failed dimension or decode validation."
-                    warnings.append(f"Rejected scene {idx} photo: {diag_reason}")
+                    chosen_url, origin = "", "unmapped_scene" if not linked_art else "none"
 
-            # Same-article fallback: fetch Open Graph / Twitter / Schema.org candidates ONLY from THIS scene's article URL
-            if not render_photo_path and article_page_url and origin != "scene_override":
-                if article_page_url in og_cache:
-                    og_candidates, og_err = og_cache[article_page_url]
-                else:
-                    og_candidates, og_err = fetch_og_image_candidates(article_page_url, timeout=10)
-                    og_cache[article_page_url] = (og_candidates, og_err)
+                photo_credit = str(scene.get("image_license") or (linked_art.get("image_license") if linked_art else "") or "")
+                bg_photo_path, bg_warn, diag_status, diag_reason = _try_download_diag(
+                    chosen_url, cache_dir, IMAGE_FORMATS, MAX_IMAGE_BYTES
+                )
+                if bg_warn:
+                    warnings.append(bg_warn)
 
-                best_og: tuple[int, Path, Path, tuple[int, int], str, str] | None = None
-                last_og_err = og_err
-                for _w_hint, og_url, og_origin in og_candidates[:5]:
-                    if not og_url or og_url == chosen_url:
-                        continue
-                    og_path, og_warn, _og_status, og_dl_reason = _try_download_diag(
-                        og_url, cache_dir, IMAGE_FORMATS, MAX_IMAGE_BYTES
-                    )
-                    if not og_path:
-                        if og_warn:
-                            warnings.append(og_warn)
-                        last_og_err = og_dl_reason
-                        continue
-                    norm_path, o_dims, o_err = inspect_and_normalize_image(og_path, norm_dir)
-                    if not norm_path:
-                        last_og_err = o_err
-                        continue
-                    area = o_dims[0] * o_dims[1]
-                    if best_og is None or area > best_og[0]:
-                        best_og = (area, og_path, norm_path, o_dims, og_url, og_origin)
-                    if o_dims[0] >= 1000 and o_dims[1] >= 560:
-                        break
+                downloaded_ok = bool(bg_photo_path and bg_photo_path.exists())
+                if downloaded_ok and bg_photo_path is not None:
+                    norm_path, norm_dims, norm_err = inspect_and_normalize_image(bg_photo_path, norm_dir)
+                    if norm_path:
+                        render_photo_path = norm_path
+                    else:
+                        downloaded_ok = False
+                        diag_status = "download_failed"
+                        diag_reason = norm_err or "Downloaded image failed dimension or decode validation."
+                        warnings.append(f"Rejected scene {idx} photo: {diag_reason}")
 
-                if best_og is not None:
-                    _area, bg_photo_path, render_photo_path, norm_dims, chosen_url, og_origin = best_og
-                    downloaded_ok = True
-                    origin = f"article_{og_origin}"
-                    diag_status = "downloaded"
-                    diag_reason = ""
-                    if not photo_credit:
-                        label_map = {
-                            "og_image": "Open Graph",
-                            "twitter_image": "Twitter Card",
-                            "schema_news_article": "Schema.org",
-                            "link_image_src": "Publisher meta",
-                        }
-                        src_tag = label_map.get(og_origin, "Publisher")
-                        photo_credit = f"{src_tag} ({article_pub}) — verify editorial rights" if article_pub else f"{src_tag} — verify editorial rights"
-                elif last_og_err:
-                    diag_reason = f"{diag_reason} Same-article metadata lookup: {last_og_err}".strip()
-                    if diag_status == "fallback_no_url":
-                        diag_status = "fallback_og_failed"
+                # Same-article fallback: fetch Open Graph / Twitter / Schema.org candidates ONLY from THIS scene's article URL
+                if not render_photo_path and article_page_url and origin != "scene_override":
+                    if article_page_url in og_cache:
+                        og_candidates, og_err = og_cache[article_page_url]
+                    else:
+                        og_candidates, og_err = fetch_og_image_candidates(article_page_url, timeout=10)
+                        og_cache[article_page_url] = (og_candidates, og_err)
+
+                    best_og: tuple[int, Path, Path, tuple[int, int], str, str] | None = None
+                    last_og_err = og_err
+                    for _w_hint, og_url, og_origin in og_candidates[:5]:
+                        if not og_url or og_url == chosen_url:
+                            continue
+                        og_path, og_warn, _og_status, og_dl_reason = _try_download_diag(
+                            og_url, cache_dir, IMAGE_FORMATS, MAX_IMAGE_BYTES
+                        )
+                        if not og_path:
+                            if og_warn:
+                                warnings.append(og_warn)
+                            last_og_err = og_dl_reason
+                            continue
+                        norm_path, o_dims, o_err = inspect_and_normalize_image(og_path, norm_dir)
+                        if not norm_path:
+                            last_og_err = o_err
+                            continue
+                        area = o_dims[0] * o_dims[1]
+                        if best_og is None or area > best_og[0]:
+                            best_og = (area, og_path, norm_path, o_dims, og_url, og_origin)
+                        if o_dims[0] >= 1000 and o_dims[1] >= 560:
+                            break
+
+                    if best_og is not None:
+                        _area, bg_photo_path, render_photo_path, norm_dims, chosen_url, og_origin = best_og
+                        downloaded_ok = True
+                        origin = f"article_{og_origin}"
+                        diag_status = "downloaded"
+                        diag_reason = ""
+                        if not photo_credit:
+                            label_map = {
+                                "og_image": "Open Graph",
+                                "twitter_image": "Twitter Card",
+                                "schema_news_article": "Schema.org",
+                                "link_image_src": "Publisher meta",
+                            }
+                            src_tag = label_map.get(og_origin, "Publisher")
+                            photo_credit = f"{src_tag} ({article_pub}) — verify editorial rights" if article_pub else f"{src_tag} — verify editorial rights"
+                    elif last_og_err:
+                        diag_reason = f"{diag_reason} Same-article metadata lookup: {last_og_err}".strip()
+                        if diag_status == "fallback_no_url":
+                            diag_status = "fallback_og_failed"
 
             bg_png = work_dir / f"scene_{idx:02d}_bg.png"
             stage_png = work_dir / f"scene_{idx:02d}_stage.png"
@@ -1257,40 +1287,45 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 stage_png,
                 design=design,
                 scene_index=idx,
-                background_image_path=render_photo_path,
+                background_image_path=None if scene_text_only else render_photo_path,
                 category_label=badge_label,
                 language=language,
             )
-            if render_photo_path and not used_real_photo:
+            if not scene_text_only and render_photo_path and not used_real_photo:
                 diag_status = "download_failed"
                 diag_reason = "Downloaded image could not be rendered onto the media stage; fell back to broadcast graphic."
 
             final_dims = norm_dims if (norm_dims[0] and norm_dims[1]) else src_dims
             # Normalize status cleanly while keeping reason clear for Video Studio & auto-publish checks
-            if used_real_photo:
+            if scene_text_only:
+                used_real_photo = False
+                final_diag_status = "text_only_approved"
+                eff_rights = "text_only_approved"
+            elif used_real_photo:
                 final_diag_status = "rendered"
+                raw_rights = str(scene.get("image_rights_status") or "").strip().lower()
+                if raw_rights in ("authorized", "rights_pending"):
+                    eff_rights = raw_rights
+                else:
+                    lic_low = photo_credit.lower()
+                    if lic_low and "verify editorial rights" not in lic_low and any(
+                        k in lic_low for k in ("cc-by", "cc0", "creative commons", "public domain", "owned", "licensed", "authorized")
+                    ):
+                        eff_rights = "authorized"
+                    else:
+                        eff_rights = "rights_pending"
             elif diag_status == "fallback_no_url":
                 final_diag_status = "restricted" if ("aggregator" in diag_reason.lower() or "restricted" in diag_reason.lower()) else "missing"
+                eff_rights = "missing"
             elif diag_status in ("fallback_ineligible_url",) and ("aggregator" in diag_reason.lower() or "http instead of https" in diag_reason.lower()):
                 final_diag_status = "restricted"
+                eff_rights = "missing"
             elif diag_status in ("fallback_og_failed",):
                 final_diag_status = "restricted" if "aggregator" in diag_reason.lower() else "missing"
+                eff_rights = "missing"
             else:
                 final_diag_status = "download_failed"
-
-            raw_rights = str(scene.get("image_rights_status") or "").strip().lower()
-            if not used_real_photo:
                 eff_rights = "missing"
-            elif raw_rights in ("authorized", "rights_pending"):
-                eff_rights = raw_rights
-            else:
-                lic_low = photo_credit.lower()
-                if lic_low and "verify editorial rights" not in lic_low and any(
-                    k in lic_low for k in ("cc-by", "cc0", "creative commons", "public domain", "owned", "licensed", "authorized")
-                ):
-                    eff_rights = "authorized"
-                else:
-                    eff_rights = "rights_pending"
 
             image_diagnostics.append(
                 {
@@ -1298,15 +1333,20 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                     "scene_index": idx,
                     "source_article_id": sc_article_id,
                     "origin": origin,
-                    "source_url": chosen_url,
+                    "source_url": "" if scene_text_only else chosen_url,
                     "status": final_diag_status,
-                    "downloaded": downloaded_ok,
-                    "rendered": used_real_photo,
+                    "downloaded": False if scene_text_only else downloaded_ok,
+                    "rendered": False if scene_text_only else used_real_photo,
+                    "text_only_approved": scene_text_only,
                     "rights_status": eff_rights,
-                    "reason": "" if used_real_photo else (diag_reason or "No licensed image available."),
-                    "photo_credit": photo_credit if used_real_photo else "",
-                    "file_bytes": bg_photo_path.stat().st_size if (bg_photo_path and bg_photo_path.exists()) else 0,
-                    "dimensions": f"{final_dims[0]}x{final_dims[1]}" if final_dims[0] and final_dims[1] else "",
+                    "reason": (
+                        diag_reason
+                        if scene_text_only
+                        else ("" if used_real_photo else (diag_reason or "No licensed image available."))
+                    ),
+                    "photo_credit": "" if scene_text_only else (photo_credit if used_real_photo else ""),
+                    "file_bytes": 0 if scene_text_only else (bg_photo_path.stat().st_size if (bg_photo_path and bg_photo_path.exists()) else 0),
+                    "dimensions": "" if scene_text_only else (f"{final_dims[0]}x{final_dims[1]}" if final_dims[0] and final_dims[1] else ""),
                 }
             )
 
@@ -1406,6 +1446,13 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
         ffprobe_report["subtitle_format"] = "ass_v4plus"
         ffprobe_report["subtitle_alignment"] = ass_method
         ffprobe_report["image_diagnostics"] = image_diagnostics
+        text_only_scenes_count = sum(1 for d in image_diagnostics if d.get("text_only_approved"))
+        pure_text_only_render = bool(
+            (image_diagnostics and text_only_scenes_count == len(image_diagnostics))
+            or (not image_diagnostics and project_text_only)
+        )
+        ffprobe_report["text_only_mode"] = pure_text_only_render
+        ffprobe_report["text_only_scenes"] = text_only_scenes_count
         ffprobe_report["images_downloaded"] = sum(
             1 for d in image_diagnostics if d.get("downloaded") or d["status"] in ("downloaded", "rendered")
         )
@@ -1424,9 +1471,16 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
 
         primary_article_id = articles[0]["id"] if articles and articles[0].get("id") else ""
         attribution_parts = [p for p in [sources_summary, f"Lang: {language.upper()}", f"Tpl: {design['template_id']}"] if p]
+        if pure_text_only_render:
+            attribution_parts.append("Mode: text_only_graphic")
         if primary_article_id:
             attribution_parts.append(f"Article: {primary_article_id}")
         media_attribution = " | ".join(attribution_parts)[:250]
+        media_license = (
+            f"Text-Only Graphic Reel ({design['template_name']}) / TTS: {tts_result.provider_name}"
+            if pure_text_only_render
+            else f"Broadcast Reel ({design['template_name']}) / TTS: {tts_result.provider_name}"
+        )
 
         media_rec = client.register_media_asset(
             job_id,
@@ -1442,7 +1496,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 "height": ffprobe_report["height"],
                 "duration_seconds": ffprobe_report["duration"],
                 "is_ai_generated": True,
-                "license_name": f"Broadcast Reel ({design['template_name']}) / TTS: {tts_result.provider_name}",
+                "license_name": media_license[:120],
                 "attribution_text": media_attribution,
             },
         )
@@ -1466,6 +1520,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 "media_asset_ids": [media_rec["id"]],
                 "dry_run": dry_run,
                 "schedule": bool(payload.get("schedule", False)) and not dry_run,
+                "target_draft_id": str(payload.get("target_draft_id") or "") or None,
                 "subtitles_srt": srt_text,
                 "actual_duration_seconds": ffprobe_report["duration"],
                 "ffprobe_report": ffprobe_report,

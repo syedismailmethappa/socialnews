@@ -32,6 +32,7 @@ from apps.news.rights import (
     check_article_rights_for_publishing,
     clear_video_rerender_flag,
     get_article_effective_rights_status,
+    record_invalidated_media_asset,
 )
 from apps.publishing.models import ContentDraft, ScheduledPost
 from apps.publishing.scheduler import (
@@ -410,6 +411,12 @@ class WorkerJobContextView(APIView):
             matched_broadcast = BROADCAST_TEMPLATE_MAP.get(resolved_broadcast_id) or BROADCAST_TEMPLATE_MAP["modern_news"]
             broadcast_tpl_data = dict(matched_broadcast)
 
+        all_articles_text_only = bool(articles) and all(
+            bool(getattr(art, "text_only_approved", False)) for art in articles
+        )
+        vp_ds_pre = sanitize_design_settings(vp_obj.design_settings) if (vp_obj and isinstance(vp_obj.design_settings, dict)) else {}
+        context_text_only = bool(vp_ds_pre.get("text_only_approved", False)) or all_articles_text_only
+
         summaries = {
             s.article_id: s
             for s in NewsSummary.objects.filter(article_id__in=[a.id for a in articles], language=language)
@@ -417,8 +424,9 @@ class WorkerJobContextView(APIView):
         articles_data = []
         for art in articles:
             s = summaries.get(art.id)
+            art_text_only = bool(getattr(art, "text_only_approved", False)) or context_text_only
             art_img_url = (art.image_url or "").strip()
-            art_rights = get_article_effective_rights_status(art)
+            art_rights = "text_only_approved" if art_text_only else get_article_effective_rights_status(art)
             articles_data.append(
                 {
                     "id": str(art.id),
@@ -433,14 +441,15 @@ class WorkerJobContextView(APIView):
                     "publisher_name": art.publisher_name,
                     "canonical_url": art.canonical_url,
                     "aggregator_url": getattr(art, "aggregator_url", "") or "",
-                    "image_url": art_img_url,
-                    "image_source": getattr(art, "image_source", "") or "",
-                    "image_credit": getattr(art, "image_credit", "") or "",
-                    "image_license": art.image_license,
-                    "image_license_type": getattr(art, "image_license_type", "") or "",
+                    "image_url": "" if art_text_only else art_img_url,
+                    "image_source": "text_only_graphic" if art_text_only else (getattr(art, "image_source", "") or ""),
+                    "image_credit": "" if art_text_only else (getattr(art, "image_credit", "") or ""),
+                    "image_license": "" if art_text_only else art.image_license,
+                    "image_license_type": "" if art_text_only else (getattr(art, "image_license_type", "") or ""),
                     "image_rights_status": art_rights,
-                    "image_status": getattr(art, "image_status", "") or "",
-                    "text_only_approved": bool(getattr(art, "text_only_approved", False)),
+                    "image_status": "text_only_approved" if art_text_only else (getattr(art, "image_status", "") or ""),
+                    "text_only_approved": art_text_only,
+                    "text_only_reason": (getattr(art, "text_only_reason", "") or "") if art_text_only else "",
                     "verification_status": art.verification_status,
                     "is_sensitive": art.is_sensitive,
                 }
@@ -452,7 +461,7 @@ class WorkerJobContextView(APIView):
         if vp_obj:
             vp = vp_obj
             default_category = articles[0].category if articles else "Daily Recap"
-            ds = sanitize_design_settings(vp.design_settings) if isinstance(vp.design_settings, dict) else {}
+            ds = vp_ds_pre
             scene_overrides = ds.get("scene_image_overrides") if isinstance(ds.get("scene_image_overrides"), dict) else {}
             default_bg_url = str(ds.get("background_image_url") or "").strip()
             resolved_vp_tpl_id = (
@@ -460,7 +469,12 @@ class WorkerJobContextView(APIView):
                 or _normalize_broadcast_template_id(vp.template_id)
                 or pick_default_template_id(language, video_type=vp.video_type, category=default_category)
             )
-            text_only_approved = bool(ds.get("text_only_approved", False))
+            text_only_approved = context_text_only
+            if text_only_approved:
+                ds = dict(ds)
+                ds["text_only_approved"] = True
+                ds["background_image_url"] = ""
+                ds["scene_image_overrides"] = {}
             video_project_data = {
                 "id": str(vp.id),
                 "title": vp.title,
@@ -488,11 +502,19 @@ class WorkerJobContextView(APIView):
                 else:
                     sc_article = None
 
-                override_url = str(scene_overrides.get(sc_id) or "").strip()
-                asset_url = sc.media_asset.url if (sc.media_asset and sc.media_asset.url) else ""
-                sc_art_img = (sc_article.image_url or "").strip() if sc_article else ""
+                sc_text_only = bool(
+                    text_only_approved or (sc_article and getattr(sc_article, "text_only_approved", False))
+                )
+                override_url = "" if sc_text_only else str(scene_overrides.get(sc_id) or "").strip()
+                asset_url = "" if sc_text_only else (sc.media_asset.url if (sc.media_asset and sc.media_asset.url) else "")
+                sc_art_img = "" if sc_text_only else ((sc_article.image_url or "").strip() if sc_article else "")
 
-                if override_url:
+                if sc_text_only:
+                    sc_img = ""
+                    sc_origin = "text_only_graphic"
+                    sc_lic = ""
+                    sc_rights = "text_only_approved"
+                elif override_url:
                     sc_img = override_url
                     sc_origin = "scene_override"
                     sc_lic = sc.source_credit or ""
@@ -548,13 +570,13 @@ class WorkerJobContextView(APIView):
                         "image_url": sc_img,
                         "image_origin": sc_origin,
                         "image_license": sc_lic,
-                        "image_source": (getattr(sc_article, "image_source", "") or "") if sc_article else "",
-                        "image_credit": (getattr(sc_article, "image_credit", "") or "") if sc_article else "",
-                        "image_license_type": (getattr(sc_article, "image_license_type", "") or "") if sc_article else "",
+                        "image_source": "text_only_graphic" if sc_text_only else ((getattr(sc_article, "image_source", "") or "") if sc_article else ""),
+                        "image_credit": "" if sc_text_only else ((getattr(sc_article, "image_credit", "") or "") if sc_article else ""),
+                        "image_license_type": "" if sc_text_only else ((getattr(sc_article, "image_license_type", "") or "") if sc_article else ""),
                         "image_rights_status": sc_rights,
-                        "text_only_approved": bool(getattr(sc_article, "text_only_approved", False)) if sc_article else False,
+                        "text_only_approved": sc_text_only,
                         "article_image_url": sc_art_img,
-                        "article_url": (sc_article.canonical_url if sc_article else ""),
+                        "article_url": "" if sc_text_only else (sc_article.canonical_url if sc_article else ""),
                         "article_publisher": (sc_article.publisher_name if sc_article else ""),
                     }
                 )
@@ -631,7 +653,17 @@ class WorkerRegisterMediaView(APIView):
         )
         vp_uuid = _parse_uuid((job.payload or {}).get("video_project_id"))
         if vp_uuid and asset.asset_type == MediaAsset.AssetType.VIDEO:
-            VideoProject.objects.filter(id=vp_uuid, workspace=job.workspace).update(output_media=asset)
+            vp = VideoProject.objects.filter(id=vp_uuid, workspace=job.workspace).first()
+            if vp:
+                prev_media_id = str(vp.output_media_id) if vp.output_media_id else ""
+                ds = dict(vp.design_settings) if isinstance(vp.design_settings, dict) else {}
+                if prev_media_id and prev_media_id != str(asset.id):
+                    ds["previous_output_media_id"] = prev_media_id
+                    if ds.get("requires_rerender"):
+                        record_invalidated_media_asset(ds, prev_media_id)
+                vp.output_media = asset
+                vp.design_settings = ds
+                vp.save(update_fields=["output_media", "design_settings", "updated_at"])
         return Response({"id": str(asset.id), "url": asset.url}, status=status.HTTP_201_CREATED)
 
 
@@ -664,23 +696,38 @@ class WorkerCreateDraftView(APIView):
             for a in articles
         )
 
-        # Block automatic scheduling/publishing when required news photos are missing or rights are pending
-        # unless the editor explicitly enabled text_only_approved on the VideoProject.
+        # Block automatic scheduling/publishing when required news photos are missing,
+        # unauthorized photos were actually rendered into the MP4, or rights are pending.
         auto_publish_blocked_reason = ""
         incoming_report = request.data.get("ffprobe_report")
         effective_report = incoming_report if isinstance(incoming_report, dict) else (
             vp_for_links.ffprobe_report if (vp_for_links and isinstance(vp_for_links.ffprobe_report, dict)) else {}
         )
-        vp_ds = vp_for_links.design_settings if (vp_for_links and isinstance(vp_for_links.design_settings, dict)) else {}
-        text_only_approved = bool(vp_ds.get("text_only_approved", False))
-        if vp_for_links and not text_only_approved:
-            diags = effective_report.get("image_diagnostics") if isinstance(effective_report.get("image_diagnostics"), list) else []
-            rendered_count = sum(
-                1 for d in diags if isinstance(d, dict) and (d.get("rendered") or d.get("status") in ("rendered", "downloaded"))
+        vp_ds = dict(vp_for_links.design_settings) if (vp_for_links and isinstance(vp_for_links.design_settings, dict)) else {}
+        all_articles_text_only = bool(articles) and all(
+            bool(getattr(a, "text_only_approved", False)) for a in articles
+        )
+        text_only_approved = bool(vp_ds.get("text_only_approved", False)) or all_articles_text_only
+        diags = effective_report.get("image_diagnostics") if isinstance(effective_report.get("image_diagnostics"), list) else []
+        rendered_unauthorized_photo = any(
+            isinstance(d, dict)
+            and bool(d.get("rendered"))
+            and str(d.get("rights_status") or "").strip().lower() in {"rights_pending", "rejected"}
+            for d in diags
+        )
+        if rendered_unauthorized_photo:
+            auto_publish_blocked_reason = (
+                "Automatic publishing blocked: rendered MP4 still contains a photograph with unresolved or rejected rights. "
+                "Re-render in text-only mode or approve image rights first."
             )
-            missing_scene_count = sum(
-                1 for d in diags if isinstance(d, dict) and not (d.get("rendered") or d.get("status") in ("rendered", "downloaded"))
-            )
+        elif vp_for_links and not text_only_approved:
+            def _diag_satisfied(d: dict) -> bool:
+                if d.get("rendered") or d.get("status") in ("rendered", "downloaded"):
+                    return True
+                return bool(d.get("text_only_approved") or d.get("status") == "text_only_approved")
+
+            satisfied_count = sum(1 for d in diags if isinstance(d, dict) and _diag_satisfied(d))
+            missing_scene_count = sum(1 for d in diags if isinstance(d, dict) and not _diag_satisfied(d))
             article_rights_errors = []
             for a in articles:
                 ok_rights, err_rights = check_article_rights_for_publishing(a)
@@ -693,7 +740,7 @@ class WorkerCreateDraftView(APIView):
                 bool((a.image_url or "").strip()) and get_article_effective_rights_status(a) in {"rights_pending", "rejected"}
                 for a in articles
             )
-            if diags and rendered_count == 0:
+            if diags and satisfied_count == 0:
                 auto_publish_blocked_reason = (
                     "Automatic publishing blocked: no verified news photo was rendered. "
                     "Upload a licensed photo or explicitly enable text-only approval in Video Studio."
@@ -736,16 +783,48 @@ class WorkerCreateDraftView(APIView):
             if dry_run
             else (ContentDraft.Status.SCHEDULED if auto_eligible else ContentDraft.Status.AWAITING_REVIEW)
         )
-        draft = ContentDraft.objects.create(
-            workspace=ws,
-            title=str(request.data.get("title") or "Generated News Draft")[:200],
-            post_type=str(request.data.get("post_type") or ContentDraft.PostType.IMAGE),
-            language=str(request.data.get("language") or "en")[:8],
-            caption=str(request.data.get("caption") or ""),
-            hashtags=list(request.data.get("hashtags") or [])[:15],
-            source_attribution=str(request.data.get("source_attribution") or "")[:255],
-            status=initial_status,
+        # Attach fresh MP4 directly to the target non-published draft (explicit ID or draft holding the replaced render)
+        target_draft_uuid = _parse_uuid(
+            request.data.get("target_draft_id") or (job.payload or {}).get("target_draft_id")
         )
+        prev_media_uuid = _parse_uuid(vp_ds.get("previous_output_media_id"))
+        draft = None
+        if target_draft_uuid:
+            draft = (
+                ContentDraft.objects.filter(workspace=ws, id=target_draft_uuid)
+                .exclude(status__in=[ContentDraft.Status.PUBLISHED, ContentDraft.Status.PROCESSING])
+                .first()
+            )
+        if draft is None and prev_media_uuid:
+            draft = (
+                ContentDraft.objects.filter(workspace=ws, media_assets__id=prev_media_uuid)
+                .exclude(status__in=[ContentDraft.Status.PUBLISHED, ContentDraft.Status.PROCESSING])
+                .order_by("-updated_at")
+                .first()
+            )
+
+        if draft is not None:
+            draft.title = str(request.data.get("title") or draft.title or "Generated News Draft")[:200]
+            draft.post_type = str(request.data.get("post_type") or draft.post_type or ContentDraft.PostType.IMAGE)
+            draft.language = str(request.data.get("language") or draft.language or "en")[:8]
+            if request.data.get("caption"):
+                draft.caption = str(request.data["caption"])
+            if request.data.get("hashtags"):
+                draft.hashtags = list(request.data["hashtags"])[:15]
+            if request.data.get("source_attribution"):
+                draft.source_attribution = str(request.data["source_attribution"])[:255]
+            draft.save()
+        else:
+            draft = ContentDraft.objects.create(
+                workspace=ws,
+                title=str(request.data.get("title") or "Generated News Draft")[:200],
+                post_type=str(request.data.get("post_type") or ContentDraft.PostType.IMAGE),
+                language=str(request.data.get("language") or "en")[:8],
+                caption=str(request.data.get("caption") or ""),
+                hashtags=list(request.data.get("hashtags") or [])[:15],
+                source_attribution=str(request.data.get("source_attribution") or "")[:255],
+                status=initial_status,
+            )
         if articles:
             draft.articles.set(articles)
         if assets:
@@ -764,7 +843,7 @@ class WorkerCreateDraftView(APIView):
             if request.data.get("ffprobe_report"):
                 update_fields["ffprobe_report"] = request.data["ffprobe_report"]
             VideoProject.objects.filter(id=vp_uuid, workspace=ws).update(**update_fields)
-            if vp_for_links:
+            if vp_for_links and not rendered_unauthorized_photo:
                 vp_for_links.refresh_from_db()
                 clear_video_rerender_flag(vp_for_links)
 
