@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from datetime import datetime, timezone
@@ -69,6 +70,10 @@ IMAGE_FORMATS = {"png", "jpg", "webp"}
 AUDIO_FORMATS = {"mp3", "wav", "aac"}
 CLOSING_CARD_SECONDS = 2.8
 
+_URL_QUERY_RE = re.compile(r"(https?://[^\s'\"?]+)\?[^\s'\"]+")
+_LEADING_LABELS_RE = re.compile(r"^(?:\[[^\[\]]+\])+")
+_TRAILING_LABELS_RE = re.compile(r"(?:\[[^\[\]]+\])+$")
+
 
 class VideoWorkerError(RuntimeError):
     """Raised when FFmpeg, TTS, Gemini script generation, validation, or upload fails."""
@@ -81,11 +86,136 @@ def check_media_tools() -> dict[str, bool]:
     }
 
 
+def _sanitize_debug_text(text: str, max_len: int = 1200) -> str:
+    """Strip URL query strings/tokens and truncate debug logs safely."""
+    cleaned = _URL_QUERY_RE.sub(r"\1?<redacted>", text or "")
+    cleaned = re.sub(r"(Bearer\s+)[A-Za-z0-9._\-]+", r"\1<redacted>", cleaned, flags=re.IGNORECASE)
+    if len(cleaned) > max_len:
+        return cleaned[-max_len:]
+    return cleaned
+
+
+def _split_respecting_quotes(expr: str, sep: str) -> list[str]:
+    """Split an FFmpeg filter expression on `sep` outside single-quoted segments and escapes."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    escaped = False
+    for ch in expr:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            buf.append(ch)
+            escaped = True
+            continue
+        if ch == "'":
+            in_single = not in_single
+            buf.append(ch)
+            continue
+        if ch == sep and not in_single:
+            parts.append("".join(buf))
+            buf = []
+            continue
+        buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
+def _build_filter_chain(
+    inputs: str | list[str],
+    filters: list[str],
+    outputs: str | list[str],
+) -> str:
+    """
+    Construct a single validated FFmpeg filter chain from nonempty filter expressions.
+    Prevents leading/trailing commas like `[tmp2],format=yuv420p[vout]` or `fade=...,`.
+    """
+    in_str = "".join(inputs) if isinstance(inputs, list) else inputs
+    out_str = "".join(outputs) if isinstance(outputs, list) else outputs
+    clean_filters: list[str] = []
+    for raw in filters:
+        item = (raw or "").strip()
+        if not item:
+            continue
+        item = item.strip(",")
+        if not item:
+            continue
+        clean_filters.append(item)
+    if not clean_filters:
+        raise VideoWorkerError(
+            f"Cannot build FFmpeg filter chain with no filters (inputs={in_str!r}, outputs={out_str!r})."
+        )
+    return f"{in_str}{','.join(clean_filters)}{out_str}"
+
+
+def _validate_filter_graph(filter_graph: str, label: str = "filter_graph") -> str:
+    """
+    Validate an FFmpeg `-filter_complex` string before invocation.
+    Preserves quoted expressions, escaped Windows paths, and link labels while rejecting
+    empty chains (`;;`), trailing/leading semicolons, or empty filters (`,`, `[lbl],fmt`).
+    """
+    graph = (filter_graph or "").strip()
+    if not graph:
+        raise VideoWorkerError(f"FFmpeg step '{label}' produced an empty filter_complex graph.")
+    if graph.startswith(";") or graph.endswith(";"):
+        raise VideoWorkerError(
+            f"FFmpeg step '{label}' filter_complex has leading or trailing semicolon: {_sanitize_debug_text(graph, 500)}"
+        )
+
+    chains = _split_respecting_quotes(graph, ";")
+    for c_idx, chain in enumerate(chains, start=1):
+        c = chain.strip()
+        if not c:
+            raise VideoWorkerError(
+                f"FFmpeg step '{label}' has empty filter chain #{c_idx}: {_sanitize_debug_text(graph, 500)}"
+            )
+        # Strip leading/trailing [label] pads to inspect individual filter nodes safely
+        core = _LEADING_LABELS_RE.sub("", c).strip()
+        core = _TRAILING_LABELS_RE.sub("", core).strip()
+        if not core:
+            raise VideoWorkerError(
+                f"FFmpeg step '{label}' filter chain #{c_idx} contains labels without a filter: {c!r}"
+            )
+        if core.startswith(",") or core.endswith(","):
+            raise VideoWorkerError(
+                f"FFmpeg step '{label}' filter chain #{c_idx} has empty leading/trailing filter: {c!r}"
+            )
+        filters = _split_respecting_quotes(core, ",")
+        for f_idx, flt in enumerate(filters, start=1):
+            node = flt.strip()
+            if not node:
+                raise VideoWorkerError(
+                    f"FFmpeg step '{label}' filter chain #{c_idx} node #{f_idx} is empty: {c!r}"
+                )
+    return graph
+
+
+def _join_filter_graph(chains: list[str], label: str = "filter_graph") -> str:
+    """Join nonempty filter chains with `;` and validate the resulting graph."""
+    clean_chains = [c.strip() for c in chains if (c or "").strip()]
+    return _validate_filter_graph(";".join(clean_chains), label=label)
+
+
+def _extract_filter_graph_from_args(args: list[str]) -> str:
+    for i, token in enumerate(args):
+        if token == "-filter_complex" and i + 1 < len(args):
+            return args[i + 1]
+    return ""
+
+
 def _run_ffmpeg(args: list[str], label: str) -> None:
+    fg = _extract_filter_graph_from_args(args)
+    if fg:
+        _validate_filter_graph(fg, label=label)
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args]
     res = subprocess.run(cmd, capture_output=True, text=True, shell=False)
     if res.returncode != 0:
-        raise VideoWorkerError(f"FFmpeg step '{label}' failed: {(res.stderr or res.stdout)[-800:]}")
+        err_tail = _sanitize_debug_text(res.stderr or res.stdout or "(no stderr)", max_len=900)
+        fg_diag = f"\nFilter graph: {_sanitize_debug_text(fg, max_len=900)}" if fg else ""
+        print(f"[FFMPEG_ERROR] stage={label} rc={res.returncode}{fg_diag}\nStderr: {err_tail}")
+        raise VideoWorkerError(f"FFmpeg step '{label}' failed (rc={res.returncode}): {err_tail}{fg_diag}")
 
 
 def validate_video_with_ffprobe(mp4_path: Path) -> dict[str, Any]:
@@ -283,6 +413,153 @@ def _escape_ffmpeg_sub_path(path: Path) -> str:
     return str(path).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
 
 
+def _build_scene_clip_filter_graph(
+    *,
+    duration_sec: float,
+    scene_idx: int,
+    stage_idx: int | None = None,
+    badge_idx: int | None = None,
+    transition_style: str = "crossfade",
+    is_closing: bool = False,
+) -> tuple[str, float, int]:
+    """
+    Build and validate the `-filter_complex` graph for a single broadcast scene clip.
+    Returns (filter_graph, clamped_duration, frame_count).
+    """
+    dur = max(2.2, float(duration_sec))
+    frames = max(60, int(round(dur * TARGET_FPS)))
+    fade_out_start = max(0.25, dur - 0.35)
+
+    # Alternate 4 subtle Ken Burns motion curves so consecutive scenes feel dynamic
+    mode = scene_idx % 4
+    if is_closing:
+        zoom_expr = "min(zoom+0.00045,1.045)"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = "ih/2-(ih/zoom/2)"
+    elif mode == 1:
+        zoom_expr = "min(zoom+0.00070,1.085)"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = "ih/2-(ih/zoom/2)"
+    elif mode == 2:
+        zoom_expr = "if(lte(zoom,1.0),1.085,max(1.001,zoom-0.00065))"
+        x_expr = f"(iw-iw/zoom)*0.22+(iw-iw/zoom)*0.56*(on/{frames})"
+        y_expr = "ih/2-(ih/zoom/2)"
+    elif mode == 3:
+        zoom_expr = "min(zoom+0.00060,1.075)"
+        x_expr = f"(iw-iw/zoom)*0.78-(iw-iw/zoom)*0.56*(on/{frames})"
+        y_expr = "ih/2-(ih/zoom/2)"
+    else:
+        zoom_expr = "min(zoom+0.00055,1.065)"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = "(ih-ih/zoom)*0.36"
+
+    sy0, sy1 = ZONE_MEDIA_STAGE
+    stage_w = CONTENT_WIDTH
+    stage_h = sy1 - sy0
+
+    # Subtle ambient background motion (stronger Ken Burns runs inside the 952x690 media stage)
+    bg_zoom = "min(zoom+0.00025,1.025)" if stage_idx is not None else zoom_expr
+    chains: list[str] = [
+        _build_filter_chain(
+            "[0:v]",
+            [
+                f"scale={TARGET_WIDTH * 2}:{TARGET_HEIGHT * 2}",
+                f"zoompan=z='{bg_zoom}':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                f"s={TARGET_WIDTH}x{TARGET_HEIGHT}:fps={TARGET_FPS}",
+                "format=rgba",
+            ],
+            "[bg]",
+        )
+    ]
+
+    cur = "[bg]"
+    if stage_idx is not None:
+        chains.append(
+            _build_filter_chain(
+                f"[{stage_idx}:v]",
+                [
+                    f"scale={stage_w * 2}:{stage_h * 2}",
+                    f"zoompan=z='{zoom_expr}':d={frames}:x='{x_expr}':y='{y_expr}':"
+                    f"s={stage_w}x{stage_h}:fps={TARGET_FPS}",
+                    "format=rgba",
+                ],
+                "[stg]",
+            )
+        )
+        chains.append(
+            _build_filter_chain(
+                [cur, "[stg]"],
+                [f"overlay=x={SAFE_MARGIN_LEFT}:y={sy0}:shortest=1"],
+                "[with_stg]",
+            )
+        )
+        cur = "[with_stg]"
+
+    if is_closing:
+        # Smooth upward ease-out glide + fade-in for the closing ISMA NEWS logo/CTA card
+        chains.append(
+            _build_filter_chain(
+                "[1:v]",
+                ["format=rgba", "fade=t=in:st=0.04:d=0.45:alpha=1"],
+                "[ov]",
+            )
+        )
+        glide_y = "if(lt(t,0.52),38*pow(1-t/0.52,3),0)"
+        chains.append(
+            _build_filter_chain(
+                [cur, "[ov]"],
+                [f"overlay=x=0:y='{glide_y}':eval=frame:shortest=1"],
+                "[tmp1]",
+            )
+        )
+    else:
+        chains.append(
+            _build_filter_chain(
+                "[1:v]",
+                ["format=rgba", "fade=t=in:st=0.05:d=0.36:alpha=1"],
+                "[ov]",
+            )
+        )
+        chains.append(
+            _build_filter_chain(
+                [cur, "[ov]"],
+                ["overlay=0:0:shortest=1"],
+                "[tmp1]",
+            )
+        )
+    cur = "[tmp1]"
+
+    if badge_idx is not None:
+        chains.append(
+            _build_filter_chain(
+                f"[{badge_idx}:v]",
+                ["format=rgba", "fade=t=in:st=0:d=0.22:alpha=1"],
+                "[bdg]",
+            )
+        )
+        slide_x = "if(lt(t,0.42),-380+380*(1-pow(1-t/0.42,3)),0)"
+        chains.append(
+            _build_filter_chain(
+                [cur, "[bdg]"],
+                [f"overlay=x='{slide_x}':y=0:eval=frame:shortest=1"],
+                "[tmp2]",
+            )
+        )
+        cur = "[tmp2]"
+
+    tail_filters: list[str] = []
+    if transition_style == "fade":
+        tail_filters.append("fade=t=in:st=0:d=0.28")
+        tail_filters.append(f"fade=t=out:st={fade_out_start:.2f}:d=0.35")
+    elif is_closing:
+        tail_filters.append(f"fade=t=out:st={max(0.4, dur - 0.5):.2f}:d=0.45")
+    tail_filters.append("format=yuv420p")
+    chains.append(_build_filter_chain(cur, tail_filters, "[vout]"))
+
+    graph = _join_filter_graph(chains, label=f"scene_clip_{scene_idx}")
+    return graph, dur, frames
+
+
 def _render_animated_scene_clip(
     bg_png: Path,
     overlay_png: Path,
@@ -304,36 +581,6 @@ def _render_animated_scene_clip(
       - Subtle scene exit fade when transition_style='fade'
     """
     dur = max(2.2, float(duration_sec))
-    frames = max(60, int(round(dur * TARGET_FPS)))
-    fade_out_start = max(0.25, dur - 0.35)
-
-    # Alternate 4 subtle Ken Burns motion curves so consecutive scenes feel dynamic
-    mode = scene_idx % 4
-    if is_closing:
-        zoom_expr = "min(zoom+0.00045,1.045)"
-        x_expr = "iw/2-(iw/zoom/2)"
-        y_expr = "ih/2-(ih/zoom/2)"
-    elif mode == 1:
-        zoom_expr = "min(zoom+0.00070,1.085)"
-        x_expr = "iw/2-(iw/zoom/2)"
-        y_expr = "ih/2-(ih/zoom/2)"
-    elif mode == 2:
-        zoom_expr = "if(lte(zoom,1.0),1.085,max(1.001,zoom-0.00065))"
-        x_expr = "(iw-iw/zoom)*0.22+(iw-iw/zoom)*0.56*(on/" + str(frames) + ")"
-        y_expr = "ih/2-(ih/zoom/2)"
-    elif mode == 3:
-        zoom_expr = "min(zoom+0.00060,1.075)"
-        x_expr = "(iw-iw/zoom)*0.78-(iw-iw/zoom)*0.56*(on/" + str(frames) + ")"
-        y_expr = "ih/2-(ih/zoom/2)"
-    else:
-        zoom_expr = "min(zoom+0.00055,1.065)"
-        x_expr = "iw/2-(iw/zoom/2)"
-        y_expr = "(ih-ih/zoom)*0.36"
-
-    sy0, sy1 = ZONE_MEDIA_STAGE
-    stage_w = CONTENT_WIDTH
-    stage_h = sy1 - sy0
-
     inputs = ["-i", str(bg_png), "-loop", "1", "-t", f"{dur:.3f}", "-i", str(overlay_png)]
     next_in = 2
     stage_idx = None
@@ -347,52 +594,19 @@ def _render_animated_scene_clip(
         badge_idx = next_in
         next_in += 1
 
-    # Subtle ambient background motion (faster/stronger inside dedicated media stage when present)
-    bg_zoom = "min(zoom+0.00025,1.025)" if stage_idx is not None else zoom_expr
-    filter_parts = [
-        f"[0:v]scale={TARGET_WIDTH * 2}:{TARGET_HEIGHT * 2},"
-        f"zoompan=z='{bg_zoom}':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-        f"s={TARGET_WIDTH}x{TARGET_HEIGHT}:fps={TARGET_FPS},format=rgba[bg]"
-    ]
-
-    cur = "[bg]"
-    if stage_idx is not None:
-        filter_parts.append(
-            f"[{stage_idx}:v]scale={stage_w * 2}:{stage_h * 2},"
-            f"zoompan=z='{zoom_expr}':d={frames}:x='{x_expr}':y='{y_expr}':"
-            f"s={stage_w}x{stage_h}:fps={TARGET_FPS},format=rgba[stg]"
-        )
-        filter_parts.append(f"{cur}[stg]overlay=x={SAFE_MARGIN_LEFT}:y={sy0}:shortest=1[with_stg]")
-        cur = "[with_stg]"
-
-    if is_closing:
-        # Smooth upward ease-out glide + fade-in for the closing ISMA NEWS logo/CTA card
-        filter_parts.append("[1:v]format=rgba,fade=t=in:st=0.04:d=0.45:alpha=1[ov]")
-        glide_y = "if(lt(t,0.52),38*pow(1-t/0.52,3),0)"
-        filter_parts.append(f"{cur}[ov]overlay=x=0:y='{glide_y}':shortest=1[tmp1]")
-    else:
-        filter_parts.append("[1:v]format=rgba,fade=t=in:st=0.05:d=0.36:alpha=1[ov]")
-        filter_parts.append(f"{cur}[ov]overlay=0:0:shortest=1[tmp1]")
-    cur = "[tmp1]"
-
-    if badge_idx is not None:
-        filter_parts.append(f"[{badge_idx}:v]format=rgba,fade=t=in:st=0:d=0.22:alpha=1[bdg]")
-        slide_x = "if(lt(t,0.42),-380+380*(1-pow(1-t/0.42,3)),0)"
-        filter_parts.append(f"{cur}[bdg]overlay=x='{slide_x}':y=0:shortest=1[tmp2]")
-        cur = "[tmp2]"
-
-    tail_fx = ""
-    if transition_style == "fade":
-        tail_fx = f",fade=t=in:st=0:d=0.28,fade=t=out:st={fade_out_start:.2f}:d=0.35"
-    elif is_closing:
-        tail_fx = f",fade=t=out:st={max(0.4, dur - 0.5):.2f}:d=0.45"
-
-    filter_parts.append(f"{cur}{tail_fx},format=yuv420p[vout]")
+    filter_graph, dur, _frames = _build_scene_clip_filter_graph(
+        duration_sec=dur,
+        scene_idx=scene_idx,
+        stage_idx=stage_idx,
+        badge_idx=badge_idx,
+        transition_style=transition_style,
+        is_closing=is_closing,
+    )
 
     _run_ffmpeg(
         [
             *inputs,
-            "-filter_complex", ";".join(filter_parts),
+            "-filter_complex", filter_graph,
             "-map", "[vout]",
             "-t", f"{dur:.3f}",
             "-c:v", "libx264",
@@ -405,6 +619,30 @@ def _render_animated_scene_clip(
         ],
         f"scene_clip_{scene_idx}",
     )
+
+
+def _build_xfade_filter_graph(durations: list[float], transition_style: str) -> tuple[str, float]:
+    """Build and validate the scene-joining xfade `-filter_complex` graph."""
+    xfade_dur = 0.45
+    xfade_name = "slideleft" if transition_style == "slide" else "fade"
+    chains: list[str] = []
+    prev_label = "[0:v]"
+    running_end = durations[0]
+    for i in range(1, len(durations)):
+        # Ensure offset stays strictly positive and safe for shorter scenes
+        safe_d = min(xfade_dur, max(0.15, min(durations[i - 1], durations[i]) * 0.25))
+        offset = max(0.2, running_end - safe_d)
+        next_label = f"[xf{i}]" if i < len(durations) - 1 else "[vjoined]"
+        chains.append(
+            _build_filter_chain(
+                [prev_label, f"[{i}:v]"],
+                [f"xfade=transition={xfade_name}:duration={safe_d:.3f}:offset={offset:.3f}"],
+                next_label,
+            )
+        )
+        prev_label = next_label
+        running_end = offset + durations[i]
+    return _join_filter_graph(chains, label=f"xfade_{xfade_name}"), running_end
 
 
 def _join_scene_clips(
@@ -431,31 +669,18 @@ def _join_scene_clips(
         )
         return sum(durations)
 
-    xfade_dur = 0.45
     xfade_name = "slideleft" if transition_style == "slide" else "fade"
     inputs: list[str] = []
     for p in clip_paths:
         inputs.extend(["-i", str(p)])
 
-    filter_parts: list[str] = []
-    prev_label = "[0:v]"
-    running_end = durations[0]
-    for i in range(1, len(clip_paths)):
-        # Ensure offset stays strictly positive and safe for shorter scenes
-        safe_d = min(xfade_dur, max(0.15, min(durations[i - 1], durations[i]) * 0.25))
-        offset = max(0.2, running_end - safe_d)
-        next_label = f"[xf{i}]" if i < len(clip_paths) - 1 else "[vjoined]"
-        filter_parts.append(
-            f"{prev_label}[{i}:v]xfade=transition={xfade_name}:duration={safe_d:.3f}:offset={offset:.3f}{next_label}"
-        )
-        prev_label = next_label
-        running_end = offset + durations[i]
+    filter_graph, running_end = _build_xfade_filter_graph(durations, transition_style)
 
     try:
         _run_ffmpeg(
             [
                 *inputs,
-                "-filter_complex", ";".join(filter_parts),
+                "-filter_complex", filter_graph,
                 "-map", "[vjoined]",
                 "-c:v", "libx264",
                 "-preset", "veryfast",
@@ -479,6 +704,106 @@ def _join_scene_clips(
         return sum(durations)
 
 
+def _build_final_mux_filter_graph(
+    *,
+    ass_path: Path,
+    total_video_duration: float,
+    design: dict[str, Any],
+    include_bgm: bool = False,
+    fonts_dir: Path | None = None,
+) -> tuple[str, float]:
+    """Build and validate the final video+ASS+progress-bar+audio `-filter_complex` graph."""
+    accent_rgb = hex_to_rgb(design["accent_color"], (59, 130, 246))
+    accent_hex = f"0x{accent_rgb[0]:02X}{accent_rgb[1]:02X}{accent_rgb[2]:02X}"
+    py0, py1 = ZONE_PROGRESS_BAR
+    bar_h = max(6, py1 - py0)
+    bar_w = CONTENT_WIDTH
+    dur_safe = max(1.0, total_video_duration)
+    fade_out_start = max(0.5, dur_safe - 0.85)
+
+    bundled_fonts_dir = fonts_dir or (Path(__file__).resolve().parents[1] / "backend" / "assets" / "fonts")
+    fontsdir_opt = f":fontsdir='{_escape_ffmpeg_sub_path(bundled_fonts_dir)}'" if bundled_fonts_dir.exists() else ""
+    ass_filter = f"ass='{_escape_ffmpeg_sub_path(ass_path)}'{fontsdir_opt}"
+
+    # Animated left->right progress bar clipped cleanly inside a 952x10 transparent sub-canvas
+    # (works identically on FFmpeg 4.x through 9.1 on both Windows and Linux)
+    chains: list[str] = [
+        _build_filter_chain("[0:v]", [ass_filter], "[vsub]"),
+        _build_filter_chain(
+            "",
+            [f"color=c=black@0.0:s={bar_w}x{bar_h}:r={TARGET_FPS}:d={dur_safe:.3f}", "format=rgba"],
+            "[pbar_bg]",
+        ),
+        _build_filter_chain(
+            "",
+            [f"color=c={accent_hex}@0.98:s={bar_w}x{bar_h}:r={TARGET_FPS}:d={dur_safe:.3f}", "format=rgba"],
+            "[pbar_fg]",
+        ),
+        _build_filter_chain(
+            ["[pbar_bg]", "[pbar_fg]"],
+            [f"overlay=x='-w+w*min(1,t/{dur_safe:.3f})':y=0:eval=frame:shortest=1"],
+            "[pbar]",
+        ),
+        _build_filter_chain(
+            ["[vsub]", "[pbar]"],
+            [f"overlay=x={SAFE_MARGIN_LEFT}:y={py0}:shortest=1", "format=yuv420p"],
+            "[vout]",
+        ),
+    ]
+
+    bgm_vol = max(0.0, min(0.30, float(design.get("background_music_volume", 0.09))))
+    if include_bgm and bgm_vol > 0.005:
+        chains.append(
+            _build_filter_chain(
+                "[1:a]",
+                [
+                    "loudnorm=I=-16:TP=-1.5:LRA=11",
+                    f"apad=whole_dur={dur_safe:.3f}",
+                    "afade=t=in:st=0:d=0.35",
+                    f"afade=t=out:st={fade_out_start:.2f}:d=0.75",
+                ],
+                "[narr]",
+            )
+        )
+        chains.append(
+            _build_filter_chain(
+                "[2:a]",
+                [
+                    f"volume={bgm_vol:.3f}",
+                    f"atrim=0:{dur_safe:.3f}",
+                    "asetpts=PTS-STARTPTS",
+                    "afade=t=in:st=0:d=0.80",
+                    f"afade=t=out:st={fade_out_start:.2f}:d=0.85",
+                ],
+                "[bgm]",
+            )
+        )
+        chains.append(
+            _build_filter_chain(
+                ["[narr]", "[bgm]"],
+                ["amix=inputs=2:duration=first:dropout_transition=2", "alimiter=limit=0.95"],
+                "[aout]",
+            )
+        )
+    else:
+        chains.append(
+            _build_filter_chain(
+                "[1:a]",
+                [
+                    "loudnorm=I=-16:TP=-1.5:LRA=11",
+                    f"apad=whole_dur={dur_safe:.3f}",
+                    "afade=t=in:st=0:d=0.35",
+                    f"afade=t=out:st={fade_out_start:.2f}:d=0.75",
+                    "alimiter=limit=0.95",
+                ],
+                "[aout]",
+            )
+        )
+
+    label = "mux_broadcast_video_bgm_ass" if (include_bgm and bgm_vol > 0.005) else "mux_broadcast_video_ass"
+    return _join_filter_graph(chains, label=label), dur_safe
+
+
 def _mux_final_broadcast_mp4(
     *,
     joined_video: Path,
@@ -496,77 +821,34 @@ def _mux_final_broadcast_mp4(
       - Smooth fade-in/fade-out and final peak limiter to prevent clipping
       - Video padded cleanly to hold closing card while subtitles end strictly after narration
     """
-    accent_rgb = hex_to_rgb(design["accent_color"], (59, 130, 246))
-    accent_hex = f"0x{accent_rgb[0]:02X}{accent_rgb[1]:02X}{accent_rgb[2]:02X}"
-    py0, py1 = ZONE_PROGRESS_BAR
-    bar_h = max(6, py1 - py0)
-    bar_w = CONTENT_WIDTH
-    dur_safe = max(1.0, total_video_duration)
-    fade_out_start = max(0.5, dur_safe - 0.85)
-
-    bundled_fonts_dir = Path(__file__).resolve().parents[1] / "backend" / "assets" / "fonts"
-    fontsdir_opt = f":fontsdir='{_escape_ffmpeg_sub_path(bundled_fonts_dir)}'" if bundled_fonts_dir.exists() else ""
-    ass_filter = f"ass='{_escape_ffmpeg_sub_path(ass_path)}'{fontsdir_opt}"
-
-    # Animated left->right progress bar clipped cleanly inside a 952x8 transparent sub-canvas
-    # (works identically on FFmpeg 4.x through 7.x on both Windows and Linux)
-    video_chain = (
-        f"[0:v]{ass_filter}[vsub];"
-        f"color=c=black@0.0:s={bar_w}x{bar_h}:r={TARGET_FPS}:d={dur_safe:.3f},format=rgba[pbar_bg];"
-        f"color=c={accent_hex}@0.98:s={bar_w}x{bar_h}:r={TARGET_FPS}:d={dur_safe:.3f},format=rgba[pbar_fg];"
-        f"[pbar_bg][pbar_fg]overlay=x='-w+w*min(1,t/{dur_safe:.3f})':y=0:eval=frame:shortest=1[pbar];"
-        f"[vsub][pbar]overlay=x={SAFE_MARGIN_LEFT}:y={py0}:shortest=1,format=yuv420p[vout]"
+    bgm_vol = max(0.0, min(0.30, float(design.get("background_music_volume", 0.09))))
+    use_bgm = bool(bgm_path and bgm_path.exists() and bgm_vol > 0.005)
+    filter_graph, dur_safe = _build_final_mux_filter_graph(
+        ass_path=ass_path,
+        total_video_duration=total_video_duration,
+        design=design,
+        include_bgm=use_bgm,
     )
 
-    bgm_vol = max(0.0, min(0.30, float(design.get("background_music_volume", 0.09))))
-    if bgm_path and bgm_path.exists() and bgm_vol > 0.005:
-        audio_chain = (
-            f"[1:a]loudnorm=I=-16:TP=-1.5:LRA=11,apad=whole_dur={dur_safe:.3f},"
-            f"afade=t=in:st=0:d=0.35,afade=t=out:st={fade_out_start:.2f}:d=0.75[narr];"
-            f"[2:a]volume={bgm_vol:.3f},atrim=0:{dur_safe:.3f},asetpts=PTS-STARTPTS,"
-            f"afade=t=in:st=0:d=0.80,afade=t=out:st={fade_out_start:.2f}:d=0.85[bgm];"
-            f"[narr][bgm]amix=inputs=2:duration=first:dropout_transition=2,"
-            f"alimiter=limit=0.95[aout]"
-        )
-        _run_ffmpeg(
-            [
-                "-i", str(joined_video),
-                "-i", str(narration_audio),
-                "-stream_loop", "-1", "-i", str(bgm_path),
-                "-filter_complex", f"{video_chain};{audio_chain}",
-                "-map", "[vout]",
-                "-map", "[aout]",
-                "-t", f"{dur_safe:.3f}",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-b:v", "5000k", "-maxrate", "6500k", "-bufsize", "10000k",
-                "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
-                "-movflags", "+faststart",
-                str(final_mp4),
-            ],
-            "mux_broadcast_video_bgm_ass",
-        )
-    else:
-        audio_chain = (
-            f"[1:a]loudnorm=I=-16:TP=-1.5:LRA=11,apad=whole_dur={dur_safe:.3f},"
-            f"afade=t=in:st=0:d=0.35,afade=t=out:st={fade_out_start:.2f}:d=0.75,"
-            f"alimiter=limit=0.95[aout]"
-        )
-        _run_ffmpeg(
-            [
-                "-i", str(joined_video),
-                "-i", str(narration_audio),
-                "-filter_complex", f"{video_chain};{audio_chain}",
-                "-map", "[vout]",
-                "-map", "[aout]",
-                "-t", f"{dur_safe:.3f}",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-b:v", "5000k", "-maxrate", "6500k", "-bufsize", "10000k",
-                "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
-                "-movflags", "+faststart",
-                str(final_mp4),
-            ],
-            "mux_broadcast_video_ass",
-        )
+    inputs = ["-i", str(joined_video), "-i", str(narration_audio)]
+    if use_bgm and bgm_path is not None:
+        inputs.extend(["-stream_loop", "-1", "-i", str(bgm_path)])
+
+    _run_ffmpeg(
+        [
+            *inputs,
+            "-filter_complex", filter_graph,
+            "-map", "[vout]",
+            "-map", "[aout]",
+            "-t", f"{dur_safe:.3f}",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-b:v", "5000k", "-maxrate", "6500k", "-bufsize", "10000k",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
+            "-movflags", "+faststart",
+            str(final_mp4),
+        ],
+        "mux_broadcast_video_bgm_ass" if use_bgm else "mux_broadcast_video_ass",
+    )
 
 
 def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:

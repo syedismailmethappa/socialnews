@@ -669,12 +669,13 @@ def render_scene_overlay_layer(
     name_x = SAFE_MARGIN_LEFT + logo_size + 26
 
     bn_display = brand_name.upper() if brand_name.isascii() else brand_name
+    bn_lang = "en" if bn_display.isascii() else language
     _draw_text(
         layer,
         draw,
         (name_x, top_y + 12),
         bn_display[:22],
-        language="en",
+        language=bn_lang,
         size=44,
         bold=True,
         fill=text_rgb + (255,),

@@ -445,3 +445,91 @@ def test_upload_image_endpoint_validation_scoping_and_default_brand():
     )
     assert r_cross.status_code == 404
 
+
+def test_ffmpeg_filter_graph_validator_rejects_empty_filters_and_preserves_quotes():
+    import video_worker as vw
+
+    # Exact regression for the old bug: leading comma after [tmp2]
+    bad_graphs = [
+        "[tmp2],format=yuv420p[vout]",
+        "[tmp2],fade=t=in:st=0:d=0.28,format=yuv420p[vout]",
+        "[0:v]format=rgba[bg];;[bg]format=yuv420p[vout]",
+        "[0:v]format=rgba[bg];",
+        ";[0:v]format=rgba[bg]",
+        "[0:v]format=rgba,,fade=t=in:st=0:d=0.2[vout]",
+        "[0:v]format=rgba,[vout]",
+        "[0:v][vout]",
+        "",
+    ]
+    for bad in bad_graphs:
+        with pytest.raises(vw.VideoWorkerError):
+            vw._validate_filter_graph(bad, label="regression")
+
+    # Valid graph with quoted commas and Windows escaped colon must pass verbatim
+    ok = (
+        "[0:v]ass='C\\:/Users/Editor/AppData/Local/Temp/subtitles.ass':"
+        "fontsdir='C\\:/news/backend/assets/fonts'[vsub];"
+        "[vsub][1:v]overlay=x='if(lt(t,0.42),-380+380*(1-pow(1-t/0.42,3)),0)':y=0:eval=frame:shortest=1[vout]"
+    )
+    assert vw._validate_filter_graph(ok, label="windows_ok") == ok
+
+
+def test_production_filter_builders_all_templates_languages_and_optional_layers():
+    from pathlib import Path
+    import video_templates as vt
+    import video_worker as vw
+
+    transitions = ("crossfade", "slide", "fade", "cut")
+    # Every combination of optional stage_idx, badge_idx, transition, mode, and is_closing
+    for transition in transitions:
+        for scene_idx in (0, 1, 2, 3):
+            for stage_idx in (None, 2):
+                for badge_idx in (None, 3):
+                    for is_closing in (False, True):
+                        graph, dur, frames = vw._build_scene_clip_filter_graph(
+                            duration_sec=3.2,
+                            scene_idx=scene_idx,
+                            stage_idx=stage_idx,
+                            badge_idx=badge_idx,
+                            transition_style=transition,
+                            is_closing=is_closing,
+                        )
+                        assert dur == 3.2
+                        assert frames == 96
+                        vw._validate_filter_graph(graph, label=f"sc_{transition}_{scene_idx}")
+                        assert "]," not in graph
+                        assert ",," not in graph
+                        assert ";;" not in graph
+                        assert graph.endswith("[vout]")
+
+    # xfade graphs
+    for transition in ("crossfade", "slide"):
+        for durs in ([3.0, 2.8], [3.0, 4.0, 2.8], [2.5, 3.2, 3.1, 2.8]):
+            xg, total = vw._build_xfade_filter_graph(durs, transition)
+            vw._validate_filter_graph(xg, label=f"xf_{transition}")
+            assert total > max(durs)
+            assert xg.endswith("[vjoined]")
+
+    # Final mux graphs across all 6 broadcast templates & EN/TA/HI with and without BGM
+    fake_ass = Path("C:/Users/Editor/Temp/subtitles.ass")
+    for tpl_id in vt.VIDEO_TEMPLATES:
+        for lang in ("en", "ta", "hi"):
+            design = vt.resolve_effective_design(tpl_id, {}, {}, lang)
+            for include_bgm in (False, True):
+                mg, dur_safe = vw._build_final_mux_filter_graph(
+                    ass_path=fake_ass,
+                    total_video_duration=12.5,
+                    design=design,
+                    include_bgm=include_bgm,
+                )
+                vw._validate_filter_graph(mg, label=f"mux_{tpl_id}_{lang}_{include_bgm}")
+                assert dur_safe == 12.5
+                assert "[vout]" in mg and "[aout]" in mg
+
+    # Debug sanitizer masks query params & bearer tokens
+    raw = "GET https://cdn.example.com/a.jpg?sig=secret123 Authorization: Bearer abc.def.ghi"
+    sanitized = vw._sanitize_debug_text(raw)
+    assert "secret123" not in sanitized
+    assert "abc.def.ghi" not in sanitized
+    assert "<redacted>" in sanitized
+
