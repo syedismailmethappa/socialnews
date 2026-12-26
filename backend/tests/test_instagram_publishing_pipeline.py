@@ -1,4 +1,4 @@
-"""
+﻿"""
 Mocked test suite for the hardened NewsPilot AI Instagram publishing pipeline.
 
 Covers:
@@ -76,7 +76,7 @@ def _create_publish_fixture(
     token_expires_at="system_user",
     can_publish: bool = True,
     account_status: str = InstagramAccount.Status.CONNECTED,
-    automation_mode: str = Workspace.AutomationMode.MANUAL_APPROVAL,
+    automation_mode: str = Workspace.AutomationMode.APPROVAL,
     automation_paused: bool = False,
     approved: bool = True,
     post_type: str = ContentDraft.PostType.REEL,
@@ -538,7 +538,7 @@ def test_database_constraints_and_single_reel_targeted_claim():
 @pytest.mark.django_db
 def test_editorial_approval_pause_and_sensitive_article_gates():
     # Unapproved draft in manual_approval mode is blocked
-    fx_unapproved = _create_publish_fixture(approved=False, automation_mode=Workspace.AutomationMode.MANUAL_APPROVAL)
+    fx_unapproved = _create_publish_fixture(approved=False, automation_mode=Workspace.AutomationMode.APPROVAL)
     with pytest.raises(InstagramAPIError) as exc1:
         execute_scheduled_publish(fx_unapproved["scheduled"], dry_run=False, live_publish_authorized=True)
     assert exc1.value.error_class == "auth_gate"
@@ -667,3 +667,4 @@ def test_worker_respects_env_dry_run_allow_live_auth_and_single_reel_cap():
     assert c4.executed == ["j4"]
     assert s4["published"] == 1
     assert s4["processed"] == 1
+
