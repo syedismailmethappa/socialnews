@@ -1,4 +1,4 @@
-"""
+﻿"""
 End-to-end tests for exact NewsArticle -> VideoScene -> Worker -> Publishing
 image mapping across sports, technology, politics, business, and international news.
 
@@ -327,7 +327,7 @@ def test_worker_context_preserves_exact_article_mapping_without_rotation():
                 title=f"{cat.title()} Breaking Story",
                 url=f"https://{cat}.publisher.example/story",
                 image_url=final_img,
-                image_license=f"Owned editorial license — {pub}" if final_img else "",
+                image_license=f"Owned editorial license â€” {pub}" if final_img else "",
                 publisher=pub,
             )
         )
@@ -335,7 +335,7 @@ def test_worker_context_preserves_exact_article_mapping_without_rotation():
     vp = VideoProject.objects.create(
         workspace=ws,
         title="5-Category Bulletin",
-        video_type=VideoProject.VideoType.CUSTOM,
+        video_type="custom",
         language="en",
         status=VideoProject.Status.QUEUED,
     )
@@ -376,7 +376,7 @@ def test_worker_context_preserves_exact_article_mapping_without_rotation():
         assert sc_ctx["source_article_id"] == str(art.id)
         assert sc_ctx["category"] == art.category
         if art.category == "technology":
-            # MUST remain empty — never substituted with sports/politics/etc. photo!
+            # MUST remain empty â€” never substituted with sports/politics/etc. photo!
             assert sc_ctx["image_url"] == ""
             assert sc_ctx["image_origin"] == "none"
         else:
@@ -405,7 +405,7 @@ def test_upload_image_targets_exact_scene_article_not_first_article():
         title="Sports Story",
         url="https://sports.example/1",
         image_url="https://media.sports.example/original.jpg",
-        image_license="Owned photo — Sports Desk",
+        image_license="Owned photo â€” Sports Desk",
         publisher="Sports Desk",
     )
     art_tech = _make_article(
@@ -549,3 +549,4 @@ def test_missing_scene_image_or_pending_rights_blocks_auto_publish():
     vp.save(update_fields=["ffprobe_report"])
     issues_rights, _ = _validate_media_and_image_rights(sched, draft, [asset], is_explicitly_approved=True)
     assert any("unresolved image rights" in msg.lower() for msg in issues_rights)
+

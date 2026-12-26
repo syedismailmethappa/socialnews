@@ -1,4 +1,4 @@
-"""
+﻿"""
 Regression tests for:
   1. Google News / aggregator wrapper URL detection & permitted original publisher resolution.
   2. Failed publisher URL resolution (records unresolved status & reason, never fabricates URLs).
@@ -383,7 +383,7 @@ def test_sports_category_tamil_badge_motif_and_explicit_template_preservation():
 
 
 @pytest.mark.django_db
-@override_settings(DRY_RUN=False, ALLOW_LIVE_PUBLISHING=False, INTERNAL_WORKER_TOKEN=WORKER_TOKEN)
+@override_settings(DRY_RUN=False, ALLOW_LIVE_PUBLISHING=False, WORKER_SERVICE_TOKEN=WORKER_TOKEN)
 def test_unresolved_image_status_blocks_auto_publish():
     _user, ws = _make_workspace(automation_mode=Workspace.AutomationMode.AUTOMATIC)
     src = _make_source(ws)
@@ -422,12 +422,16 @@ def test_unresolved_image_status_blocks_auto_publish():
     )
     client = APIClient()
     resp = client.post(
-        f"/api/v1/automation/internal/jobs/{job.id}/draft/",
+        f"/api/v1/automation/internal/jobs/{job.id}/create-draft/",
         {"title": "Sports Reel", "post_type": "reel", "language": "ta", "schedule": True, "dry_run": False, "article_ids": [str(art.id)]},
         format="json",
-        HTTP_X_WORKER_TOKEN=WORKER_TOKEN,
+        HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}",
     )
     assert resp.status_code in (200, 201)
     assert resp.data["scheduled_post_id"] is None
     assert resp.data["status"] != ContentDraft.Status.SCHEDULED
     assert "blocked" in resp.data["auto_publish_blocked_reason"].lower()
+
+
+
+
