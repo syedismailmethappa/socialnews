@@ -1,33 +1,223 @@
 """
 Official Meta Instagram Graph API Client (Agent 10).
-Supports Instagram Login and Facebook Login modes with idempotency,
-container readiness polling, long-lived token refresh, timeout reconciliation,
-exponential backoff, and explicit publishing authorization enforcement.
+Supports both Facebook Login (graph.facebook.com) and Instagram Login (graph.instagram.com)
+modes with Authorization: Bearer headers, token redaction, environment-enforced Dry Run,
+explicit live publishing authorization, SSRF-safe Cloudinary media validation,
+container readiness polling (FINISHED / IN_PROGRESS / ERROR / EXPIRED / PUBLISHED),
+persisted container IDs, atomic locking, and timeout reconciliation.
 Never uses unofficial APIs, Selenium, or password scraping.
 """
 from __future__ import annotations
 
 import logging
+import re
 import time
-from datetime import timedelta
-from typing import Any
+from datetime import datetime, timedelta, timezone as dt_timezone
+from typing import Any, Callable
+from urllib.parse import urljoin, urlparse
 
 import requests
 from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
+from apps.core.security import validate_external_url
 from apps.instagram.models import InstagramAccount
-from apps.publishing.models import PublishedPost, PublishingAttempt, ScheduledPost
+from apps.publishing.models import ContentDraft, PublishedPost, PublishingAttempt, ScheduledPost
 from apps.workspaces.models import Workspace
 
 logger = logging.getLogger(__name__)
 
+_SECRET_REDACT_PATTERNS = (
+    re.compile(r"(Bearer\s+)[A-Za-z0-9\-\._~\+\/]+=*", re.IGNORECASE),
+    re.compile(r"(access_token|client_secret|appsecret_proof|authorization)([\"']?\s*[:=]\s*[\"']?)([^\"'\s&,}]+)", re.IGNORECASE),
+    re.compile(r"\bEAA[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\bIG[A-Za-z0-9_\-\.]{16,}\b"),
+)
+
+_LOCK_STALE_MINUTES = 10
+_BLOCKED_MEDIA_HOSTS = {"localhost", "metadata.google.internal", "169.254.169.254"}
+_REQUIRES_REVIEW_VERIFICATIONS = {"unverified", "conflicting_reports", "needs_human_review"}
+
+
+def sanitize_meta_error(message: Any, token: str = "", max_length: int = 900) -> str:
+    """Redact Meta access tokens, Bearer headers, and secret query values from errors/logs."""
+    text = str(message or "")
+    if token and len(token) >= 6:
+        text = text.replace(token, "[REDACTED]")
+    for pattern in _SECRET_REDACT_PATTERNS:
+        if pattern.groups >= 3:
+            text = pattern.sub(r"\1\2[REDACTED]", text)
+        elif pattern.groups == 1:
+            text = pattern.sub(r"\1[REDACTED]", text)
+        else:
+            text = pattern.sub("[REDACTED]", text)
+    return text.strip()[:max_length]
+
+
+def is_dry_run_enforced(payload_dry_run: bool | None = None) -> bool:
+    """
+    Environment-level settings.DRY_RUN defaults to True and can NEVER be overridden
+    by a job payload or API request body.
+    """
+    if bool(getattr(settings, "DRY_RUN", True)):
+        return True
+    if payload_dry_run is False:
+        return False
+    return True
+
+
+def is_live_publish_env_allowed() -> bool:
+    """Live Meta publishing requires BOTH DRY_RUN=False AND ALLOW_LIVE_PUBLISHING=True."""
+    return (not bool(getattr(settings, "DRY_RUN", True))) and bool(getattr(settings, "ALLOW_LIVE_PUBLISHING", False))
+
 
 class InstagramAPIError(Exception):
-    def __init__(self, message: str, status_code: int | None = None, recoverable: bool = False):
-        super().__init__(message)
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        recoverable: bool = False,
+        error_code: int | None = None,
+        error_subcode: int | None = None,
+        error_class: str = "",
+    ):
+        super().__init__(sanitize_meta_error(message))
         self.status_code = status_code
         self.recoverable = recoverable
+        self.error_code = error_code
+        self.error_subcode = error_subcode
+        self.error_class = error_class
+
+
+def _get_allowed_media_hosts() -> list[str]:
+    hosts = getattr(settings, "ALLOWED_PUBLISH_MEDIA_HOSTS", None) or ["res.cloudinary.com"]
+    return [str(h).strip().lower() for h in hosts if str(h).strip()]
+
+
+def _is_host_allowlisted(hostname: str, allowed_hosts: list[str]) -> bool:
+    host = (hostname or "").lower().rstrip(".")
+    if not host or host in _BLOCKED_MEDIA_HOSTS:
+        return False
+    for allowed in allowed_hosts:
+        if allowed.startswith("*."):
+            suffix = allowed[1:]
+            if host.endswith(suffix) and len(host) > len(suffix):
+                return True
+        elif host == allowed:
+            return True
+    return False
+
+
+def validate_public_cloudinary_url(url: str) -> str:
+    """
+    Validate that a publishing media URL uses HTTPS, has no embedded credentials,
+    points to an allowlisted Cloudinary host, and resolves only to public IP addresses.
+    """
+    cleaned = (url or "").strip()
+    if not cleaned:
+        raise InstagramAPIError("Media URL is empty.", recoverable=False, error_class="media_validation")
+    parsed = urlparse(cleaned)
+    if parsed.scheme != "https":
+        raise InstagramAPIError(
+            "Media URL must use HTTPS for Instagram Graph API ingestion.",
+            recoverable=False,
+            error_class="media_validation",
+        )
+    if parsed.username or parsed.password:
+        raise InstagramAPIError(
+            "Media URL must not contain embedded credentials.",
+            recoverable=False,
+            error_class="media_validation",
+        )
+    hostname = (parsed.hostname or "").lower()
+    allowed_hosts = _get_allowed_media_hosts()
+    if not _is_host_allowlisted(hostname, allowed_hosts):
+        raise InstagramAPIError(
+            f"Media host '{hostname}' is not in the allowed Cloudinary media hosts ({', '.join(allowed_hosts)}).",
+            recoverable=False,
+            error_class="media_validation",
+        )
+    try:
+        return validate_external_url(cleaned, allow_http=False)
+    except ValidationError as exc:
+        raise InstagramAPIError(
+            f"Media URL failed safety validation: {'; '.join(exc.messages)}",
+            recoverable=False,
+            error_class="media_validation",
+        ) from exc
+
+
+def validate_publish_account(
+    account: InstagramAccount,
+    workspace: Workspace,
+    *,
+    now: datetime | None = None,
+) -> list[str]:
+    """
+    Verify workspace ownership, account status, can_publish, publish permission scope,
+    encrypted token presence, and token expiration without exposing the token value.
+    """
+    check_time = now or timezone.now()
+    issues: list[str] = []
+
+    if account.workspace_id != workspace.id:
+        issues.append("Instagram account does not belong to the active workspace.")
+    if not (account.ig_user_id or "").strip():
+        issues.append("Instagram account is missing ig_user_id.")
+    if account.status not in {InstagramAccount.Status.CONNECTED, InstagramAccount.Status.EXPIRING}:
+        issues.append(f"Instagram account status is '{account.status}' (must be 'connected').")
+    if not account.can_publish:
+        issues.append("Instagram account publishing capability (can_publish) is disabled.")
+    if not (account.encrypted_access_token or "").strip():
+        issues.append("Instagram account has no stored encrypted access token.")
+    else:
+        try:
+            decrypted = account.get_access_token()
+            if not (decrypted or "").strip():
+                issues.append("Decrypted Instagram access token is empty.")
+        except Exception:
+            issues.append("Unable to decrypt stored Instagram access token. Verify FIELD_ENCRYPTION_KEY.")
+
+    if account.token_expires_at and account.token_expires_at <= check_time:
+        issues.append("Instagram access token has expired. Reconnect or refresh token.")
+
+    scopes = {str(s).strip().lower() for s in (account.granted_scopes or []) if str(s).strip()}
+    required_by_mode = (
+        {"instagram_business_content_publish", "instagram_content_publish"}
+        if account.login_mode == InstagramAccount.LoginMode.INSTAGRAM_LOGIN
+        else {"instagram_content_publish", "instagram_business_content_publish"}
+    )
+    if not (scopes & required_by_mode):
+        expected = (
+            "instagram_business_content_publish"
+            if account.login_mode == InstagramAccount.LoginMode.INSTAGRAM_LOGIN
+            else "instagram_content_publish"
+        )
+        issues.append(f"Instagram account is missing required publish permission '{expected}'.")
+
+    return issues
+
+
+def _normalize_caption_snippet(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip())[:60]
+
+
+def _parse_meta_timestamp(raw_ts: Any) -> datetime | None:
+    if not raw_ts:
+        return None
+    val = str(raw_ts).strip()
+    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S.%f%z"):
+        try:
+            return datetime.strptime(val, fmt)
+        except ValueError:
+            continue
+    try:
+        dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=dt_timezone.utc)
+    except ValueError:
+        return None
 
 
 class InstagramGraphClient:
@@ -42,43 +232,87 @@ class InstagramGraphClient:
         self.base_url = f"{host}/{self.api_version}"
         self.access_token = account.get_access_token()
 
+    def _auth_headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.access_token}"}
+
     def _request(
         self,
         method: str,
         endpoint: str,
         params: dict[str, Any] | None = None,
         data: dict[str, Any] | None = None,
+        *,
+        is_publish_call: bool = False,
+        timeout: int = 30,
     ) -> dict[str, Any]:
         url = f"{self.base_url}/{endpoint.lstrip('/')}"
-        req_params = {**(params or {}), "access_token": self.access_token}
         try:
-            resp = requests.request(method, url, params=req_params, data=data, timeout=25)
+            resp = requests.request(
+                method,
+                url,
+                params=params,
+                data=data,
+                headers=self._auth_headers(),
+                timeout=timeout,
+            )
         except requests.Timeout as exc:
-            raise InstagramAPIError("Meta API request timed out — reconcile status before retry.", recoverable=True) from exc
+            raise InstagramAPIError(
+                "Meta API request timed out — reconcile status before retry.",
+                recoverable=True,
+                error_class="uncertain_timeout" if is_publish_call else "timeout",
+            ) from exc
         except requests.RequestException as exc:
-            raise InstagramAPIError(f"Network error contacting Meta Graph API: {exc}", recoverable=True) from exc
+            raise InstagramAPIError(
+                sanitize_meta_error(f"Network error contacting Meta Graph API: {exc}", self.access_token),
+                recoverable=True,
+                error_class="uncertain_timeout" if is_publish_call else "network",
+            ) from exc
 
-        payload = resp.json() if resp.content else {}
+        try:
+            payload = resp.json() if resp.content else {}
+        except ValueError:
+            payload = {}
+
         if resp.status_code >= 400 or "error" in payload:
-            err = payload.get("error", {})
-            msg = err.get("message", resp.text[:300])
+            err = payload.get("error", {}) if isinstance(payload.get("error"), dict) else {}
+            raw_msg = err.get("error_user_msg") or err.get("message") or (resp.text[:300] if resp.text else f"HTTP {resp.status_code}")
             code = err.get("code")
-            recoverable = resp.status_code in {429, 500, 502, 503, 504} or code in {4, 17, 32, 613}
-            raise InstagramAPIError(msg, status_code=resp.status_code, recoverable=recoverable)
+            subcode = err.get("error_subcode")
+            msg = sanitize_meta_error(raw_msg, self.access_token)
+            is_server_or_rate = resp.status_code in {429, 500, 502, 503, 504} or code in {1, 2, 4, 17, 32, 613}
+            err_cls = "rate_limit" if resp.status_code == 429 or code in {4, 17, 32, 613} else ""
+            if is_publish_call and resp.status_code in {500, 502, 503, 504}:
+                err_cls = "uncertain_timeout"
+            raise InstagramAPIError(
+                msg,
+                status_code=resp.status_code,
+                recoverable=is_server_or_rate,
+                error_code=code,
+                error_subcode=subcode,
+                error_class=err_cls,
+            )
         return payload
 
     def refresh_long_lived_token(self) -> str:
         """Refresh Instagram Login long-lived token (60 days validity)."""
         if self.account.login_mode != InstagramAccount.LoginMode.INSTAGRAM_LOGIN:
             raise InstagramAPIError("Token refresh endpoint applies to Instagram Login tokens.", recoverable=False)
-        res = requests.get(
-            "https://graph.instagram.com/refresh_access_token",
-            params={"grant_type": "ig_refresh_token", "access_token": self.access_token},
-            timeout=20,
-        )
+        try:
+            res = requests.get(
+                "https://graph.instagram.com/refresh_access_token",
+                params={"grant_type": "ig_refresh_token"},
+                headers=self._auth_headers(),
+                timeout=20,
+            )
+        except requests.RequestException as exc:
+            raise InstagramAPIError(
+                sanitize_meta_error(f"Token refresh network error: {exc}", self.access_token),
+                recoverable=True,
+            ) from exc
         data = res.json() if res.content else {}
         if res.status_code >= 400 or "access_token" not in data:
-            raise InstagramAPIError(data.get("error", {}).get("message", "Token refresh failed."), status_code=res.status_code)
+            raw_err = data.get("error", {}).get("message", "Token refresh failed.") if isinstance(data.get("error"), dict) else "Token refresh failed."
+            raise InstagramAPIError(sanitize_meta_error(raw_err, self.access_token), status_code=res.status_code)
         new_token = data["access_token"]
         expires_in = int(data.get("expires_in", 60 * 86400))
         self.account.set_access_token(new_token)
@@ -89,22 +323,78 @@ class InstagramGraphClient:
         self.access_token = new_token
         return new_token
 
-    def verify_media_url_accessible(self, url: str, expected_prefix: str) -> None:
-        """Confirm generated Cloudinary media URL is publicly reachable via HTTPS before Meta ingestion."""
-        cleaned = (url or "").strip()
-        if not cleaned.startswith("https://"):
-            raise InstagramAPIError("Media URL must use HTTPS for Instagram Graph API ingestion.", recoverable=False)
-        try:
-            resp = requests.head(cleaned, timeout=15, allow_redirects=True)
-            if resp.status_code == 405:
-                resp = requests.get(cleaned, stream=True, timeout=15, allow_redirects=True, headers={"Range": "bytes=0-15"})
-        except requests.RequestException as exc:
-            raise InstagramAPIError(f"Unable to verify media URL reachability: {exc}", recoverable=True) from exc
-        if resp.status_code >= 400:
-            raise InstagramAPIError(f"Media URL returned HTTP {resp.status_code} prior to Meta ingestion.", recoverable=False)
-        ctype = (resp.headers.get("Content-Type") or "").lower()
-        if ctype and not ctype.startswith(expected_prefix):
-            raise InstagramAPIError(f"Media URL Content-Type '{ctype}' does not match '{expected_prefix}*'.", recoverable=False)
+    def verify_media_url_accessible(self, url: str, expected_prefix: str, max_redirects: int = 3) -> None:
+        """
+        Confirm public Cloudinary HTTPS media URL is reachable with SSRF validation on every hop
+        and matches expected Content-Type before submitting it to Meta Graph API.
+        """
+        import ipaddress
+
+        current_url = validate_public_cloudinary_url(url)
+        for _ in range(max_redirects + 1):
+            try:
+                resp = requests.head(current_url, timeout=15, allow_redirects=False)
+                if resp.status_code == 405:
+                    resp.close()
+                    resp = requests.get(
+                        current_url,
+                        stream=True,
+                        timeout=15,
+                        allow_redirects=False,
+                        headers={"Range": "bytes=0-15"},
+                    )
+            except requests.RequestException as exc:
+                raise InstagramAPIError(
+                    sanitize_meta_error(f"Unable to verify media URL reachability: {exc}", self.access_token),
+                    recoverable=True,
+                    error_class="media_validation",
+                ) from exc
+
+            try:
+                if resp.is_redirect or resp.status_code in {301, 302, 303, 307, 308}:
+                    location = resp.headers.get("Location")
+                    if not location:
+                        raise InstagramAPIError("Media URL redirect missing Location header.", recoverable=False, error_class="media_validation")
+                    current_url = validate_public_cloudinary_url(urljoin(current_url, location))
+                    continue
+
+                # Secondary anti-DNS-rebinding check on actual connected peer socket IP if exposed
+                raw_sock = getattr(getattr(getattr(resp, "raw", None), "_connection", None), "sock", None)
+                if raw_sock is not None:
+                    try:
+                        peer_ip = ipaddress.ip_address(raw_sock.getpeername()[0])
+                        if peer_ip.is_private or peer_ip.is_loopback or peer_ip.is_link_local or peer_ip.is_reserved or peer_ip.is_multicast:
+                            raise InstagramAPIError("Media URL connected to a restricted IP address.", recoverable=False, error_class="media_validation")
+                    except InstagramAPIError:
+                        raise
+                    except Exception:
+                        pass
+
+                if resp.status_code >= 400:
+                    raise InstagramAPIError(
+                        f"Media URL returned HTTP {resp.status_code} prior to Meta ingestion.",
+                        recoverable=resp.status_code in {429, 500, 502, 503, 504},
+                        error_class="media_validation",
+                    )
+                ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if ctype and not ctype.startswith(expected_prefix):
+                    raise InstagramAPIError(
+                        f"Media URL Content-Type '{ctype}' does not match '{expected_prefix}*'.",
+                        recoverable=False,
+                        error_class="media_validation",
+                    )
+                content_len = resp.headers.get("Content-Length")
+                if content_len is not None:
+                    try:
+                        if int(content_len) <= 0:
+                            raise InstagramAPIError("Media URL returned empty Content-Length (0 bytes).", recoverable=False, error_class="media_validation")
+                    except ValueError:
+                        pass
+                return
+            finally:
+                resp.close()
+
+        raise InstagramAPIError("Media URL exceeded maximum allowed redirects.", recoverable=False, error_class="media_validation")
 
     def create_image_container(self, image_url: str, caption: str, is_carousel_item: bool = False) -> str:
         self.verify_media_url_accessible(image_url, "image/")
@@ -114,16 +404,24 @@ class InstagramGraphClient:
         else:
             data["caption"] = caption
         res = self._request("POST", f"{self.account.ig_user_id}/media", data=data)
-        return res["id"]
+        cid = str(res.get("id") or "").strip()
+        if not cid:
+            raise InstagramAPIError("Meta API did not return a container ID for image media.", recoverable=True, error_class="container_error")
+        return cid
 
-    def create_reel_container(self, video_url: str, caption: str) -> str:
+    def create_reel_container(self, video_url: str, caption: str, share_to_feed: bool = True) -> str:
         self.verify_media_url_accessible(video_url, "video/")
-        res = self._request(
-            "POST",
-            f"{self.account.ig_user_id}/media",
-            data={"media_type": "REELS", "video_url": video_url, "caption": caption},
-        )
-        return res["id"]
+        payload: dict[str, Any] = {
+            "media_type": "REELS",
+            "video_url": video_url,
+            "caption": caption,
+            "share_to_feed": "true" if share_to_feed else "false",
+        }
+        res = self._request("POST", f"{self.account.ig_user_id}/media", data=payload)
+        cid = str(res.get("id") or "").strip()
+        if not cid:
+            raise InstagramAPIError("Meta API did not return a container ID for Reel media.", recoverable=True, error_class="container_error")
+        return cid
 
     def create_carousel_container(self, child_ids: list[str], caption: str) -> str:
         res = self._request(
@@ -131,36 +429,106 @@ class InstagramGraphClient:
             f"{self.account.ig_user_id}/media",
             data={"media_type": "CAROUSEL", "children": ",".join(child_ids), "caption": caption},
         )
-        return res["id"]
+        cid = str(res.get("id") or "").strip()
+        if not cid:
+            raise InstagramAPIError("Meta API did not return a container ID for carousel.", recoverable=True, error_class="container_error")
+        return cid
 
-    def wait_for_container_ready(self, container_id: str, max_polls: int = 12, delay_seconds: int = 5) -> None:
-        for _ in range(max_polls):
-            res = self._request("GET", container_id, params={"fields": "status_code,status"})
-            status_code = res.get("status_code")
-            if status_code in {"FINISHED", "PUBLISHED"}:
-                return
+    def get_container_status(self, container_id: str) -> tuple[str, str]:
+        res = self._request("GET", container_id, params={"fields": "status_code,status"})
+        code = str(res.get("status_code") or "").strip().upper()
+        detail = sanitize_meta_error(res.get("status") or "", self.access_token, max_length=300)
+        return code, detail
+
+    def wait_for_container_ready(
+        self,
+        container_id: str,
+        max_polls: int | None = None,
+        delay_seconds: float | None = None,
+        on_status: Callable[[str], None] | None = None,
+    ) -> str:
+        """
+        Poll Meta container status until ready.
+        Explicitly handles FINISHED, PUBLISHED, IN_PROGRESS, ERROR, and EXPIRED.
+        Returns the terminal ready status ('FINISHED' or 'PUBLISHED').
+        """
+        polls = max(1, int(max_polls if max_polls is not None else getattr(settings, "INSTAGRAM_CONTAINER_MAX_POLLS", 18)))
+        base_delay = max(0.0, float(delay_seconds if delay_seconds is not None else getattr(settings, "INSTAGRAM_CONTAINER_POLL_SECONDS", 5)))
+        last_status = ""
+
+        for attempt in range(polls):
+            status_code, detail = self.get_container_status(container_id)
+            last_status = status_code or "UNKNOWN"
+            if on_status:
+                on_status(last_status)
+
+            if status_code == "FINISHED":
+                return "FINISHED"
+            if status_code == "PUBLISHED":
+                return "PUBLISHED"
             if status_code == "ERROR":
-                raise InstagramAPIError(f"Container processing failed: {res.get('status')}", recoverable=False)
-            time.sleep(delay_seconds)
-        raise InstagramAPIError("Container did not finish processing in time.", recoverable=True)
+                raise InstagramAPIError(
+                    f"Container processing failed: {detail or 'Meta returned ERROR status.'}",
+                    recoverable=False,
+                    error_class="container_error",
+                )
+            if status_code == "EXPIRED":
+                raise InstagramAPIError(
+                    "Container expired on Meta before publishing.",
+                    recoverable=False,
+                    error_class="container_expired",
+                )
+            if attempt < polls - 1 and base_delay > 0:
+                sleep_for = min(base_delay * (1 + (attempt // 4) * 0.5), 15.0)
+                time.sleep(sleep_for)
+
+        raise InstagramAPIError(
+            f"Container did not finish processing in time (last status: {last_status}).",
+            recoverable=True,
+            error_class="container_timeout",
+        )
 
     def publish_container(self, container_id: str) -> str:
-        res = self._request("POST", f"{self.account.ig_user_id}/media_publish", data={"creation_id": container_id})
-        return res["id"]
+        res = self._request(
+            "POST",
+            f"{self.account.ig_user_id}/media_publish",
+            data={"creation_id": container_id},
+            is_publish_call=True,
+            timeout=45,
+        )
+        mid = str(res.get("id") or "").strip()
+        if not mid:
+            raise InstagramAPIError(
+                "Meta media_publish returned no media ID — reconcile status before retry.",
+                recoverable=True,
+                error_class="uncertain_timeout",
+            )
+        return mid
 
     def get_permalink(self, media_id: str) -> str:
         res = self._request("GET", media_id, params={"fields": "permalink"})
-        return res.get("permalink", "")
+        return str(res.get("permalink") or "")
 
-    def reconcile_recent_media(self, caption_prefix: str) -> dict[str, Any] | None:
+    def reconcile_recent_media(self, caption_prefix: str, since_dt: datetime | None = None) -> dict[str, Any] | None:
         """Check recent media items to avoid duplicate submission after a publish timeout."""
-        res = self._request("GET", f"{self.account.ig_user_id}/media", params={"fields": "id,caption,permalink,timestamp", "limit": 10})
-        snippet = caption_prefix.strip()[:60]
+        res = self._request(
+            "GET",
+            f"{self.account.ig_user_id}/media",
+            params={"fields": "id,caption,permalink,timestamp,media_type", "limit": 15},
+        )
+        snippet = _normalize_caption_snippet(caption_prefix)
         if not snippet:
             return None
-        for item in res.get("data", []):
-            if (item.get("caption") or "").startswith(snippet):
-                return item
+        floor_dt = (since_dt - timedelta(minutes=5)) if since_dt else None
+        for item in res.get("data", []) or []:
+            item_caption = _normalize_caption_snippet(item.get("caption") or "")
+            if not item_caption or not item_caption.startswith(snippet):
+                continue
+            if floor_dt is not None:
+                item_ts = _parse_meta_timestamp(item.get("timestamp"))
+                if item_ts is not None and item_ts < floor_dt:
+                    continue
+            return item
         return None
 
     def get_media_insights(self, media_id: str, metrics: list[str]) -> dict[str, Any]:
@@ -168,105 +536,663 @@ class InstagramGraphClient:
         return {item["name"]: item["values"][0]["value"] for item in res.get("data", []) if item.get("values")}
 
 
-def execute_scheduled_publish(scheduled: ScheduledPost) -> PublishedPost:
-    """Execute idempotent publish with explicit approval/mode guard, backoff, and audit logging."""
-    workspace = scheduled.workspace
-    if workspace.automation_paused:
-        raise InstagramAPIError("Workspace automation is paused. Publishing blocked.", recoverable=True)
+def _build_draft_caption(draft: ContentDraft) -> str:
+    return f"{draft.caption}\n\n{' '.join(draft.hashtags[:15])}".strip()
 
+
+def _record_published_post(
+    *,
+    scheduled: ScheduledPost,
+    draft: ContentDraft,
+    account: InstagramAccount,
+    ig_media_id: str,
+    container_id: str,
+    permalink: str,
+    attempt_num: int,
+    reconciled: bool = False,
+) -> PublishedPost:
+    """Persist PublishedPost idempotently and mark scheduled post + draft published."""
+    now = timezone.now()
+    with transaction.atomic():
+        existing = (
+            PublishedPost.objects.filter(draft=draft).first()
+            or PublishedPost.objects.filter(ig_media_id=ig_media_id).first()
+            or (
+                PublishedPost.objects.filter(instagram_account=account, ig_container_id=container_id).first()
+                if container_id
+                else None
+            )
+        )
+        if not existing:
+            try:
+                existing = PublishedPost.objects.create(
+                    workspace=scheduled.workspace,
+                    draft=draft,
+                    instagram_account=account,
+                    post_type=draft.post_type,
+                    ig_media_id=ig_media_id,
+                    ig_container_id=container_id,
+                    permalink=permalink,
+                    published_at=now,
+                    reconciled_at=now if reconciled else None,
+                )
+            except IntegrityError:
+                existing = (
+                    PublishedPost.objects.filter(draft=draft).first()
+                    or PublishedPost.objects.filter(ig_media_id=ig_media_id).first()
+                    or PublishedPost.objects.filter(instagram_account=account, ig_container_id=container_id).first()
+                )
+                if not existing:
+                    raise
+        elif reconciled and not existing.reconciled_at:
+            existing.reconciled_at = now
+            existing.save(update_fields=["reconciled_at", "updated_at"])
+
+        PublishingAttempt.objects.create(
+            scheduled_post=scheduled,
+            attempt_number=attempt_num,
+            container_id=container_id,
+            error_class="reconciled" if reconciled else "",
+            succeeded=True,
+        )
+        scheduled.status = ContentDraft.Status.PUBLISHED
+        scheduled.container_status = "PUBLISHED"
+        scheduled.ig_container_id = container_id or scheduled.ig_container_id
+        scheduled.reconciliation_required = False
+        scheduled.locked_at = None
+        scheduled.locked_by = ""
+        scheduled.last_error = ""
+        scheduled.save(
+            update_fields=[
+                "status",
+                "container_status",
+                "ig_container_id",
+                "reconciliation_required",
+                "locked_at",
+                "locked_by",
+                "last_error",
+                "updated_at",
+            ]
+        )
+        draft.status = ContentDraft.Status.PUBLISHED
+        draft.save(update_fields=["status", "updated_at"])
+        return existing
+
+
+def _try_reconcile_post(
+    *,
+    client: InstagramGraphClient,
+    scheduled: ScheduledPost,
+    draft: ContentDraft,
+    account: InstagramAccount,
+    caption: str,
+    attempt_num: int,
+    container_id: str,
+) -> PublishedPost | None:
+    """Attempt to locate a recently published post on Meta matching caption + publish timestamp."""
+    try:
+        matched = client.reconcile_recent_media(caption, since_dt=scheduled.publish_started_at or scheduled.created_at)
+    except InstagramAPIError as exc:
+        logger.warning("Reconciliation lookup failed for scheduled post %s: %s", scheduled.id, sanitize_meta_error(exc))
+        return None
+    if not matched or not matched.get("id"):
+        return None
+    ig_media_id = str(matched["id"])
+    permalink = str(matched.get("permalink") or "")
+    if not permalink:
+        try:
+            permalink = client.get_permalink(ig_media_id)
+        except InstagramAPIError:
+            pass
+    return _record_published_post(
+        scheduled=scheduled,
+        draft=draft,
+        account=account,
+        ig_media_id=ig_media_id,
+        container_id=container_id,
+        permalink=permalink,
+        attempt_num=attempt_num,
+        reconciled=True,
+    )
+
+
+def preflight_scheduled_publish(
+    scheduled: ScheduledPost,
+    *,
+    payload_dry_run: bool | None = None,
+    live_publish_authorized: bool = False,
+    require_explicit_approval: bool = False,
+) -> dict[str, Any]:
+    """
+    Read-only safety & readiness check for one ScheduledPost before publishing.
+    Never calls Meta API mutations, never writes DB state, never returns access tokens.
+    """
+    workspace = scheduled.workspace
     draft = scheduled.draft
-    # Explicit authorization guard: never auto-publish without human approval OR confirmed automatic mode
+    account = scheduled.instagram_account
+    env_dry_run = bool(getattr(settings, "DRY_RUN", True))
+    allow_live_env = bool(getattr(settings, "ALLOW_LIVE_PUBLISHING", False))
+    blockers: list[str] = []
+
+    if env_dry_run:
+        blockers.append("Environment DRY_RUN is enabled (cannot be overridden by payloads).")
+    elif payload_dry_run is not False:
+        blockers.append("Request/job dry_run is not explicitly set to false.")
+    if not allow_live_env:
+        blockers.append("Environment ALLOW_LIVE_PUBLISHING is not enabled.")
+    if not live_publish_authorized:
+        blockers.append("Explicit live_publish_authorized=true authorization is missing.")
+    if workspace.automation_paused:
+        blockers.append("Workspace automation is paused.")
+    if draft.workspace_id != workspace.id:
+        blockers.append("Draft does not belong to the scheduled workspace.")
+    if scheduled.reconciliation_required:
+        blockers.append("Previous publish attempt has uncertain status; reconciliation is required before retrying.")
+    if draft.status in {ContentDraft.Status.CANCELLED, ContentDraft.Status.DRAFT}:
+        blockers.append(f"Draft status is '{draft.status}' (must be approved or scheduled).")
+    if PublishedPost.objects.filter(draft=draft).exists():
+        blockers.append("Draft has already been published.")
+
     is_explicitly_approved = draft.approved_by_id is not None and draft.approved_at is not None
     is_auto_allowed = workspace.automation_mode == Workspace.AutomationMode.AUTOMATIC
+    if require_explicit_approval and not is_explicitly_approved:
+        blockers.append("Manual live publish requires explicit editorial approval.")
+    elif not is_explicitly_approved and not is_auto_allowed:
+        blockers.append("Draft requires explicit editorial approval or confirmed Automatic mode.")
+
+    for article in draft.articles.all():
+        if article.is_sensitive or article.verification_status in _REQUIRES_REVIEW_VERIFICATIONS:
+            if not is_explicitly_approved:
+                blockers.append(f"Article '{article.title[:60]}' requires human review approval.")
+
+    account_issues = validate_publish_account(account, workspace)
+    blockers.extend(account_issues)
+
+    assets = list(draft.media_assets.all())
+    media_ok = False
+    if not assets:
+        blockers.append("Draft has no attached media assets.")
+    else:
+        try:
+            validate_public_cloudinary_url(assets[0].url)
+            media_ok = True
+        except InstagramAPIError as exc:
+            blockers.append(str(exc))
+
+    return {
+        "scheduled_post_id": str(scheduled.id),
+        "ready_for_live_publish": len(blockers) == 0,
+        "env_dry_run": env_dry_run,
+        "allow_live_publishing_env": allow_live_env,
+        "live_publish_authorized": bool(live_publish_authorized),
+        "workspace_paused": bool(workspace.automation_paused),
+        "automation_mode": workspace.automation_mode,
+        "explicitly_approved": is_explicitly_approved,
+        "account_username": account.username,
+        "account_login_mode": account.login_mode,
+        "account_status": account.status,
+        "can_publish": bool(account.can_publish),
+        "granted_scopes": list(account.granted_scopes or []),
+        "token_expires_at": account.token_expires_at.isoformat() if account.token_expires_at else None,
+        "post_type": draft.post_type,
+        "media_url_valid": media_ok,
+        "ig_container_id": scheduled.ig_container_id,
+        "container_status": scheduled.container_status,
+        "reconciliation_required": bool(scheduled.reconciliation_required),
+        "blockers": blockers,
+    }
+
+
+def reconcile_scheduled_post(scheduled: ScheduledPost) -> dict[str, Any]:
+    """
+    Safely reconcile an uncertain or in-flight ScheduledPost against Meta Graph API
+    without ever calling media_publish.
+    """
+    workspace = scheduled.workspace
+    draft = scheduled.draft
+    account = scheduled.instagram_account
+    existing = PublishedPost.objects.filter(draft=draft).first()
+    if existing:
+        return {"reconciled": True, "published": True, "ig_media_id": existing.ig_media_id, "permalink": existing.permalink}
+
+    account_issues = validate_publish_account(account, workspace)
+    if account_issues:
+        raise InstagramAPIError("; ".join(account_issues), recoverable=False, error_class="auth_gate")
+
+    client = InstagramGraphClient(account)
+    caption = _build_draft_caption(draft)
+    attempt_num = scheduled.retry_count + 1
+    container_id = scheduled.ig_container_id
+
+    if container_id:
+        c_status, detail = client.get_container_status(container_id)
+        scheduled.container_status = c_status
+        scheduled.save(update_fields=["container_status", "updated_at"])
+        if c_status == "PUBLISHED":
+            matched = _try_reconcile_post(
+                client=client,
+                scheduled=scheduled,
+                draft=draft,
+                account=account,
+                caption=caption,
+                attempt_num=attempt_num,
+                container_id=container_id,
+            )
+            if matched:
+                return {"reconciled": True, "published": True, "ig_media_id": matched.ig_media_id, "permalink": matched.permalink}
+            return {"reconciled": False, "published": True, "container_status": c_status, "detail": "Meta reports container PUBLISHED; media item not yet listed."}
+        if c_status == "EXPIRED":
+            matched = _try_reconcile_post(
+                client=client,
+                scheduled=scheduled,
+                draft=draft,
+                account=account,
+                caption=caption,
+                attempt_num=attempt_num,
+                container_id=container_id,
+            )
+            if matched:
+                return {"reconciled": True, "published": True, "ig_media_id": matched.ig_media_id, "permalink": matched.permalink}
+            scheduled.reconciliation_required = False
+            scheduled.status = ContentDraft.Status.FAILED
+            scheduled.last_error = f"Container expired without matching published media. {detail}".strip()[:900]
+            scheduled.save(update_fields=["reconciliation_required", "status", "last_error", "updated_at"])
+            return {"reconciled": True, "published": False, "container_status": c_status}
+
+    matched = _try_reconcile_post(
+        client=client,
+        scheduled=scheduled,
+        draft=draft,
+        account=account,
+        caption=caption,
+        attempt_num=attempt_num,
+        container_id=container_id,
+    )
+    if matched:
+        return {"reconciled": True, "published": True, "ig_media_id": matched.ig_media_id, "permalink": matched.permalink}
+    return {
+        "reconciled": False,
+        "published": False,
+        "container_status": scheduled.container_status,
+        "reconciliation_required": scheduled.reconciliation_required,
+        "detail": "No matching published post found on Meta yet.",
+    }
+
+
+def _claim_scheduled_post(scheduled_id, worker_id: str) -> tuple[ScheduledPost, PublishedPost | None]:
+    """Atomically lock and claim a ScheduledPost row, preventing concurrent duplicate publishes."""
+    now = timezone.now()
+    stale_cutoff = now - timedelta(minutes=_LOCK_STALE_MINUTES)
+    with transaction.atomic():
+        locked = (
+            ScheduledPost.objects.select_for_update()
+            .select_related("workspace", "draft", "instagram_account")
+            .get(id=scheduled_id)
+        )
+        existing = PublishedPost.objects.filter(draft=locked.draft).first()
+        if existing:
+            return locked, existing
+        if locked.status == ContentDraft.Status.PUBLISHED:
+            raise InstagramAPIError(
+                "Scheduled post is already marked published.",
+                recoverable=False,
+                error_class="already_published",
+            )
+        if locked.status == ContentDraft.Status.PROCESSING and locked.locked_at and locked.locked_at > stale_cutoff:
+            raise InstagramAPIError(
+                "Scheduled post is already being processed by another worker.",
+                recoverable=True,
+                error_class="locked",
+            )
+        locked.status = ContentDraft.Status.PROCESSING
+        locked.locked_at = now
+        locked.locked_by = str(worker_id or "backend")[:120]
+        locked.save(update_fields=["status", "locked_at", "locked_by", "updated_at"])
+        return locked, None
+
+
+def execute_scheduled_publish(
+    scheduled: ScheduledPost,
+    *,
+    worker_id: str = "backend",
+    dry_run: bool | None = None,
+    live_publish_authorized: bool = False,
+    require_explicit_approval: bool = False,
+) -> PublishedPost:
+    """
+    Execute idempotent, guarded Instagram publishing with:
+      - Un-overridable environment DRY_RUN & ALLOW_LIVE_PUBLISHING enforcement
+      - Explicit live publishing authorization check
+      - Workspace ownership, pause control, editorial approval & account health checks
+      - Atomic ScheduledPost claim + container ID persistence before publish
+      - Full FINISHED / IN_PROGRESS / ERROR / EXPIRED / PUBLISHED handling
+      - Timeout reconciliation before ever retrying an uncertain publish request
+    """
+    if is_dry_run_enforced(dry_run):
+        raise InstagramAPIError(
+            "DRY_RUN is enabled; live Instagram publishing is blocked.",
+            recoverable=False,
+            error_class="dry_run",
+        )
+    if not is_live_publish_env_allowed():
+        raise InstagramAPIError(
+            "Live publishing requires ALLOW_LIVE_PUBLISHING=true and DRY_RUN=false in backend environment.",
+            recoverable=False,
+            error_class="auth_gate",
+        )
+    if not live_publish_authorized:
+        raise InstagramAPIError(
+            "Explicit live_publish_authorized=true authorization is required before publishing to Instagram.",
+            recoverable=False,
+            error_class="auth_gate",
+        )
+
+    workspace = scheduled.workspace
+    if workspace.automation_paused:
+        raise InstagramAPIError("Workspace automation is paused. Publishing blocked.", recoverable=True, error_class="paused")
+
+    draft = scheduled.draft
+    if draft.workspace_id != workspace.id:
+        raise InstagramAPIError("Draft does not belong to the scheduled workspace.", recoverable=False, error_class="auth_gate")
+    if draft.status in {ContentDraft.Status.CANCELLED, ContentDraft.Status.DRAFT}:
+        raise InstagramAPIError(
+            f"Publishing blocked: draft status is '{draft.status}' (must be approved or scheduled).",
+            recoverable=False,
+            error_class="auth_gate",
+        )
+
+    # Explicit authorization guard: never publish without human approval OR confirmed automatic mode
+    is_explicitly_approved = draft.approved_by_id is not None and draft.approved_at is not None
+    is_auto_allowed = workspace.automation_mode == Workspace.AutomationMode.AUTOMATIC
+    if require_explicit_approval and not is_explicitly_approved:
+        raise InstagramAPIError(
+            "Publishing blocked: manual live publish requires explicit editorial approval.",
+            recoverable=False,
+            error_class="auth_gate",
+        )
     if not is_explicitly_approved and not is_auto_allowed:
         raise InstagramAPIError(
             "Publishing blocked: draft requires explicit editorial approval or confirmed Automatic mode.",
             recoverable=False,
+            error_class="auth_gate",
         )
 
     # Block sensitive or unverified attached articles even in automatic mode
     for article in draft.articles.all():
-        if article.is_sensitive or article.verification_status in {"unverified", "conflicting_reports", "needs_human_review"}:
+        if article.is_sensitive or article.verification_status in _REQUIRES_REVIEW_VERIFICATIONS:
             if not is_explicitly_approved:
                 raise InstagramAPIError(
                     f"Publishing blocked: article '{article.title[:60]}' requires human review.",
                     recoverable=False,
+                    error_class="auth_gate",
                 )
 
     account = scheduled.instagram_account
     if account.token_expires_at and account.token_expires_at <= timezone.now():
         account.status = InstagramAccount.Status.EXPIRED
-        account.save(update_fields=["status", "updated_at"])
-        raise InstagramAPIError("Instagram access token has expired. Reconnect or refresh token.", recoverable=False)
+        account.last_error = "Instagram access token expired."
+        account.save(update_fields=["status", "last_error", "updated_at"])
+        raise InstagramAPIError("Instagram access token has expired. Reconnect or refresh token.", recoverable=False, error_class="expired_token")
+
+    account_issues = validate_publish_account(account, workspace)
+    if account_issues:
+        raise InstagramAPIError("; ".join(account_issues), recoverable=False, error_class="auth_gate")
 
     existing = PublishedPost.objects.filter(draft=draft).first()
     if existing:
         return existing
 
-    client = InstagramGraphClient(account)
+    # Atomically lock & transition to processing
+    scheduled, already_published = _claim_scheduled_post(scheduled.id, worker_id=worker_id)
+    if already_published:
+        return already_published
+
+    draft = scheduled.draft
+    account = scheduled.instagram_account
+    workspace = scheduled.workspace
     assets = list(draft.media_assets.all())
     if not assets:
-        raise InstagramAPIError("Draft has no attached media assets.", recoverable=False)
+        scheduled.status = ContentDraft.Status.FAILED
+        scheduled.locked_at = None
+        scheduled.locked_by = ""
+        scheduled.last_error = "Draft has no attached media assets."
+        scheduled.save(update_fields=["status", "locked_at", "locked_by", "last_error", "updated_at"])
+        raise InstagramAPIError("Draft has no attached media assets.", recoverable=False, error_class="media_validation")
 
-    caption = f"{draft.caption}\n\n{' '.join(draft.hashtags[:15])}".strip()
+    client = InstagramGraphClient(account)
+    caption = _build_draft_caption(draft)
     attempt_num = scheduled.retry_count + 1
-    container_id = ""
-    try:
-        if draft.post_type == "image":
-            container_id = client.create_image_container(assets[0].url, caption)
-        elif draft.post_type == "reel":
-            container_id = client.create_reel_container(assets[0].url, caption)
-            client.wait_for_container_ready(container_id)
-        elif draft.post_type == "carousel":
-            child_ids = [client.create_image_container(a.url, "", is_carousel_item=True) for a in assets[:10]]
-            for cid in child_ids:
-                client.wait_for_container_ready(cid, max_polls=6, delay_seconds=2)
-            container_id = client.create_carousel_container(child_ids, caption)
-        else:
-            raise InstagramAPIError(f"Unsupported post type: {draft.post_type}", recoverable=False)
+    container_id = scheduled.ig_container_id or ""
 
-        ig_media_id = client.publish_container(container_id)
+    def _persist_container_status(c_status: str) -> None:
+        scheduled.container_status = c_status[:32]
+        scheduled.save(update_fields=["container_status", "updated_at"])
+
+    try:
+        # 1. Reconcile FIRST when prior attempt ended uncertainly — never blindly republish!
+        if scheduled.reconciliation_required:
+            if container_id:
+                c_status, detail = client.get_container_status(container_id)
+                _persist_container_status(c_status)
+                if c_status == "PUBLISHED":
+                    matched = _try_reconcile_post(
+                        client=client,
+                        scheduled=scheduled,
+                        draft=draft,
+                        account=account,
+                        caption=caption,
+                        attempt_num=attempt_num,
+                        container_id=container_id,
+                    )
+                    if matched:
+                        return matched
+                    raise InstagramAPIError(
+                        "Meta reports container PUBLISHED; refusing duplicate publish until media listing syncs.",
+                        recoverable=True,
+                        error_class="reconciliation_required",
+                    )
+                if c_status == "ERROR":
+                    scheduled.reconciliation_required = False
+                    scheduled.save(update_fields=["reconciliation_required", "updated_at"])
+                    raise InstagramAPIError(
+                        f"Previous container failed on Meta: {detail or 'ERROR'}",
+                        recoverable=False,
+                        error_class="container_error",
+                    )
+                if c_status == "EXPIRED":
+                    matched = _try_reconcile_post(
+                        client=client,
+                        scheduled=scheduled,
+                        draft=draft,
+                        account=account,
+                        caption=caption,
+                        attempt_num=attempt_num,
+                        container_id=container_id,
+                    )
+                    if matched:
+                        return matched
+                    raise InstagramAPIError(
+                        "Previous container expired after an uncertain publish; manual reconciliation required before republishing.",
+                        recoverable=False,
+                        error_class="reconciliation_required",
+                    )
+            matched = _try_reconcile_post(
+                client=client,
+                scheduled=scheduled,
+                draft=draft,
+                account=account,
+                caption=caption,
+                attempt_num=attempt_num,
+                container_id=container_id,
+            )
+            if matched:
+                return matched
+            raise InstagramAPIError(
+                "Previous publish attempt timed out or had uncertain status. Refusing blind republish until reconciled.",
+                recoverable=True,
+                error_class="reconciliation_required",
+            )
+
+        # 2. Reuse persisted container if present, otherwise create and persist container ID BEFORE polling/publishing
+        if container_id:
+            existing_status, detail = client.get_container_status(container_id)
+            _persist_container_status(existing_status)
+            if existing_status == "PUBLISHED":
+                matched = _try_reconcile_post(
+                    client=client,
+                    scheduled=scheduled,
+                    draft=draft,
+                    account=account,
+                    caption=caption,
+                    attempt_num=attempt_num,
+                    container_id=container_id,
+                )
+                if matched:
+                    return matched
+                scheduled.reconciliation_required = True
+                scheduled.save(update_fields=["reconciliation_required", "updated_at"])
+                raise InstagramAPIError(
+                    "Container is already PUBLISHED on Meta; awaiting reconciliation.",
+                    recoverable=True,
+                    error_class="reconciliation_required",
+                )
+            if existing_status == "ERROR":
+                raise InstagramAPIError(
+                    f"Existing container processing failed: {detail or 'ERROR'}",
+                    recoverable=False,
+                    error_class="container_error",
+                )
+            if existing_status == "EXPIRED":
+                # Safe to create a brand-new container because reconciliation_required is False
+                scheduled.ig_container_id = ""
+                scheduled.container_status = "EXPIRED"
+                scheduled.save(update_fields=["ig_container_id", "container_status", "updated_at"])
+                container_id = ""
+
+        if not container_id:
+            if draft.post_type == ContentDraft.PostType.IMAGE:
+                container_id = client.create_image_container(assets[0].url, caption)
+            elif draft.post_type == ContentDraft.PostType.REEL:
+                container_id = client.create_reel_container(assets[0].url, caption, share_to_feed=True)
+            elif draft.post_type == ContentDraft.PostType.CAROUSEL:
+                child_ids: list[str] = []
+                for asset in assets[:10]:
+                    child_id = client.create_image_container(asset.url, "", is_carousel_item=True)
+                    child_ids.append(child_id)
+                for cid in child_ids:
+                    child_status = client.wait_for_container_ready(cid, max_polls=6, delay_seconds=2)
+                    if child_status not in {"FINISHED", "PUBLISHED"}:
+                        raise InstagramAPIError(f"Carousel child container not ready: {child_status}", recoverable=True)
+                container_id = client.create_carousel_container(child_ids, caption)
+            else:
+                raise InstagramAPIError(f"Unsupported post type: {draft.post_type}", recoverable=False, error_class="media_validation")
+
+            # Persist container ID BEFORE waiting/publishing so crashes/timeouts can reconcile!
+            scheduled.ig_container_id = container_id
+            scheduled.container_status = "IN_PROGRESS"
+            scheduled.save(update_fields=["ig_container_id", "container_status", "updated_at"])
+
+        # 3. Poll container readiness (Reels, reused containers, and carousels)
+        if draft.post_type in {ContentDraft.PostType.REEL, ContentDraft.PostType.CAROUSEL} or scheduled.container_status != "FINISHED":
+            terminal_status = client.wait_for_container_ready(
+                container_id,
+                on_status=_persist_container_status,
+            )
+            if terminal_status == "PUBLISHED":
+                matched = _try_reconcile_post(
+                    client=client,
+                    scheduled=scheduled,
+                    draft=draft,
+                    account=account,
+                    caption=caption,
+                    attempt_num=attempt_num,
+                    container_id=container_id,
+                )
+                if matched:
+                    return matched
+                scheduled.reconciliation_required = True
+                scheduled.save(update_fields=["reconciliation_required", "updated_at"])
+                raise InstagramAPIError(
+                    "Container reported PUBLISHED during readiness check; awaiting reconciliation.",
+                    recoverable=True,
+                    error_class="reconciliation_required",
+                )
+
+        # 4. Mark publish_started_at & reconciliation_required BEFORE calling media_publish
+        scheduled.publish_started_at = timezone.now()
+        scheduled.reconciliation_required = True
+        scheduled.save(update_fields=["publish_started_at", "reconciliation_required", "updated_at"])
+
+        try:
+            ig_media_id = client.publish_container(container_id)
+        except InstagramAPIError as pub_exc:
+            if pub_exc.error_class == "uncertain_timeout":
+                matched = _try_reconcile_post(
+                    client=client,
+                    scheduled=scheduled,
+                    draft=draft,
+                    account=account,
+                    caption=caption,
+                    attempt_num=attempt_num,
+                    container_id=container_id,
+                )
+                if matched:
+                    return matched
+                # Keep reconciliation_required=True so retries never blindly republish!
+                raise
+            # Definitive Meta 4xx rejection means the publish did NOT go through
+            if pub_exc.status_code is not None and 400 <= pub_exc.status_code < 500 and pub_exc.status_code != 429:
+                scheduled.reconciliation_required = False
+                scheduled.save(update_fields=["reconciliation_required", "updated_at"])
+            raise
+
         permalink = ""
         try:
             permalink = client.get_permalink(ig_media_id)
         except InstagramAPIError:
             pass
 
-        PublishingAttempt.objects.create(
-            scheduled_post=scheduled,
-            attempt_number=attempt_num,
-            container_id=container_id,
-            succeeded=True,
-        )
-        scheduled.status = "published"
-        scheduled.last_error = ""
-        scheduled.save(update_fields=["status", "last_error", "updated_at"])
-        draft.status = "published"
-        draft.save(update_fields=["status", "updated_at"])
-
-        return PublishedPost.objects.create(
-            workspace=workspace,
+        return _record_published_post(
+            scheduled=scheduled,
             draft=draft,
-            instagram_account=account,
-            post_type=draft.post_type,
+            account=account,
             ig_media_id=ig_media_id,
-            ig_container_id=container_id,
+            container_id=container_id,
             permalink=permalink,
-            published_at=timezone.now(),
+            attempt_num=attempt_num,
+            reconciled=False,
         )
     except InstagramAPIError as exc:
+        clean_err = sanitize_meta_error(exc, client.access_token)
         PublishingAttempt.objects.create(
             scheduled_post=scheduled,
             attempt_number=attempt_num,
             container_id=container_id,
             http_status=exc.status_code,
-            error_class="recoverable" if exc.recoverable else "permanent",
-            error_message=str(exc)[:1000],
+            error_class=exc.error_class or ("recoverable" if exc.recoverable else "permanent"),
+            error_message=clean_err[:1000],
             succeeded=False,
         )
         scheduled.retry_count = attempt_num
-        scheduled.last_error = str(exc)[:1000]
-        if not exc.recoverable or attempt_num >= scheduled.max_retries:
-            scheduled.status = "failed"
-        scheduled.save(update_fields=["retry_count", "last_error", "status", "updated_at"])
+        scheduled.last_error = clean_err[:1000]
+        scheduled.locked_at = None
+        scheduled.locked_by = ""
+        if exc.error_class in {"uncertain_timeout", "reconciliation_required"}:
+            scheduled.reconciliation_required = True
+            scheduled.status = ContentDraft.Status.FAILED
+        elif not exc.recoverable or attempt_num >= scheduled.max_retries:
+            scheduled.status = ContentDraft.Status.FAILED
+        else:
+            scheduled.status = ContentDraft.Status.SCHEDULED
+        scheduled.save(
+            update_fields=[
+                "retry_count",
+                "last_error",
+                "status",
+                "reconciliation_required",
+                "locked_at",
+                "locked_by",
+                "updated_at",
+            ]
+        )
         raise

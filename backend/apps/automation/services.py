@@ -42,18 +42,34 @@ def validate_workflow_dag(nodes: list[dict], edges: list[dict]) -> tuple[bool, s
     return True, "Workflow graph is valid."
 
 
-def claim_next_job(worker_id: str, job_types: list[str] | None = None, lease_seconds: int = 300) -> AutomationJob | None:
+def claim_next_job(
+    worker_id: str,
+    job_types: list[str] | None = None,
+    lease_seconds: int = 300,
+    scheduled_post_id: str | None = None,
+) -> AutomationJob | None:
     """Atomically claim a due job or recover a stale leased job."""
+    from django.db import connection
+
     now = timezone.now()
+    target_sched_id = str(scheduled_post_id or "").strip()
     with transaction.atomic():
-        qs = AutomationJob.objects.select_for_update(skip_locked=True).filter(
+        qs = AutomationJob.objects.filter(
             status__in=[AutomationJob.Status.QUEUED, AutomationJob.Status.LEASED],
             run_after__lte=now,
         )
+        if connection.features.has_select_for_update_skip_locked:
+            qs = qs.select_for_update(skip_locked=True)
+        else:
+            qs = qs.select_for_update()
         if job_types:
             qs = qs.filter(job_type__in=job_types)
         candidates = qs.order_by("priority", "run_after")
         for job in candidates:
+            if target_sched_id:
+                job_sched = str((job.payload or {}).get("scheduled_post_id") or "").strip()
+                if job_sched != target_sched_id:
+                    continue
             if job.status == AutomationJob.Status.LEASED and job.lease_expires_at and job.lease_expires_at > now:
                 continue
             if job.attempts >= job.max_attempts:

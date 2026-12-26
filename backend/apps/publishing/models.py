@@ -47,6 +47,10 @@ class ScheduledPost(UUIDTimeStampedModel):
     scheduled_for = models.DateTimeField(db_index=True)
     idempotency_key = models.CharField(max_length=128, unique=True)
     status = models.CharField(max_length=24, choices=ContentDraft.Status.choices, default=ContentDraft.Status.SCHEDULED)
+    ig_container_id = models.CharField(max_length=100, blank=True, db_index=True)
+    container_status = models.CharField(max_length=32, blank=True)
+    publish_started_at = models.DateTimeField(null=True, blank=True)
+    reconciliation_required = models.BooleanField(default=False, db_index=True)
     locked_at = models.DateTimeField(null=True, blank=True)
     locked_by = models.CharField(max_length=120, blank=True)
     retry_count = models.PositiveSmallIntegerField(default=0)
@@ -56,6 +60,13 @@ class ScheduledPost(UUIDTimeStampedModel):
     class Meta:
         db_table = "np_scheduled_posts"
         indexes = [models.Index(fields=["status", "scheduled_for"])]
+        constraints = [
+            models.UniqueConstraint(
+                condition=models.Q(status__in=["scheduled", "processing", "published"]),
+                fields=["workspace", "draft", "instagram_account"],
+                name="uniq_active_schedule_per_draft_account",
+            ),
+        ]
 
 
 class PublishedPost(UUIDTimeStampedModel):
@@ -71,6 +82,18 @@ class PublishedPost(UUIDTimeStampedModel):
 
     class Meta:
         db_table = "np_published_posts"
+        constraints = [
+            models.UniqueConstraint(
+                condition=models.Q(draft__isnull=False),
+                fields=["draft"],
+                name="uniq_published_post_per_draft",
+            ),
+            models.UniqueConstraint(
+                condition=~models.Q(ig_container_id=""),
+                fields=["instagram_account", "ig_container_id"],
+                name="uniq_published_account_container",
+            ),
+        ]
 
 
 class PublishingAttempt(UUIDTimeStampedModel):

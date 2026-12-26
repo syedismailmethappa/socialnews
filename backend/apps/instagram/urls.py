@@ -132,7 +132,8 @@ class InstagramCallbackView(APIView):
             expires_at = timezone.now() + timedelta(seconds=int(fb_data.get("expires_in", 60 * 86400)))
             pages_resp = requests.get(
                 f"https://graph.facebook.com/{settings.INSTAGRAM_GRAPH_API_VERSION}/me/accounts",
-                params={"fields": "id,name,instagram_business_account{id,username}", "access_token": access_token},
+                params={"fields": "id,name,instagram_business_account{id,username}"},
+                headers={"Authorization": f"Bearer {access_token}"},
                 timeout=20,
             )
             pages = pages_resp.json().get("data", []) if pages_resp.status_code == 200 else []

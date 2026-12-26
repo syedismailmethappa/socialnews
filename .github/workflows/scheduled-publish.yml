@@ -31,5 +31,6 @@ jobs:
         env:
           BACKEND_API_URL: ${{ secrets.BACKEND_API_URL }}
           WORKER_SERVICE_TOKEN: ${{ secrets.WORKER_SERVICE_TOKEN }}
-          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run == false) && 'false' || 'true' }}
+          ALLOW_LIVE_PUBLISHING: ${{ secrets.ALLOW_LIVE_PUBLISHING || 'false' }}
         run: python workers/publishing_worker.py

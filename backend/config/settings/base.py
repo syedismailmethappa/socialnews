@@ -241,6 +241,13 @@ GOOGLE_TTS_CREDENTIALS_JSON = os.getenv("GOOGLE_TTS_CREDENTIALS_JSON", "")
 WORKER_SERVICE_TOKEN = os.getenv("WORKER_SERVICE_TOKEN", "")
 AUTOMATION_ENABLED = env_bool("AUTOMATION_ENABLED", False)
 
+# Instagram publishing safety gates (Dry Run defaults ON; live publish requires explicit opt-in)
+DRY_RUN = env_bool("DRY_RUN", True)
+ALLOW_LIVE_PUBLISHING = env_bool("ALLOW_LIVE_PUBLISHING", False)
+ALLOWED_PUBLISH_MEDIA_HOSTS = env_list("ALLOWED_PUBLISH_MEDIA_HOSTS", "res.cloudinary.com")
+INSTAGRAM_CONTAINER_MAX_POLLS = int(os.getenv("INSTAGRAM_CONTAINER_MAX_POLLS", "18"))
+INSTAGRAM_CONTAINER_POLL_SECONDS = float(os.getenv("INSTAGRAM_CONTAINER_POLL_SECONDS", "5"))
+
 # Free-tier limits & newsroom defaults
 DEFAULT_TIMEZONE = os.getenv("DEFAULT_TIMEZONE", "Asia/Kolkata")
 DAILY_NEWS_LIMIT = int(os.getenv("DAILY_NEWS_LIMIT", "10"))

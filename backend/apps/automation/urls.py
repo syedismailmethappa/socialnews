@@ -3,6 +3,7 @@ import hmac
 import uuid
 from datetime import timedelta
 from django.conf import settings
+from django.db import IntegrityError
 from django.db.models import Q
 from django.urls import include, path
 from django.utils import timezone
@@ -12,7 +13,13 @@ from rest_framework.response import Response
 from rest_framework.routers import DefaultRouter
 from rest_framework.views import APIView
 from apps.ai_agents.services import collect_news_for_source, rank_daily_headlines, verify_article
-from apps.instagram.client import execute_scheduled_publish
+from apps.instagram.client import (
+    InstagramAPIError,
+    execute_scheduled_publish,
+    is_dry_run_enforced,
+    is_live_publish_env_allowed,
+    sanitize_meta_error,
+)
 from apps.instagram.models import InstagramAccount
 from apps.media.models import MediaAsset
 from apps.news.models import DailyNewsSelection, NewsArticle, NewsSummary
@@ -203,7 +210,17 @@ class WorkerClaimJobView(APIView):
     def post(self, request):
         worker_id = request.data.get("worker_id", "github-actions")
         job_types = request.data.get("job_types")
-        job = claim_next_job(worker_id=worker_id, job_types=job_types)
+        raw_sched_id = request.data.get("scheduled_post_id")
+        sched_uuid = None
+        if raw_sched_id not in (None, ""):
+            sched_uuid = _parse_uuid(raw_sched_id)
+            if sched_uuid is None:
+                return Response({"detail": "Invalid scheduled_post_id UUID."}, status=status.HTTP_400_BAD_REQUEST)
+        job = claim_next_job(
+            worker_id=worker_id,
+            job_types=job_types,
+            scheduled_post_id=str(sched_uuid) if sched_uuid else None,
+        )
         if not job:
             return Response({"job": None}, status=status.HTTP_200_OK)
         return Response({
@@ -517,7 +534,8 @@ class WorkerCreateDraftView(APIView):
         if not job:
             return Response({"detail": "Job not found."}, status=status.HTTP_404_NOT_FOUND)
         ws = job.workspace
-        dry_run = bool(request.data.get("dry_run", (job.payload or {}).get("dry_run", True)))
+        raw_dry_run = request.data.get("dry_run", (job.payload or {}).get("dry_run", True))
+        dry_run = is_dry_run_enforced(raw_dry_run if isinstance(raw_dry_run, bool) else None)
         want_schedule = bool(request.data.get("schedule", False)) and not dry_run
 
         article_uuids = _parse_uuid_list(request.data.get("article_ids") or [])
@@ -583,28 +601,41 @@ class WorkerCreateDraftView(APIView):
             if ig_account:
                 scheduled_for = timezone.now() + timedelta(minutes=15)
                 sched_key = hashlib.sha256(f"sched:{draft.id}".encode("utf-8")).hexdigest()[:48]
-                scheduled, _ = ScheduledPost.objects.get_or_create(
-                    idempotency_key=sched_key,
-                    defaults={
-                        "workspace": ws,
-                        "draft": draft,
-                        "instagram_account": ig_account,
-                        "scheduled_for": scheduled_for,
-                        "status": ContentDraft.Status.SCHEDULED,
-                    },
-                )
-                scheduled_id = str(scheduled.id)
-                AutomationJob.objects.get_or_create(
-                    idempotency_key=f"pub:{scheduled.id}",
-                    defaults={
-                        "workspace": ws,
-                        "job_type": AutomationJob.JobType.PUBLISH_POST,
-                        "payload": {"scheduled_post_id": str(scheduled.id), "dry_run": False},
-                        "status": AutomationJob.Status.QUEUED,
-                        "priority": 4,
-                        "run_after": scheduled_for,
-                    },
-                )
+                try:
+                    scheduled, _ = ScheduledPost.objects.get_or_create(
+                        idempotency_key=sched_key,
+                        defaults={
+                            "workspace": ws,
+                            "draft": draft,
+                            "instagram_account": ig_account,
+                            "scheduled_for": scheduled_for,
+                            "status": ContentDraft.Status.SCHEDULED,
+                        },
+                    )
+                except IntegrityError:
+                    scheduled = ScheduledPost.objects.filter(
+                        workspace=ws,
+                        draft=draft,
+                        instagram_account=ig_account,
+                    ).order_by("-created_at").first()
+                if scheduled:
+                    scheduled_id = str(scheduled.id)
+                    live_env_ok = is_live_publish_env_allowed()
+                    AutomationJob.objects.get_or_create(
+                        idempotency_key=f"pub:{scheduled.id}",
+                        defaults={
+                            "workspace": ws,
+                            "job_type": AutomationJob.JobType.PUBLISH_POST,
+                            "payload": {
+                                "scheduled_post_id": str(scheduled.id),
+                                "dry_run": not live_env_ok,
+                                "live_publish_authorized": bool(auto_eligible and live_env_ok),
+                            },
+                            "status": AutomationJob.Status.QUEUED,
+                            "priority": 4,
+                            "run_after": scheduled_for,
+                        },
+                    )
             else:
                 draft.status = ContentDraft.Status.AWAITING_REVIEW
                 draft.save(update_fields=["status", "updated_at"])
@@ -634,8 +665,11 @@ class WorkerEnqueueNextView(APIView):
         if job_type not in dict(AutomationJob.JobType.choices):
             return Response({"detail": f"Invalid job_type '{job_type}'."}, status=status.HTTP_400_BAD_REQUEST)
         payload = dict(request.data.get("payload") or {})
-        dry_run = bool(request.data.get("dry_run", payload.get("dry_run", False)))
+        raw_dry_run = request.data.get("dry_run", payload.get("dry_run", True))
+        dry_run = is_dry_run_enforced(raw_dry_run if isinstance(raw_dry_run, bool) else None)
         payload["dry_run"] = dry_run
+        if job_type == AutomationJob.JobType.PUBLISH_POST and dry_run:
+            payload["live_publish_authorized"] = False
         idem_key = hashlib.sha256(f"chain:{parent.id}:{job_type}".encode("utf-8")).hexdigest()[:64]
         nxt, created = AutomationJob.objects.get_or_create(
             idempotency_key=idem_key,
@@ -689,18 +723,106 @@ class WorkerExecuteJobView(APIView):
             return Response({"succeeded": True, "result": {"selected_count": len(selected)}})
 
         if job.job_type == AutomationJob.JobType.PUBLISH_POST:
-            if (job.payload or {}).get("dry_run"):
-                return Response({"succeeded": True, "result": {"dry_run": True, "skipped_publish": True}})
-            scheduled_uuid = _parse_uuid(job.payload.get("scheduled_post_id"))
+            payload = job.payload or {}
+            env_dry_run = bool(getattr(settings, "DRY_RUN", True))
+            req_dry_run = payload.get("dry_run")
+            if is_dry_run_enforced(req_dry_run if isinstance(req_dry_run, bool) else None):
+                return Response(
+                    {
+                        "succeeded": True,
+                        "result": {
+                            "dry_run": True,
+                            "skipped_publish": True,
+                            "reason": (
+                                "Environment DRY_RUN is enabled; no live Instagram publish attempted."
+                                if env_dry_run
+                                else "Job dry_run is not explicitly false; live publish skipped."
+                            ),
+                        },
+                    }
+                )
+            if not is_live_publish_env_allowed():
+                return Response(
+                    {
+                        "succeeded": False,
+                        "error": "Live publishing blocked: ALLOW_LIVE_PUBLISHING=true and DRY_RUN=false are required in backend environment.",
+                        "error_class": "auth_gate",
+                        "recoverable": False,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+            if payload.get("live_publish_authorized") is not True:
+                return Response(
+                    {
+                        "succeeded": False,
+                        "error": "Live publishing blocked: job payload is missing live_publish_authorized=true.",
+                        "error_class": "auth_gate",
+                        "recoverable": False,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+            scheduled_uuid = _parse_uuid(payload.get("scheduled_post_id"))
             scheduled = (
-                ScheduledPost.objects.filter(id=scheduled_uuid, workspace=job.workspace).first()
+                ScheduledPost.objects.select_related("workspace", "draft", "instagram_account")
+                .filter(id=scheduled_uuid, workspace=job.workspace)
+                .first()
                 if scheduled_uuid
                 else None
             )
             if not scheduled:
-                return Response({"succeeded": False, "error": "Scheduled post not found."}, status=status.HTTP_404_NOT_FOUND)
-            published = execute_scheduled_publish(scheduled)
-            return Response({"succeeded": True, "result": {"ig_media_id": published.ig_media_id}})
+                return Response(
+                    {"succeeded": False, "error": "Scheduled post not found in workspace.", "error_class": "auth_gate"},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            try:
+                published = execute_scheduled_publish(
+                    scheduled,
+                    worker_id=job.worker_id or "worker",
+                    dry_run=False,
+                    live_publish_authorized=True,
+                    require_explicit_approval=bool(payload.get("manual_single_publish", False)),
+                )
+                return Response(
+                    {
+                        "succeeded": True,
+                        "result": {
+                            "ig_media_id": published.ig_media_id,
+                            "permalink": published.permalink,
+                            "ig_container_id": published.ig_container_id,
+                            "reconciled": published.reconciled_at is not None,
+                        },
+                    }
+                )
+            except InstagramAPIError as exc:
+                conflict_classes = {
+                    "dry_run",
+                    "auth_gate",
+                    "paused",
+                    "already_published",
+                    "locked",
+                    "reconciliation_required",
+                    "expired_token",
+                }
+                http_status = status.HTTP_409_CONFLICT if exc.error_class in conflict_classes else status.HTTP_502_BAD_GATEWAY
+                return Response(
+                    {
+                        "succeeded": False,
+                        "error": sanitize_meta_error(exc),
+                        "error_class": exc.error_class or "publish_error",
+                        "recoverable": exc.recoverable,
+                    },
+                    status=http_status,
+                )
+            except Exception as exc:
+                return Response(
+                    {
+                        "succeeded": False,
+                        "error": sanitize_meta_error(exc),
+                        "error_class": "unexpected_error",
+                        "recoverable": False,
+                    },
+                    status=status.HTTP_502_BAD_GATEWAY,
+                )
 
         return Response({"succeeded": False, "error": f"Job type {job.job_type} runs in dedicated media worker."})
 
@@ -753,9 +875,17 @@ class WorkerCompleteJobView(APIView):
                     error_message="",
                 )
         else:
-            job.last_error = str(request.data.get("error", "Worker reported failure"))[:1000]
+            job.last_error = sanitize_meta_error(request.data.get("error", "Worker reported failure"), max_length=1000)
+            result_dict = job.result if isinstance(job.result, dict) else {}
+            no_retry = bool(result_dict.get("no_retry")) or (
+                job.job_type == AutomationJob.JobType.PUBLISH_POST
+                and result_dict.get("error_class")
+                in {"reconciliation_required", "auth_gate", "expired_token", "container_error", "dry_run", "target_mismatch"}
+            )
             job.status = (
-                AutomationJob.Status.FAILED if job.attempts >= job.max_attempts else AutomationJob.Status.QUEUED
+                AutomationJob.Status.FAILED
+                if (no_retry or job.attempts >= job.max_attempts)
+                else AutomationJob.Status.QUEUED
             )
             if vp_uuid:
                 if job.status == AutomationJob.Status.FAILED:
