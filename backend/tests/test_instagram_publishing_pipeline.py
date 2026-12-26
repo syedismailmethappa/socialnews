@@ -1,4 +1,4 @@
-﻿"""
+"""
 Mocked test suite for the hardened NewsPilot AI Instagram publishing pipeline.
 
 Covers:
@@ -668,8 +668,6 @@ def test_worker_respects_env_dry_run_allow_live_auth_and_single_reel_cap():
     assert s4["published"] == 1
     assert s4["processed"] == 1
 
-<<<<<<< HEAD
-=======
 
 @override_settings(DRY_RUN=True, ALLOW_LIVE_PUBLISHING=False)
 @pytest.mark.django_db
@@ -959,5 +957,3 @@ def test_duplicate_article_warnings_returned_for_overlapping_drafts():
     assert sched_res.status_code == 200
     assert len(sched_res.data["duplicate_article_warnings"]) == 1
     assert sched_res.data["duplicate_article_warnings"][0]["other_draft_id"] == str(second_draft.id)
-
->>>>>>> 0c77e072335fcdef1c6b9aa977d771fdfaaf9865
