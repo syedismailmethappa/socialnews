@@ -22,9 +22,11 @@ from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
+from apps.ai_agents.services import classify_image_rights
 from apps.core.security import validate_external_url
 from apps.instagram.models import InstagramAccount
 from apps.publishing.models import ContentDraft, PublishedPost, PublishingAttempt, ScheduledPost
+from apps.videos.models import VideoProject
 from apps.workspaces.models import Workspace
 
 logger = logging.getLogger(__name__)
@@ -39,6 +41,105 @@ _SECRET_REDACT_PATTERNS = (
 _LOCK_STALE_MINUTES = 10
 _BLOCKED_MEDIA_HOSTS = {"localhost", "metadata.google.internal", "169.254.169.254"}
 _REQUIRES_REVIEW_VERIFICATIONS = {"unverified", "conflicting_reports", "needs_human_review"}
+_UNRESOLVED_LICENSE_TOKENS = ("pending", "verify editorial rights", "unknown", "unverified")
+
+
+def _to_utc_aware(dt: datetime) -> datetime:
+    return dt.astimezone(dt_timezone.utc) if timezone.is_aware(dt) else timezone.make_aware(dt, dt_timezone.utc)
+
+
+def _validate_media_and_image_rights(
+    scheduled: ScheduledPost,
+    draft: ContentDraft,
+    assets: list,
+    *,
+    is_explicitly_approved: bool = False,
+) -> tuple[list[str], bool]:
+    """
+    Validate media asset presence, type compatibility, HTTPS Cloudinary allowlist,
+    linked VideoProject photo rendering diagnostics, and image rights status.
+    Returns (issues, media_url_valid).
+    """
+    issues: list[str] = []
+    media_ok = False
+    if not assets:
+        return ["Draft has no attached media assets."], False
+
+    primary = assets[0]
+    try:
+        validate_public_cloudinary_url(primary.url)
+        media_ok = True
+    except InstagramAPIError as exc:
+        issues.append(str(exc))
+
+    # Ensure MediaAsset type matches Instagram post format
+    if draft.post_type == ContentDraft.PostType.REEL and primary.asset_type != "video":
+        issues.append(f"Reel publishing requires a 'video' media asset (got '{primary.asset_type}').")
+        media_ok = False
+    elif draft.post_type == ContentDraft.PostType.IMAGE and primary.asset_type != "image":
+        issues.append(f"Image publishing requires an 'image' media asset (got '{primary.asset_type}').")
+        media_ok = False
+    elif draft.post_type == ContentDraft.PostType.CAROUSEL:
+        for item in assets[:10]:
+            if item.asset_type not in {"image", "carousel_slide", "video"}:
+                issues.append(f"Carousel item '{item.title[:40]}' has unsupported asset_type '{item.asset_type}'.")
+                media_ok = False
+            try:
+                validate_public_cloudinary_url(item.url)
+            except InstagramAPIError as exc:
+                issues.append(str(exc))
+                media_ok = False
+
+    # Flag MediaAssets explicitly marked with unresolved/pending licensing
+    for item in assets:
+        lic_low = str(getattr(item, "license_name", "") or "").strip().lower()
+        if lic_low and any(tok in lic_low for tok in _UNRESOLVED_LICENSE_TOKENS):
+            issues.append(f"Media asset '{item.title[:50]}' has unresolved licensing rights ('{item.license_name[:60]}').")
+
+    # Inspect linked VideoProject image diagnostics and explicit text_only_approved override
+    linked_vp = (
+        VideoProject.objects.filter(workspace_id=scheduled.workspace_id, output_media_id__in=[a.id for a in assets])
+        .order_by("-updated_at")
+        .first()
+    )
+    vp_ds = linked_vp.design_settings if (linked_vp and isinstance(linked_vp.design_settings, dict)) else {}
+    text_only_approved = bool(vp_ds.get("text_only_approved", False))
+    vp_rendered_photo = False
+    if linked_vp and not text_only_approved:
+        report = linked_vp.ffprobe_report if isinstance(linked_vp.ffprobe_report, dict) else {}
+        diags = report.get("image_diagnostics") if isinstance(report.get("image_diagnostics"), list) else []
+        if diags:
+            rendered_count = sum(
+                1 for d in diags if isinstance(d, dict) and (d.get("rendered") or d.get("status") in {"rendered", "downloaded"})
+            )
+            vp_rendered_photo = rendered_count > 0
+            if rendered_count == 0:
+                issues.append(
+                    "Required news image is missing: rendered video contains no verified news photograph "
+                    "(upload a licensed photo or enable text-only approval in Video Studio)."
+                )
+            if any(isinstance(d, dict) and d.get("rights_status") == "rights_pending" for d in diags):
+                issues.append("Unresolved image rights detected on rendered video scene(s); verify licensing before publishing.")
+
+    articles = list(draft.articles.all())
+    if articles and not text_only_approved:
+        has_any_article_https_image = any(str(a.image_url or "").strip().startswith("https://") for a in articles)
+        if not has_any_article_https_image and not vp_rendered_photo:
+            issues.append(
+                "Required news image is missing on linked article(s); upload a licensed photo or enable text-only approval."
+            )
+        for art in articles:
+            art_img = str(art.image_url or "").strip()
+            if art_img and classify_image_rights(art.image_license or "") == "rights_pending":
+                issues.append(f"Image rights are unresolved for article '{art.title[:60]}'.")
+
+    # Sensitive/unverified articles remain blocked unless explicitly approved by an editor
+    for article in articles:
+        if article.is_sensitive or article.verification_status in _REQUIRES_REVIEW_VERIFICATIONS:
+            if not is_explicitly_approved:
+                issues.append(f"Article '{article.title[:60]}' requires human review approval.")
+
+    return issues, media_ok
 
 
 def sanitize_meta_error(message: Any, token: str = "", max_length: int = 900) -> str:
@@ -662,11 +763,14 @@ def preflight_scheduled_publish(
     payload_dry_run: bool | None = None,
     live_publish_authorized: bool = False,
     require_explicit_approval: bool = False,
+    check_schedule_time: bool = False,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """
     Read-only safety & readiness check for one ScheduledPost before publishing.
     Never calls Meta API mutations, never writes DB state, never returns access tokens.
     """
+    check_now = _to_utc_aware(now or timezone.now())
     workspace = scheduled.workspace
     draft = scheduled.draft
     account = scheduled.instagram_account
@@ -682,6 +786,10 @@ def preflight_scheduled_publish(
         blockers.append("Environment ALLOW_LIVE_PUBLISHING is not enabled.")
     if not live_publish_authorized:
         blockers.append("Explicit live_publish_authorized=true authorization is missing.")
+    if check_schedule_time and scheduled.scheduled_for and _to_utc_aware(scheduled.scheduled_for) > check_now:
+        blockers.append(
+            f"Scheduled publish time ({_to_utc_aware(scheduled.scheduled_for).isoformat()}) has not arrived yet."
+        )
     if workspace.automation_paused:
         blockers.append("Workspace automation is paused.")
     if draft.workspace_id != workspace.id:
@@ -700,24 +808,17 @@ def preflight_scheduled_publish(
     elif not is_explicitly_approved and not is_auto_allowed:
         blockers.append("Draft requires explicit editorial approval or confirmed Automatic mode.")
 
-    for article in draft.articles.all():
-        if article.is_sensitive or article.verification_status in _REQUIRES_REVIEW_VERIFICATIONS:
-            if not is_explicitly_approved:
-                blockers.append(f"Article '{article.title[:60]}' requires human review approval.")
-
-    account_issues = validate_publish_account(account, workspace)
+    account_issues = validate_publish_account(account, workspace, now=check_now)
     blockers.extend(account_issues)
 
     assets = list(draft.media_assets.all())
-    media_ok = False
-    if not assets:
-        blockers.append("Draft has no attached media assets.")
-    else:
-        try:
-            validate_public_cloudinary_url(assets[0].url)
-            media_ok = True
-        except InstagramAPIError as exc:
-            blockers.append(str(exc))
+    media_issues, media_ok = _validate_media_and_image_rights(
+        scheduled,
+        draft,
+        assets,
+        is_explicitly_approved=is_explicitly_approved,
+    )
+    blockers.extend(media_issues)
 
     return {
         "scheduled_post_id": str(scheduled.id),
@@ -739,6 +840,7 @@ def preflight_scheduled_publish(
         "ig_container_id": scheduled.ig_container_id,
         "container_status": scheduled.container_status,
         "reconciliation_required": bool(scheduled.reconciliation_required),
+        "scheduled_for": _to_utc_aware(scheduled.scheduled_for).isoformat() if scheduled.scheduled_for else None,
         "blockers": blockers,
     }
 
@@ -858,16 +960,21 @@ def execute_scheduled_publish(
     dry_run: bool | None = None,
     live_publish_authorized: bool = False,
     require_explicit_approval: bool = False,
+    check_schedule_time: bool = True,
+    now: datetime | None = None,
 ) -> PublishedPost:
     """
     Execute idempotent, guarded Instagram publishing with:
       - Un-overridable environment DRY_RUN & ALLOW_LIVE_PUBLISHING enforcement
       - Explicit live publishing authorization check
+      - UTC scheduled_for due-time enforcement (never publishes early when check_schedule_time=True)
       - Workspace ownership, pause control, editorial approval & account health checks
+      - Media type, news image presence, and unresolved image-rights checks
       - Atomic ScheduledPost claim + container ID persistence before publish
       - Full FINISHED / IN_PROGRESS / ERROR / EXPIRED / PUBLISHED handling
       - Timeout reconciliation before ever retrying an uncertain publish request
     """
+    check_now = _to_utc_aware(now or timezone.now())
     if is_dry_run_enforced(dry_run):
         raise InstagramAPIError(
             "DRY_RUN is enabled; live Instagram publishing is blocked.",
@@ -885,6 +992,12 @@ def execute_scheduled_publish(
             "Explicit live_publish_authorized=true authorization is required before publishing to Instagram.",
             recoverable=False,
             error_class="auth_gate",
+        )
+    if check_schedule_time and scheduled.scheduled_for and _to_utc_aware(scheduled.scheduled_for) > check_now:
+        raise InstagramAPIError(
+            f"Publishing blocked: scheduled time ({_to_utc_aware(scheduled.scheduled_for).isoformat()}) has not arrived yet.",
+            recoverable=True,
+            error_class="not_due",
         )
 
     workspace = scheduled.workspace
@@ -917,30 +1030,37 @@ def execute_scheduled_publish(
             error_class="auth_gate",
         )
 
-    # Block sensitive or unverified attached articles even in automatic mode
-    for article in draft.articles.all():
-        if article.is_sensitive or article.verification_status in _REQUIRES_REVIEW_VERIFICATIONS:
-            if not is_explicitly_approved:
-                raise InstagramAPIError(
-                    f"Publishing blocked: article '{article.title[:60]}' requires human review.",
-                    recoverable=False,
-                    error_class="auth_gate",
-                )
-
     account = scheduled.instagram_account
-    if account.token_expires_at and account.token_expires_at <= timezone.now():
+    if account.token_expires_at and account.token_expires_at <= check_now:
         account.status = InstagramAccount.Status.EXPIRED
         account.last_error = "Instagram access token expired."
         account.save(update_fields=["status", "last_error", "updated_at"])
         raise InstagramAPIError("Instagram access token has expired. Reconnect or refresh token.", recoverable=False, error_class="expired_token")
 
-    account_issues = validate_publish_account(account, workspace)
+    account_issues = validate_publish_account(account, workspace, now=check_now)
     if account_issues:
         raise InstagramAPIError("; ".join(account_issues), recoverable=False, error_class="auth_gate")
 
     existing = PublishedPost.objects.filter(draft=draft).first()
     if existing:
         return existing
+
+    # Pre-claim validation for media integrity, required news photos, unresolved rights, and sensitive articles
+    pre_assets = list(draft.media_assets.all())
+    pre_media_issues, _ = _validate_media_and_image_rights(
+        scheduled,
+        draft,
+        pre_assets,
+        is_explicitly_approved=is_explicitly_approved,
+    )
+    if pre_media_issues:
+        # Preserve auth_gate error_class when sensitive/unverified article approval blocks publishing
+        is_approval_block = any("requires human review" in msg for msg in pre_media_issues)
+        raise InstagramAPIError(
+            "; ".join(pre_media_issues),
+            recoverable=False,
+            error_class="auth_gate" if is_approval_block else "media_validation",
+        )
 
     # Atomically lock & transition to processing
     scheduled, already_published = _claim_scheduled_post(scheduled.id, worker_id=worker_id)

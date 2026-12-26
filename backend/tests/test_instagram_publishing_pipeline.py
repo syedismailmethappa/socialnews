@@ -617,6 +617,21 @@ def test_worker_respects_env_dry_run_allow_live_auth_and_single_reel_cap():
         def wake_backend(self):
             pass
 
+        def inspect_publish_queue(self, scheduled_post_id=None, limit=50):
+            items = [
+                {
+                    "scheduled_post_id": (j.get("payload") or {}).get("scheduled_post_id"),
+                    "status": "scheduled",
+                    "due": True,
+                    "scheduled_for": "2026-12-26T00:00:00+00:00",
+                    "skip_reason": "",
+                    "permalink": "",
+                }
+                for j in self.jobs
+                if not scheduled_post_id or (j.get("payload") or {}).get("scheduled_post_id") == scheduled_post_id
+            ]
+            return {"checked_at": "2026-12-26T00:01:00+00:00", "counts": {"total": len(items), "due": len(items)}, "items": items}
+
         def claim_job(self, job_types, scheduled_post_id=None):
             self.claimed_filters.append((list(job_types), scheduled_post_id))
             return self.jobs.pop(0) if self.jobs else None
@@ -631,16 +646,20 @@ def test_worker_respects_env_dry_run_allow_live_auth_and_single_reel_cap():
         def complete(self, job_id, succeeded, result=None, error=""):
             self.completed.append((job_id, succeeded, result, error))
 
-    # 1. Default env (DRY_RUN unset) blocks payload dry_run=false
+    # 1. Default env (DRY_RUN unset) inspects queue without claiming, completing, or executing
     c1 = FakeClient([{"id": "j1", "payload": {"scheduled_post_id": "s1", "dry_run": False, "live_publish_authorized": True}}])
     s1 = run_worker(client=c1, environ={})
     assert s1["skipped_dry_run"] == 1
+    assert c1.claimed_filters == []
+    assert c1.completed == []
     assert c1.executed == []
 
-    # 2. DRY_RUN=false without ALLOW_LIVE_PUBLISHING=true is blocked
+    # 2. DRY_RUN=false without ALLOW_LIVE_PUBLISHING=true is blocked without mutating queue
     c2 = FakeClient([{"id": "j2", "payload": {"scheduled_post_id": "s2", "dry_run": False, "live_publish_authorized": True}}])
     s2 = run_worker(client=c2, environ={"DRY_RUN": "false"})
     assert s2["blocked"] == 1
+    assert c2.claimed_filters == []
+    assert c2.completed == []
     assert c2.executed == []
 
     # 3. Missing live_publish_authorized=true in payload is blocked
