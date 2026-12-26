@@ -267,11 +267,13 @@ def _draw_brand_emblem(
     draw.ellipse([x + size - dot_r * 3, y + dot_r, x + size - dot_r, y + dot_r * 3], fill=badge_fg + (235,))
 
     words = [w for w in (brand_name or DEFAULT_BRAND_NAME).split() if w]
-    if words and len(words[0]) <= 4 and words[0].isupper():
-        monogram = words[0][:2] if len(words[0]) > 2 else words[0]
+    if len(words) >= 3:
+        monogram = "".join(w[0] for w in words[:3]).upper()
+    elif words and len(words[0]) <= 3 and words[0].isupper():
+        monogram = words[0]
     else:
-        monogram = "".join(w[0] for w in words[:2]).upper() or "IN"
-    m_size = int(size * 0.40)
+        monogram = "".join(w[0] for w in words[:2]).upper() or "ITN"
+    m_size = int(size * (0.31 if len(monogram) >= 3 else 0.38))
     mw = _measure_text_width(draw, monogram, "en", m_size, True)
     _draw_text(
         canvas,
@@ -324,16 +326,10 @@ def _draw_broadcast_backdrop(
 
     deco = ImageDraw.Draw(base)
     if style == "diagonal":
-        # Urgent broadcast diagonal light beams (Breaking News)
-        offset = (scene_index % 3) * 80
-        deco.polygon(
-            [(width - 280 - offset, 0), (width - 80 - offset, 0), (360 - offset, height), (140 - offset, height)],
-            fill=accent + (26,),
-        )
-        deco.polygon(
-            [(width - 40 - offset, 0), (width + 20 - offset, 0), (490 - offset, height), (430 - offset, height)],
-            fill=(255, 255, 255, 16),
-        )
+        # Refined obsidian newsroom backdrop with subtle studio horizon & corner accents (no repetitive red stripes)
+        deco.line([(0, 186), (width, 186)], fill=accent + (72,), width=2)
+        deco.ellipse([width - 360, -140, width + 160, 380], outline=accent + (40,), width=2)
+        deco.ellipse([-180, height - 520, 380, height + 40], outline=(255, 255, 255, 20), width=2)
     elif style == "tech_grid":
         # Crisp subtle technology grid + nodes
         step = 90
@@ -388,6 +384,34 @@ def _apply_broadcast_scrims(canvas: Image.Image, primary_rgb: tuple[int, int, in
     return Image.alpha_composite(canvas, scrim)
 
 
+def _classify_stage_motif(category_label: str, style: str) -> str:
+    """Map raw/localized category labels or template style to a crisp vector editorial motif."""
+    key = (category_label or "").strip().lower()
+    if any(k in key for k in ("world", "international", "global", "உலக", "विश्व", "india", "national", "இந்திய", "भारत", "tamil_nadu", "tamil nadu", "தமிழ்நாடு")):
+        return "globe"
+    if any(k in key for k in ("politic", "government", "election", "parliament", "அரசியல்", "राजनीति")):
+        return "politics"
+    if any(k in key for k in ("tech", "ai", "cyber", "space", "science", "தொழில்நுட்ப", "அறிவியல்", "செயற்கை", "टेक", "विज्ञान")):
+        return "tech"
+    if any(k in key for k in ("business", "finance", "econom", "market", "stock", "bank", "வணிக", "நிதி", "பொருளாதார", "பங்கு", "व्यापार", "वित्त", "बाज़ार")):
+        return "finance"
+    if any(k in key for k in ("sport", "cricket", "football", "olymp", "tennis", "விளையாட்டு", "खेल")):
+        return "sports"
+    if any(k in key for k in ("entertain", "cinema", "movie", "music", "celebr", "பொழுதுபோக்கு", "मनोरंजन")):
+        return "entertainment"
+    if any(k in key for k in ("health", "medical", "hospital", "vaccine", "சுகாதார", "மருத்துவ", "நலம்", "स्वास्थ्य")):
+        return "health"
+    if any(k in key for k in ("weather", "climate", "rain", "storm", "environment", "வானிலை", "சுற்றுச்சூழல்", "मौसम", "पर्यावरण")):
+        return "weather"
+    if any(k in key for k in ("educat", "school", "university", "exam", "கல்வி", "शिक्षा")):
+        return "education"
+    if style == "tech_grid":
+        return "tech"
+    if style == "finance":
+        return "finance"
+    return "broadcast"
+
+
 def _draw_editorial_stage_fallback(
     width: int,
     height: int,
@@ -398,19 +422,49 @@ def _draw_editorial_stage_fallback(
     brand_name: str,
 ) -> Image.Image:
     """
-    Create a vibrant, story-framed broadcast graphic plate inside the 952x690 media stage
-    when no licensed article photo is available (never an empty black void).
+    Create a clean, refined editorial visual plate inside the 952x690 media stage
+    when no article photograph is available.
+    Deliberately avoids red diagonal repetition and never repeats the channel name
+    or category text inside the media frame.
     """
+    del language, brand_name  # Text is rendered cleanly outside the media stage
     primary = hex_to_rgb(design["primary_color"], (11, 25, 51))
     secondary = hex_to_rgb(design["secondary_color"], (7, 16, 34))
     accent = hex_to_rgb(design["accent_color"], (59, 130, 246))
-    muted = hex_to_rgb(design["muted_color"], (203, 213, 225))
     style = design.get("gradient_style", "vertical")
+    motif = _classify_stage_motif(category_label, style)
 
-    # Slightly lifted studio tone so the media window stands out cleanly from the outer frame
-    lift = lambda rgb, amt: tuple(min(255, int(c + (255 - c) * amt)) for c in rgb)
-    top_rgb = lift(primary, 0.14)
-    bot_rgb = lift(secondary, 0.08)
+    # Refined slate/navy editorial gradient (calms intense reds inside the photo window)
+    if motif == "globe":
+        top_rgb, bot_rgb = (10, 28, 56), (6, 15, 32)
+        motif_accent = (96, 165, 250)
+    elif motif == "finance":
+        top_rgb, bot_rgb = (8, 28, 36), (4, 15, 22)
+        motif_accent = (52, 211, 153)
+    elif motif == "tech":
+        top_rgb, bot_rgb = (6, 22, 42), (3, 12, 24)
+        motif_accent = (34, 211, 238)
+    elif motif == "health":
+        top_rgb, bot_rgb = (10, 30, 38), (5, 16, 22)
+        motif_accent = (45, 212, 191)
+    elif motif == "sports":
+        top_rgb, bot_rgb = (10, 30, 24), (5, 17, 15)
+        motif_accent = (74, 222, 128)
+    elif motif == "entertainment":
+        top_rgb, bot_rgb = (26, 16, 44), (12, 8, 24)
+        motif_accent = (244, 184, 72)
+    elif motif == "politics":
+        top_rgb, bot_rgb = (16, 24, 46), (8, 13, 28)
+        motif_accent = (226, 232, 240)
+    elif motif == "weather":
+        top_rgb, bot_rgb = (11, 28, 48), (6, 16, 30)
+        motif_accent = (125, 211, 252)
+    else:
+        lift = lambda rgb, amt: tuple(min(255, int(c + (255 - c) * amt)) for c in rgb)
+        top_rgb = lift(primary, 0.08)
+        bot_rgb = lift(secondary, 0.05)
+        # Keep breaking-news fallback composed rather than blinding red
+        motif_accent = (248, 250, 252) if style == "diagonal" else accent
 
     img = Image.new("RGBA", (width, height), top_rgb + (255,))
     draw = ImageDraw.Draw(img)
@@ -421,54 +475,152 @@ def _draw_editorial_stage_fallback(
         b = int(top_rgb[2] * (1 - t) + bot_rgb[2] * t)
         draw.line([(0, y), (width, y)], fill=(r, g, b, 255))
 
-    # Ambient broadcast glow
+    # Subtle ambient studio spotlight
+    cx, cy = width // 2, height // 2
     glow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     gdraw = ImageDraw.Draw(glow)
-    cx = int(width * (0.30 if scene_index % 2 == 0 else 0.70))
-    cy = int(height * 0.42)
-    for rad, alpha in ((340, 52), (220, 68), (120, 82)):
-        gdraw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], fill=accent + (alpha,))
-    glow = glow.filter(ImageFilter.GaussianBlur(radius=42))
+    shift = -40 if scene_index % 2 == 0 else 40
+    for rad, alpha in ((340, 34), (220, 46), (125, 58)):
+        gdraw.ellipse([cx + shift - rad, cy - rad, cx + shift + rad, cy + rad], fill=motif_accent + (alpha,))
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=48))
     img = Image.alpha_composite(img, glow)
     deco = ImageDraw.Draw(img)
 
-    if style == "diagonal":
-        deco.polygon([(width - 340, 0), (width - 140, 0), (260, height), (60, height)], fill=accent + (55,))
-        deco.polygon([(width - 90, 0), (width - 20, 0), (390, height), (320, height)], fill=(255, 255, 255, 28))
-    elif style == "tech_grid":
-        for x in range(0, width, 64):
-            deco.line([(x, 0), (x, height)], fill=accent + (38,), width=1)
-        for y in range(0, height, 64):
-            deco.line([(0, y), (width, y)], fill=accent + (38,), width=1)
-        deco.ellipse([width // 2 - 190, height // 2 - 190, width // 2 + 190, height // 2 + 190], outline=accent + (95,), width=4)
-        deco.ellipse([width // 2 - 120, height // 2 - 120, width // 2 + 120, height // 2 + 120], outline=(255, 255, 255, 55), width=2)
-    elif style == "finance":
-        pts = [(40, height - 120), (200, height - 210), (340, height - 170), (490, height - 310), (650, height - 260), (800, height - 410), (920, height - 470)]
-        deco.polygon([*pts, (920, height), (40, height)], fill=accent + (40,))
-        deco.line(pts, fill=accent + (185,), width=6)
-        for x, y in pts:
-            deco.ellipse([x - 8, y - 8, x + 8, y + 8], fill=(255, 255, 255, 220))
-    elif style == "editorial":
-        deco.rectangle([28, 28, width - 28, height - 28], outline=accent + (120,), width=3)
-        deco.arc([width // 2 - 250, height // 2 - 250, width // 2 + 250, height // 2 + 250], 0, 360, fill=accent + (65,), width=4)
+    # Fine editorial hairline grid (subtle studio texture)
+    grid_step = 72
+    for gx in range(grid_step, width, grid_step):
+        deco.line([(gx, 0), (gx, height)], fill=(255, 255, 255, 10), width=1)
+    for gy in range(grid_step, height, grid_step):
+        deco.line([(0, gy), (width, gy)], fill=(255, 255, 255, 10), width=1)
+
+    # Corner registration brackets for a refined newsroom graphic feel
+    m, bl = 34, 34
+    bc = motif_accent + (155,)
+    for x0, y0, dx, dy in (
+        (m, m, bl, bl),
+        (width - m, m, -bl, bl),
+        (m, height - m, bl, -bl),
+        (width - m, height - m, -bl, -bl),
+    ):
+        deco.line([(x0, y0), (x0 + dx, y0)], fill=bc, width=3)
+        deco.line([(x0, y0), (x0, y0 + dy)], fill=bc, width=3)
+
+    # Centered category-specific minimalist editorial vector graphic (zero repeated text!)
+    soft = motif_accent + (70,)
+    mid = motif_accent + (150,)
+    bright = motif_accent + (235,)
+    white_soft = (255, 255, 255, 58)
+
+    if motif == "globe":
+        r = 185
+        deco.ellipse([cx - r - 36, cy - r - 36, cx + r + 36, cy + r + 36], outline=soft, width=2)
+        deco.ellipse([cx - r, cy - r, cx + r, cy + r], fill=motif_accent + (24,), outline=bright, width=4)
+        for rx in (125, 65):
+            deco.ellipse([cx - rx, cy - r, cx + rx, cy + r], outline=mid, width=2)
+        for dy, half_w in ((-92, 160), (0, 185), (92, 160)):
+            ey = 26 if dy == 0 else 18
+            deco.ellipse([cx - half_w, cy + dy - ey, cx + half_w, cy + dy + ey], outline=mid, width=2)
+        deco.line([(cx, cy - r), (cx, cy + r)], fill=white_soft, width=2)
+        for bx, by in ((cx - 64, cy - 52), (cx + 76, cy - 12), (cx + 22, cy + 72)):
+            deco.ellipse([bx - 12, by - 12, bx + 12, by + 12], fill=motif_accent + (75,))
+            deco.ellipse([bx - 5, by - 5, bx + 5, by + 5], fill=(255, 255, 255, 240))
+    elif motif == "politics":
+        base_y = cy + 145
+        deco.rectangle([cx - 210, base_y, cx + 210, base_y + 16], fill=bright)
+        deco.rectangle([cx - 185, base_y - 18, cx + 185, base_y - 4], fill=mid)
+        for px in (-150, -90, -30, 30, 90, 150):
+            deco.rectangle([cx + px - 12, cy - 30, cx + px + 12, base_y - 22], fill=motif_accent + (180,))
+        deco.polygon([(cx - 198, cy - 36), (cx + 198, cy - 36), (cx + 170, cy - 72), (cx - 170, cy - 72)], fill=bright)
+        deco.pieslice([cx - 110, cy - 175, cx + 110, cy + 30], 180, 360, fill=motif_accent + (60,), outline=bright, width=4)
+        deco.line([(cx, cy - 220), (cx, cy - 175)], fill=bright, width=4)
+        deco.ellipse([cx - 10, cy - 230, cx + 10, cy - 210], fill=(255, 255, 255, 235))
+    elif motif == "tech":
+        # Central processor / AI hub with radiating circuit traces
+        deco.ellipse([cx - 195, cy - 195, cx + 195, cy + 195], outline=soft, width=2)
+        deco.rounded_rectangle([cx - 72, cy - 72, cx + 72, cy + 72], radius=18, fill=motif_accent + (38,), outline=bright, width=4)
+        deco.rounded_rectangle([cx - 38, cy - 38, cx + 38, cy + 38], radius=10, fill=motif_accent + (125,), outline=(255, 255, 255, 210), width=2)
+        rays = [
+            (-72, -32, -165, -32, -210, -86),
+            (-72, 32, -155, 32, -205, 86),
+            (72, -32, 165, -32, 210, -86),
+            (72, 32, 155, 32, 205, 86),
+            (-32, -72, -32, -155, -80, -198),
+            (32, -72, 32, -155, 80, -198),
+            (-32, 72, -32, 155, -80, 198),
+            (32, 72, 32, 155, 80, 198),
+        ]
+        for x0, y0, x1, y1, x2, y2 in rays:
+            deco.line([(cx + x0, cy + y0), (cx + x1, cy + y1), (cx + x2, cy + y2)], fill=mid, width=4)
+            deco.ellipse([cx + x2 - 9, cy + y2 - 9, cx + x2 + 9, cy + y2 + 9], fill=(255, 255, 255, 230), outline=bright, width=2)
+    elif motif == "finance":
+        # Clean market trendline + subtle candlesticks
+        left_x, right_x, bot_y, top_y = 110, width - 110, height - 125, 130
+        for i in range(5):
+            yy = top_y + int((bot_y - top_y) * i / 4)
+            deco.line([(left_x, yy), (right_x, yy)], fill=white_soft, width=1)
+        bars = [(170, 420, 505), (275, 375, 480), (380, 395, 495), (485, 315, 435), (590, 275, 395), (695, 235, 355), (800, 185, 310)]
+        for bx, y_hi, y_lo in bars:
+            deco.line([(bx, y_hi - 30), (bx, y_lo + 22)], fill=mid, width=3)
+            deco.rounded_rectangle([bx - 22, y_hi, bx + 22, y_lo], radius=6, fill=motif_accent + (72,), outline=bright, width=2)
+        pts = [(170, 435), (275, 390), (380, 405), (485, 330), (590, 285), (695, 245), (800, 188)]
+        deco.polygon([*pts, (800, bot_y), (170, bot_y)], fill=motif_accent + (26,))
+        deco.line(pts, fill=bright, width=6)
+        for px, py in pts:
+            deco.ellipse([px - 8, py - 8, px + 8, py + 8], fill=(255, 255, 255, 240))
+    elif motif == "sports":
+        # Minimalist stadium pitch arcs & dynamic track lines
+        deco.rounded_rectangle([cx - 290, cy - 165, cx + 290, cy + 165], radius=18, outline=bright, width=4, fill=motif_accent + (22,))
+        deco.line([(cx, cy - 165), (cx, cy + 165)], fill=mid, width=3)
+        deco.ellipse([cx - 78, cy - 78, cx + 78, cy + 78], outline=bright, width=4)
+        deco.ellipse([cx - 10, cy - 10, cx + 10, cy + 10], fill=(255, 255, 255, 240))
+        deco.arc([cx - 350, cy - 90, cx - 200, cy + 90], 270, 90, fill=mid, width=3)
+        deco.arc([cx + 200, cy - 90, cx + 350, cy + 90], 90, 270, fill=mid, width=3)
+    elif motif == "entertainment":
+        # Stylized cinema lens / spotlight aperture
+        for rad, w_px, col in ((195, 2, soft), (145, 4, bright), (92, 3, mid)):
+            deco.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], outline=col, width=w_px)
+        deco.ellipse([cx - 46, cy - 46, cx + 46, cy + 46], fill=motif_accent + (100,), outline=(255, 255, 255, 220), width=3)
+        deco.polygon([(cx - 18, cy - 24), (cx - 18, cy + 24), (cx + 26, cy)], fill=(255, 255, 255, 240))
+        for deg in range(0, 360, 45):
+            ang = math.radians(deg)
+            x0, y0 = cx + int(math.cos(ang) * 165), cy + int(math.sin(ang) * 165)
+            x1, y1 = cx + int(math.cos(ang) * 235), cy + int(math.sin(ang) * 235)
+            deco.line([(x0, y0), (x1, y1)], fill=mid, width=3)
+    elif motif == "health":
+        # Clean rounded medical badge + ECG heartbeat line
+        deco.ellipse([cx - 170, cy - 170, cx + 170, cy + 170], outline=soft, width=3, fill=motif_accent + (24,))
+        deco.rounded_rectangle([cx - 28, cy - 92, cx + 28, cy + 92], radius=12, fill=motif_accent + (110,))
+        deco.rounded_rectangle([cx - 92, cy - 28, cx + 92, cy + 28], radius=12, fill=motif_accent + (110,))
+        ecg = [(cx - 240, cy), (cx - 125, cy), (cx - 92, cy - 58), (cx - 56, cy + 72), (cx - 18, cy - 96), (cx + 24, cy + 48), (cx + 58, cy), (cx + 240, cy)]
+        deco.line(ecg, fill=(255, 255, 255, 240), width=5)
+    elif motif == "weather":
+        # Stylized sun behind minimalist cloud layers
+        deco.ellipse([cx - 25, cy - 155, cx + 125, cy - 5], fill=motif_accent + (115,), outline=(255, 255, 255, 200), width=3)
+        deco.ellipse([cx - 165, cy - 75, cx + 25, cy + 95], fill=(241, 245, 249, 175))
+        deco.ellipse([cx - 70, cy - 100, cx + 110, cy + 80], fill=(241, 245, 249, 195))
+        deco.rounded_rectangle([cx - 175, cy + 10, cx + 145, cy + 98], radius=44, fill=(241, 245, 249, 215))
+        for rx in (-105, -20, 65):
+            deco.line([(cx + rx, cy + 126), (cx + rx - 18, cy + 178)], fill=bright, width=5)
+    elif motif == "education":
+        # Clean open editorial book
+        deco.polygon([(cx, cy - 42), (cx - 175, cy - 105), (cx - 175, cy + 75), (cx, cy + 125)], fill=motif_accent + (68,), outline=bright, width=4)
+        deco.polygon([(cx, cy - 42), (cx + 175, cy - 105), (cx + 175, cy + 75), (cx, cy + 125)], fill=motif_accent + (46,), outline=bright, width=4)
+        deco.line([(cx, cy - 42), (cx, cy + 125)], fill=(255, 255, 255, 220), width=4)
+        for ly in (-35, 10, 55):
+            deco.line([(cx - 140, cy + ly - 15), (cx - 32, cy + ly + 18)], fill=white_soft, width=3)
+            deco.line([(cx + 32, cy + ly + 18), (cx + 140, cy + ly - 15)], fill=white_soft, width=3)
     else:
-        for rad, alpha in ((260, 48), (185, 68), (110, 90)):
-            deco.ellipse([width // 2 - rad, height // 2 - rad, width // 2 + rad, height // 2 + rad], outline=accent + (alpha,), width=3)
+        # Refined broadcast studio signal rings + vertical equalizer bars (calm, authoritative)
+        for rad, alpha in ((230, 38), (168, 62), (108, 92)):
+            deco.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], outline=motif_accent + (alpha,), width=3)
+        bar_heights = [64, 128, 96, 176, 134, 214, 134, 176, 96, 128, 64]
+        spacing = 34
+        start_x = cx - ((len(bar_heights) - 1) * spacing) // 2
+        for i, bh in enumerate(bar_heights):
+            bx = start_x + i * spacing
+            col = motif_accent + (235,) if i in (4, 5, 6) else motif_accent + (155,)
+            deco.rounded_rectangle([bx - 8, cy - bh // 2, bx + 8, cy + bh // 2], radius=8, fill=col)
 
-    # Subtle stylized broadcast mark & localized desk kicker centered in frame
-    bn = (brand_name or DEFAULT_BRAND_NAME).upper()
-    bw = _measure_text_width(deco, bn, "en", 32, True)
-    _draw_text(img, deco, (int((width - bw) / 2), height // 2 - 58), bn, language="en", size=32, bold=True, fill=(255, 255, 255, 210))
-    deco.rounded_rectangle([width // 2 - 70, height // 2 - 12, width // 2 + 70, height // 2 - 6], radius=3, fill=accent + (240,))
-    desk = (category_label or "NEWS DESK").strip()
-    dw = _measure_text_width(deco, desk, language, 44, True)
-    _draw_text(img, deco, (int(max(40, (width - dw) / 2)), height // 2 + 12), desk, language=language, size=44, bold=True, fill=(255, 255, 255, 245))
-
-    note = "Add licensed photo in Video Studio" if language == "en" else (
-        "வீடியோ ஸ்டுடியோவில் உரிமம் பெற்ற புகைப்படம் சேர்க்கலாம்" if language == "ta" else "वीडियो स्टूडियो में लाइसेंसयुक्त फ़ोटो जोड़ें"
-    )
-    nw = _measure_text_width(deco, note, language, 22, False)
-    _draw_text(img, deco, (int(max(24, (width - nw) / 2)), height - 54), note, language=language, size=22, bold=False, fill=muted + (195,))
     return img
 
 
@@ -662,21 +814,34 @@ def render_scene_overlay_layer(
 
     # 1. Prominent Channel Brand Header (y=76..176)
     top_y = ZONE_TOP_BAR[0]
-    logo_size = 76
-    logo_drawn = _paste_rounded_logo(layer, logo_path, (SAFE_MARGIN_LEFT, top_y + 8), logo_size) if logo_path else False
+    logo_size = 86
+    logo_drawn = _paste_rounded_logo(layer, logo_path, (SAFE_MARGIN_LEFT, top_y + 6), logo_size) if logo_path else False
     if not logo_drawn:
-        _draw_brand_emblem(layer, draw, (SAFE_MARGIN_LEFT, top_y + 10), logo_size, brand_name, accent, badge_fg)
-    name_x = SAFE_MARGIN_LEFT + logo_size + 26
+        _draw_brand_emblem(layer, draw, (SAFE_MARGIN_LEFT, top_y + 6), logo_size, brand_name, accent, badge_fg)
+    name_x = SAFE_MARGIN_LEFT + logo_size + 24
+
+    # Right-aligned LIVE / HD mini pill in top bar (measure first so brand title never overlaps)
+    pill_label = "LIVE" if design.get("template_id") == "breaking_news" else "HD"
+    pw = int(_measure_text_width(draw, pill_label, "en", 20, True)) + 40
+    px0 = width - SAFE_MARGIN_RIGHT - pw
+    py_mid = top_y + 30
+    draw.rounded_rectangle([px0, py_mid, px0 + pw, py_mid + 38], radius=10, fill=primary_rgb + (225,), outline=accent + (180,), width=2)
+    draw.ellipse([px0 + 14, py_mid + 13, px0 + 26, py_mid + 25], fill=accent + (255,))
+    _draw_text(layer, draw, (px0 + 32, py_mid + 7), pill_label, language="en", size=20, bold=True, fill=text_rgb + (250,))
 
     bn_display = brand_name.upper() if brand_name.isascii() else brand_name
     bn_lang = "en" if bn_display.isascii() else language
+    bn_max_w = max(240, px0 - name_x - 20)
+    bn_font_size = 48
+    while bn_font_size > 30 and _measure_text_width(draw, bn_display[:28], bn_lang, bn_font_size, True) > bn_max_w:
+        bn_font_size -= 2
     _draw_text(
         layer,
         draw,
-        (name_x, top_y + 12),
-        bn_display[:22],
+        (name_x, top_y + 10 + max(0, (48 - bn_font_size) // 2)),
+        bn_display[:28],
         language=bn_lang,
-        size=44,
+        size=bn_font_size,
         bold=True,
         fill=text_rgb + (255,),
     )
@@ -686,22 +851,13 @@ def render_scene_overlay_layer(
     _draw_text(
         layer,
         draw,
-        (name_x, top_y + 64),
+        (name_x, top_y + 66),
         sub_tag[:34],
         language="en",
         size=22,
         bold=False,
         fill=muted_rgb + (235,),
     )
-
-    # Right-aligned LIVE / VERIFIED mini pill in top bar
-    pill_label = "LIVE" if design.get("template_id") == "breaking_news" else "HD"
-    pw = int(_measure_text_width(draw, pill_label, "en", 20, True)) + 40
-    px0 = width - SAFE_MARGIN_RIGHT - pw
-    py_mid = top_y + 28
-    draw.rounded_rectangle([px0, py_mid, px0 + pw, py_mid + 38], radius=10, fill=primary_rgb + (225,), outline=accent + (180,), width=2)
-    draw.ellipse([px0 + 14, py_mid + 13, px0 + 26, py_mid + 25], fill=accent + (255,))
-    _draw_text(layer, draw, (px0 + 32, py_mid + 7), pill_label, language="en", size=20, bold=True, fill=text_rgb + (250,))
 
     # 2. Dedicated Visual Media Stage Frame Border (y=268..958, 952x690)
     sy0, sy1 = ZONE_MEDIA_STAGE

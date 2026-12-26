@@ -3,12 +3,17 @@ import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   CheckCircle2,
+  Cpu,
   Download,
   ExternalLink,
   Film,
+  Globe,
+  HeartPulse,
   Image as ImageIcon,
+  Landmark,
   Loader2,
   Music,
+  Newspaper,
   Palette,
   Pause,
   Play,
@@ -19,6 +24,8 @@ import {
   Sliders,
   Subtitles,
   Trash2,
+  TrendingUp,
+  Trophy,
   Upload,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -172,7 +179,7 @@ const FALLBACK_TEMPLATES: VideoBroadcastTemplate[] = [
   },
 ];
 
-const DEFAULT_BRAND_NAME = 'ISMA NEWS';
+const DEFAULT_BRAND_NAME = 'ISMA TAMIL NEWS';
 
 const DEFAULT_CLOSING_CTA: Record<LanguageCode, string> = {
   en: 'Follow for daily news updates',
@@ -206,15 +213,15 @@ const CATEGORY_BADGES_BY_LANG: Record<string, Record<LanguageCode, string>> = {
   economy: { en: 'ECONOMY', ta: 'பொருளாதாரம்', hi: 'अर्थव्यवस्था' },
   markets: { en: 'MARKETS', ta: 'பங்குச் சந்தை', hi: 'बाज़ार' },
   politics: { en: 'POLITICS', ta: 'அரசியல்', hi: 'राजनीति' },
-  world: { en: 'WORLD NEWS', ta: 'உலகச் செய்திகள்', hi: 'विश्व समाचार' },
-  international: { en: 'WORLD NEWS', ta: 'உலகச் செய்திகள்', hi: 'विश्व समाचार' },
+  world: { en: 'WORLD NEWS', ta: 'உலக செய்திகள்', hi: 'विश्व समाचार' },
+  international: { en: 'WORLD NEWS', ta: 'உலக செய்திகள்', hi: 'विश्व समाचार' },
   india: { en: 'INDIA NEWS', ta: 'இந்தியச் செய்திகள்', hi: 'भारत समाचार' },
   national: { en: 'NATIONAL', ta: 'தேசியச் செய்திகள்', hi: 'राष्ट्रीय' },
   tamil_nadu: { en: 'TAMIL NADU', ta: 'தமிழ்நாடு', hi: 'तमिलनाडु' },
   regional: { en: 'REGIONAL', ta: 'மாநிலச் செய்திகள்', hi: 'क्षेत्रीय' },
   sports: { en: 'SPORTS', ta: 'விளையாட்டு', hi: 'खेल' },
   entertainment: { en: 'ENTERTAINMENT', ta: 'பொழுதுபோக்கு', hi: 'मनोरंजन' },
-  health: { en: 'HEALTH', ta: 'நலம் & மருத்துவம்', hi: 'स्वास्थ्य' },
+  health: { en: 'HEALTH', ta: 'சுகாதாரம்', hi: 'स्वास्थ्य' },
   education: { en: 'EDUCATION', ta: 'கல்வி', hi: 'शिक्षा' },
   weather: { en: 'WEATHER', ta: 'வானிலை', hi: 'मौसम' },
   environment: { en: 'CLIMATE', ta: 'சுற்றுச்சூழல்', hi: 'पर्यावरण' },
@@ -238,7 +245,9 @@ function localizeCategoryBadge(category: string | undefined, language: LanguageC
     }
   }
   if (raw) {
-    return language === 'en' ? raw.replace(/_/g, ' ').toUpperCase() : raw.replace(/_/g, ' ');
+    if (language === 'en') return raw.replace(/_/g, ' ').toUpperCase();
+    // Never show raw English category slugs inside Tamil or Hindi Reels
+    if (/[^\x00-\x7F]/.test(raw)) return raw.replace(/_/g, ' ');
   }
   if (templateId === 'breaking_news') return BREAKING_BADGE_BY_LANG[language];
   if (templateId === 'tamil_news' && language === 'ta') return 'தமிழ் செய்தி';
@@ -826,6 +835,28 @@ export function VideoStudioPage() {
     }
   };
 
+  const handleRefreshArticleImages = async () => {
+    if (!project || isDemoMode) return;
+    setBusy('refresh-images');
+    try {
+      const resp = await newspilotApi.videos.refreshImages(project.id);
+      const data = resp.data as Record<string, unknown>;
+      const updatedCount = Number(data.updated_count || 0);
+      if (data.project && typeof data.project === 'object') {
+        upsertVideoProject(mapApiVideoProject(data.project as Record<string, unknown>));
+      }
+      if (updatedCount > 0) {
+        toast.success(`Fetched ${updatedCount} Open Graph article photo${updatedCount === 1 ? '' : 's'}.`);
+      } else {
+        toast.info('No additional Open Graph photos were found on the linked article pages.');
+      }
+    } catch (err) {
+      toast.error(extractApiError(err, 'Could not fetch article Open Graph photos.').message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   // Resolved effective preview colors/typography (mirrors workers/video_templates.py)
   const effPrimary = design.primary_color || activeTemplate.primary_color;
   const effSecondary = design.secondary_color || activeTemplate.secondary_color;
@@ -833,18 +864,16 @@ export function VideoStudioPage() {
   const effText = design.text_color || activeTemplate.text_color;
   const effMuted = design.muted_color || activeTemplate.muted_color;
   const normalizedBkName =
-    brandKit.brandName && !['my newsroom', 'newspilot ai'].includes(brandKit.brandName.trim().toLowerCase())
+    brandKit.brandName && !['my newsroom', 'newspilot ai', 'isma news'].includes(brandKit.brandName.trim().toLowerCase())
       ? brandKit.brandName.trim()
       : '';
   const effBrandName = (design.brand_name ?? '').trim() || normalizedBkName || DEFAULT_BRAND_NAME;
+  const brandWords = effBrandName.split(/\s+/).filter(Boolean);
   const brandMonogram =
-    effBrandName
-      .split(/\s+/)
-      .filter(Boolean)
-      .slice(0, 2)
+    (brandWords.length >= 3 ? brandWords.slice(0, 3) : brandWords.slice(0, 2))
       .map((p) => p[0])
       .join('')
-      .toUpperCase() || 'IN';
+      .toUpperCase() || 'ITN';
   const effHandle = (design.instagram_handle || brandKit.instagramUsername || '').replace(/^@?/, (m) =>
     m || design.instagram_handle || brandKit.instagramUsername ? '@' : ''
   );
@@ -1263,17 +1292,17 @@ export function VideoStudioPage() {
                       className="absolute left-[5.9%] right-[5.9%] flex items-center justify-between gap-2"
                       style={{ top: '4.0%', height: '5.2%' }}
                     >
-                      <div className="flex items-center gap-2 min-w-0">
+                      <div className="flex items-center gap-2.5 min-w-0">
                         {effLogoUrl ? (
                           <img
                             src={effLogoUrl}
                             alt={effBrandName}
                             referrerPolicy="no-referrer"
-                            className="w-6 h-6 rounded-md bg-white/95 object-contain p-0.5 shrink-0"
+                            className="w-7 h-7 rounded-md bg-white/95 object-contain p-0.5 shrink-0 ring-1 ring-white/30"
                           />
                         ) : (
                           <div
-                            className="relative w-6 h-6 rounded-md flex items-center justify-center font-display font-black text-[9px] text-white shrink-0 border"
+                            className="relative w-7 h-7 rounded-md flex items-center justify-center font-display font-black text-[8.5px] text-white shrink-0 border"
                             style={{ backgroundColor: effAccent, borderColor: 'rgba(255,255,255,0.45)' }}
                           >
                             {brandMonogram}
@@ -1281,7 +1310,7 @@ export function VideoStudioPage() {
                           </div>
                         )}
                         <div className="min-w-0 leading-tight">
-                          <p className="text-[11px] font-extrabold tracking-wide truncate" style={{ color: effText }}>
+                          <p className="text-[11.5px] font-extrabold tracking-wide truncate" style={{ color: effText }}>
                             {effBrandName}
                           </p>
                           {effHandle && (
@@ -1336,7 +1365,7 @@ export function VideoStudioPage() {
                         border: `1.5px solid ${effAccent}99`,
                         background: sceneImageUrl
                           ? '#05080F'
-                          : `radial-gradient(circle at 28% 35%, ${effAccent}42 0%, transparent 58%), radial-gradient(circle at 76% 72%, ${effAccent}24 0%, transparent 55%), linear-gradient(135deg, ${effPrimary} 0%, ${effSecondary} 100%)`,
+                          : 'radial-gradient(circle at 50% 48%, rgba(59,130,246,0.22) 0%, transparent 58%), linear-gradient(160deg, #0C1B33 0%, #071122 100%)',
                       }}
                     >
                       {sceneImageUrl ? (
@@ -1347,19 +1376,46 @@ export function VideoStudioPage() {
                           className="w-full h-full object-cover object-top"
                         />
                       ) : (
-                        <div className="w-full h-full flex flex-col items-center justify-center p-4 text-center relative">
+                        <div className="w-full h-full flex items-center justify-center relative">
+                          {/* Subtle editorial grid + corner marks matching rendered MP4 fallback (no repeated text) */}
                           <div
-                            className="w-16 h-16 rounded-full border-2 flex items-center justify-center mb-2"
-                            style={{ borderColor: `${effAccent}88`, backgroundColor: `${effAccent}18` }}
+                            className="absolute inset-0 opacity-20"
+                            style={{
+                              backgroundImage:
+                                'linear-gradient(rgba(255,255,255,0.18) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.18) 1px, transparent 1px)',
+                              backgroundSize: '28px 28px',
+                            }}
+                          />
+                          <div
+                            className="relative w-20 h-20 rounded-full border flex items-center justify-center"
+                            style={{ borderColor: 'rgba(148,163,184,0.45)', backgroundColor: 'rgba(15,23,42,0.55)' }}
                           >
-                            <ImageIcon className="w-7 h-7" style={{ color: effAccent }} />
+                            {(() => {
+                              const cat = (linkedArticleCategory || '').toLowerCase();
+                              if (cat.includes('world') || cat.includes('international') || cat.includes('india') || cat.includes('national')) {
+                                return <Globe className="w-10 h-10 text-sky-300" strokeWidth={1.6} />;
+                              }
+                              if (cat.includes('politic') || cat.includes('government')) {
+                                return <Landmark className="w-10 h-10 text-slate-200" strokeWidth={1.6} />;
+                              }
+                              if (cat.includes('tech') || cat.includes('ai') || cat.includes('science')) {
+                                return <Cpu className="w-10 h-10 text-cyan-300" strokeWidth={1.6} />;
+                              }
+                              if (cat.includes('business') || cat.includes('finance') || cat.includes('econom') || cat.includes('market')) {
+                                return <TrendingUp className="w-10 h-10 text-emerald-300" strokeWidth={1.6} />;
+                              }
+                              if (cat.includes('sport') || cat.includes('cricket')) {
+                                return <Trophy className="w-10 h-10 text-green-300" strokeWidth={1.6} />;
+                              }
+                              if (cat.includes('entertain') || cat.includes('cinema')) {
+                                return <Film className="w-10 h-10 text-amber-300" strokeWidth={1.6} />;
+                              }
+                              if (cat.includes('health') || cat.includes('medical')) {
+                                return <HeartPulse className="w-10 h-10 text-teal-300" strokeWidth={1.6} />;
+                              }
+                              return <Newspaper className="w-10 h-10 text-slate-200" strokeWidth={1.6} />;
+                            })()}
                           </div>
-                          <p className="text-[8px] font-bold uppercase tracking-widest" style={{ color: effText }}>
-                            {effBadgeLabel}
-                          </p>
-                          <p className="text-[7px] mt-1 max-w-[160px] opacity-80" style={{ color: effMuted }}>
-                            Add a licensed photo or upload one below
-                          </p>
                         </div>
                       )}
                       {sceneImageUrl && activePhotoCredit && (
@@ -1590,7 +1646,7 @@ export function VideoStudioPage() {
                       <input
                         value={design.instagram_handle ?? brandKit.instagramUsername ?? ''}
                         onChange={(e) => updateDesign({ instagram_handle: e.target.value })}
-                        placeholder="@ismanews"
+                        placeholder="@ismatamilnews"
                         className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs"
                       />
                     </div>
@@ -1791,10 +1847,27 @@ export function VideoStudioPage() {
 
                     {/* Article Image Availability Diagnostics */}
                     {articleImgStatus.length > 0 && (
-                      <div className="rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-slate-50 dark:bg-[#090D16] p-3 space-y-1.5">
-                        <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                          Article Photo Availability
-                        </p>
+                      <div className="rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-slate-50 dark:bg-[#090D16] p-3 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                            Article Photo Availability
+                          </p>
+                          {!isDemoMode && articleImgStatus.some((item) => !item.has_image) && (
+                            <button
+                              type="button"
+                              disabled={busy !== null}
+                              onClick={() => void handleRefreshArticleImages()}
+                              className="inline-flex items-center gap-1 text-[10px] font-semibold text-[#3B82F6] hover:underline disabled:opacity-45"
+                            >
+                              {busy === 'refresh-images' ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <RefreshCw className="w-3 h-3" />
+                              )}
+                              <span>Fetch Open Graph Photos</span>
+                            </button>
+                          )}
+                        </div>
                         {articleImgStatus.map((item) => (
                           <div key={item.article_id} className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                             <span className="truncate max-w-[260px] text-slate-600 dark:text-slate-300">{item.title}</span>
@@ -1805,7 +1878,7 @@ export function VideoStudioPage() {
                                   : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
                               }`}
                             >
-                              {item.has_image ? 'Available (HTTPS)' : item.status === 'insecure_url' ? 'Blocked (non-HTTPS)' : 'Missing from RSS'}
+                              {item.has_image ? 'Available (HTTPS)' : item.status === 'insecure_url' ? 'Blocked (non-HTTPS)' : 'Missing from RSS/OG'}
                             </span>
                             {item.reason && <p className="w-full text-[10px] text-slate-500">{item.reason}</p>}
                           </div>
@@ -1825,7 +1898,7 @@ export function VideoStudioPage() {
                             <div key={`${d.scene_id}-${d.scene_index}`} className="text-[11px] space-y-0.5 border-b last:border-b-0 border-slate-200/70 dark:border-[#1F2A40] pb-1.5 last:pb-0">
                               <div className="flex flex-wrap items-center justify-between gap-2">
                                 <span className="font-medium">
-                                  Scene {d.scene_index + 1} · {d.origin || 'none'}
+                                  Scene {d.scene_index} · {d.origin || 'none'}
                                 </span>
                                 <span
                                   className={`font-mono text-[10px] px-2 py-0.5 rounded ${

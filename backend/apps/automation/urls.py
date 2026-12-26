@@ -399,6 +399,7 @@ class WorkerJobContextView(APIView):
             scenes_data = []
             for idx, sc in enumerate(vp.scenes.select_related("media_asset").all().order_by("order_index")):
                 sc_id = str(sc.id)
+                sc_article = articles[idx % len(articles)] if articles else None
                 sc_img = (
                     str(scene_overrides.get(sc_id) or "").strip()
                     or (sc.media_asset.url if sc.media_asset else "")
@@ -424,6 +425,8 @@ class WorkerJobContextView(APIView):
                         "category": default_category,
                         "image_url": sc_img,
                         "image_license": sc_lic or "",
+                        "article_url": (sc_article.canonical_url if sc_article else ""),
+                        "article_publisher": (sc_article.publisher_name if sc_article else ""),
                     }
                 )
             if vp.voice_config:

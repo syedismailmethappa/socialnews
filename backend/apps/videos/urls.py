@@ -9,7 +9,7 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.routers import DefaultRouter
 from rest_framework.views import APIView
-from apps.ai_agents.services import generate_video_script
+from apps.ai_agents.services import fetch_og_image_url, generate_video_script
 from apps.automation.models import AutomationJob
 from apps.media.models import MediaAsset
 from apps.media.urls import _configure_cloudinary
@@ -651,7 +651,7 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         if not design_settings.get("brand_name"):
             bk = BrandKit.objects.filter(workspace=workspace).first()
             bk_name = (bk.brand_name or "").strip() if bk else ""
-            if bk_name and bk_name.lower() not in {"my newsroom", "newspilot ai"}:
+            if bk_name and bk_name.lower() not in {"my newsroom", "newspilot ai", "isma news"}:
                 design_settings["brand_name"] = bk_name[:48]
             else:
                 design_settings["brand_name"] = DEFAULT_BRAND_NAME
@@ -833,6 +833,49 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
             },
             status=status.HTTP_201_CREATED,
         )
+
+    @action(detail=True, methods=["post"], url_path="refresh-images")
+    def refresh_images(self, request, pk=None):
+        """Fetch Open Graph / Twitter Card HTTPS images for linked articles that are missing photos."""
+        project = self.get_object()
+        results: list[dict] = []
+        updated_count = 0
+        for art in project.source_articles.all():
+            existing = (art.image_url or "").strip()
+            if existing.startswith("https://"):
+                results.append({
+                    "article_id": str(art.id),
+                    "status": "already_available",
+                    "image_url": existing,
+                    "reason": "",
+                })
+                continue
+            og_url, og_lic, err = fetch_og_image_url(art.canonical_url, art.publisher_name)
+            if og_url:
+                art.image_url = og_url
+                art.image_license = og_lic
+                art.save(update_fields=["image_url", "image_license", "updated_at"])
+                updated_count += 1
+                results.append({
+                    "article_id": str(art.id),
+                    "status": "fetched_og",
+                    "image_url": og_url,
+                    "image_license": og_lic,
+                    "reason": "",
+                })
+            else:
+                results.append({
+                    "article_id": str(art.id),
+                    "status": "not_found",
+                    "image_url": "",
+                    "reason": err,
+                })
+        return Response({
+            "updated_count": updated_count,
+            "results": results,
+            "article_image_status": _build_article_image_status(project),
+            "project": VideoProjectSerializer(project).data,
+        })
 
     @action(detail=True, methods=["get"])
     def status(self, request, pk=None):

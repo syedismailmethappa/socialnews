@@ -45,6 +45,7 @@ from safe_media import (
     MAX_IMAGE_BYTES,
     UnsafeMediaError,
     download_secure_asset,
+    fetch_og_image_url,
     render_temp_workspace,
 )
 from tts_provider import (
@@ -371,7 +372,15 @@ def _is_image_url_allowed(url: str) -> bool:
     lower = (url or "").strip().lower()
     if not lower.startswith("https://"):
         return False
-    blocked_fragments = ("watermark", "shutterstock.com/preview", "gettyimages.com/detail", "1x1", "pixel.gif")
+    blocked_fragments = (
+        "watermark",
+        "shutterstock.com/preview",
+        "gettyimages.com/detail",
+        "1x1",
+        "pixel.gif",
+        "doubleclick.net",
+        "googlesyndication.com",
+    )
     return not any(frag in lower for frag in blocked_fragments)
 
 
@@ -392,9 +401,9 @@ def _try_download_diag(
         return None, "", "fallback_no_url", "No licensed image URL configured on article or scene."
     if allowed == IMAGE_FORMATS and not _is_image_url_allowed(cleaned):
         reason = (
-            "URL must use HTTPS."
-            if not cleaned.lower().startswith("https://")
-            else "URL rejected as potential watermark/placeholder preview."
+            "Image URL uses HTTP instead of HTTPS and was blocked for security."
+            if cleaned.lower().startswith("http://")
+            else ("Image URL must use HTTPS." if not cleaned.lower().startswith("https://") else "URL rejected as potential watermark/tracker/placeholder preview.")
         )
         return None, f"Skipped ineligible image URL {cleaned[:70]} ({reason})", "fallback_ineligible_url", reason
     try:
@@ -403,10 +412,18 @@ def _try_download_diag(
     except UnsafeMediaError as exc:
         msg = str(exc)
         status_code = "fallback_invalid_format" if "format" in msg.lower() else "fallback_ineligible_url"
-        return None, f"Skipped asset {cleaned[:70]}: {msg}", status_code, msg[:200]
+        return None, f"Skipped asset {cleaned[:70]}: {msg}", status_code, msg[:220]
+    except requests.Timeout:
+        msg = "Image download timed out before the remote server finished responding."
+        return None, f"Skipped asset {cleaned[:70]}: {msg}", "fallback_timeout", msg
+    except requests.HTTPError as exc:
+        code = exc.response.status_code if exc.response is not None else 0
+        status_code = f"fallback_http_{code}" if code else "fallback_download_failed"
+        msg = f"Remote server returned HTTP {code}." if code else str(exc)[:220]
+        return None, f"Skipped asset {cleaned[:70]}: {msg}", status_code, msg
     except requests.RequestException as exc:
         msg = str(exc)
-        return None, f"Skipped asset {cleaned[:70]}: {msg}", "fallback_download_failed", msg[:200]
+        return None, f"Skipped asset {cleaned[:70]}: {msg}", "fallback_download_failed", msg[:220]
 
 
 def _escape_ffmpeg_sub_path(path: Path) -> str:
@@ -996,8 +1013,13 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
         sources_summary = ", ".join(all_sources[:4]) or "Verified Source"
 
         image_diagnostics: list[dict[str, Any]] = []
+        og_cache: dict[str, tuple[str, str]] = {}
         for idx, (scene, clip_dur) in enumerate(zip(scenes, scene_durations), start=1):
             scene_id = str(scene.get("id") or idx)
+            linked_art = articles[(idx - 1) % len(articles)] if articles else {}
+            article_page_url = str(scene.get("article_url") or linked_art.get("canonical_url") or "").strip()
+            article_pub = str(scene.get("article_publisher") or linked_art.get("publisher_name") or "").strip()
+
             override_url = str(scene_overrides.get(scene_id) or "").strip()
             scene_url = str(scene.get("image_url") or "").strip()
             if override_url:
@@ -1020,6 +1042,36 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             )
             if bg_warn:
                 warnings.append(bg_warn)
+
+            # Fallback to Open Graph hero image from the article page when RSS image is missing or failed
+            if not bg_photo_path and article_page_url and origin != "scene_override":
+                if article_page_url in og_cache:
+                    og_url, og_err = og_cache[article_page_url]
+                else:
+                    og_url, og_err = fetch_og_image_url(article_page_url, timeout=10)
+                    og_cache[article_page_url] = (og_url, og_err)
+                if og_url and og_url != chosen_url:
+                    og_path, og_warn, og_status, og_dl_reason = _try_download_diag(
+                        og_url, cache_dir, IMAGE_FORMATS, MAX_IMAGE_BYTES
+                    )
+                    if og_path:
+                        bg_photo_path = og_path
+                        chosen_url = og_url
+                        origin = "article_og_image"
+                        diag_status = "downloaded"
+                        diag_reason = ""
+                        if not photo_credit:
+                            photo_credit = f"Open Graph ({article_pub})" if article_pub else "Open Graph"
+                    else:
+                        if og_warn:
+                            warnings.append(og_warn)
+                        diag_reason = f"{diag_reason} Open Graph fallback failed: {og_dl_reason}".strip()
+                        if diag_status == "fallback_no_url":
+                            diag_status = og_status
+                elif not og_url and og_err:
+                    diag_reason = f"{diag_reason} Open Graph lookup: {og_err}".strip()
+                    if diag_status == "fallback_no_url":
+                        diag_status = "fallback_og_failed"
 
             bg_png = work_dir / f"scene_{idx:02d}_bg.png"
             stage_png = work_dir / f"scene_{idx:02d}_stage.png"

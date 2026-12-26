@@ -325,6 +325,7 @@ export const newspilotApi = {
         headers: { 'Content-Type': 'multipart/form-data' },
         timeout: 30000,
       }),
+    refreshImages: (id: string) => apiClient.post(`/videos/${id}/refresh-images/`, {}, { timeout: 30000 }),
     status: (id: string) => apiClient.get(`/videos/${id}/status/`),
   },
   instagram: {
