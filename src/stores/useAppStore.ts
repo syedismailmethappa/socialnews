@@ -266,19 +266,42 @@ function mapApiVideoScene(raw: Record<string, unknown>): VideoScene {
 
 export function mapApiVideoProject(raw: Record<string, unknown>): VideoProject {
   const rawScenes = Array.isArray(raw.scenes) ? (raw.scenes as Record<string, unknown>[]) : [];
+  const rawJob = raw.active_job && typeof raw.active_job === 'object' ? (raw.active_job as Record<string, unknown>) : null;
   return {
     id: String(raw.id || ''),
     title: String(raw.title || 'Untitled Video'),
     videoType: (raw.video_type as VideoProject['videoType']) || 'single',
     language: (raw.language as LanguageCode) || 'en',
     targetDurationSeconds: Number(raw.target_duration_seconds || 30),
+    actualDurationSeconds: raw.actual_duration_seconds != null ? Number(raw.actual_duration_seconds) : undefined,
+    aspectRatio: raw.aspect_ratio ? String(raw.aspect_ratio) : '9:16',
+    fps: raw.fps != null ? Number(raw.fps) : 30,
+    voiceConfigId: raw.voice_config ? String(raw.voice_config) : undefined,
+    voiceId: raw.voice_id ? String(raw.voice_id) : undefined,
     voiceName: String(raw.voice_name || 'Default Workspace Voice'),
     status: (raw.status as VideoProject['status']) || 'queued',
     progressPercent: Number(raw.progress_percent || 0),
     scenes: rawScenes.map(mapApiVideoScene),
+    sourceArticleIds: Array.isArray(raw.source_article_ids) ? raw.source_article_ids.map((id) => String(id)) : [],
     openingHook: String(raw.opening_hook || ''),
+    narrationScript: raw.narration_script ? String(raw.narration_script) : '',
+    subtitlesSrt: raw.subtitles_srt ? String(raw.subtitles_srt) : '',
     outputMediaUrl: raw.output_media_url ? String(raw.output_media_url) : undefined,
     errorMessage: raw.error_message ? String(raw.error_message) : undefined,
+    ffprobeReport: raw.ffprobe_report && typeof raw.ffprobe_report === 'object' ? (raw.ffprobe_report as Record<string, unknown>) : undefined,
+    activeJob: rawJob
+      ? {
+          id: String(rawJob.id || ''),
+          status: (rawJob.status as NonNullable<VideoProject['activeJob']>['status']) || 'queued',
+          attempts: Number(rawJob.attempts || 0),
+          maxAttempts: Number(rawJob.max_attempts || 3),
+          lastError: rawJob.last_error ? String(rawJob.last_error) : undefined,
+          dryRun: Boolean(rawJob.dry_run ?? true),
+          schedule: Boolean(rawJob.schedule ?? false),
+          createdAt: rawJob.created_at ? String(rawJob.created_at) : null,
+          updatedAt: rawJob.updated_at ? String(rawJob.updated_at) : null,
+        }
+      : null,
     createdAt: raw.created_at ? String(raw.created_at) : new Date().toISOString(),
   };
 }

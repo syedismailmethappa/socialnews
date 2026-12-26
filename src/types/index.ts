@@ -160,12 +160,29 @@ export interface VideoScene {
   sourceCredit: string;
 }
 
+export interface VideoJobInfo {
+  id: string;
+  status: 'queued' | 'leased' | 'completed' | 'failed' | 'cancelled';
+  attempts: number;
+  maxAttempts: number;
+  lastError?: string;
+  dryRun: boolean;
+  schedule: boolean;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
 export interface VideoProject {
   id: string;
   title: string;
-  videoType: 'single' | 'top_10_recap' | 'morning_bulletin' | 'evening_bulletin' | 'breaking';
+  videoType: 'single' | 'top_10_recap' | 'morning_bulletin' | 'evening_bulletin' | 'breaking' | 'custom';
   language: LanguageCode;
   targetDurationSeconds: number;
+  actualDurationSeconds?: number;
+  aspectRatio?: string;
+  fps?: number;
+  voiceConfigId?: string;
+  voiceId?: string;
   voiceName: string;
   status:
     | 'queued'
@@ -180,9 +197,14 @@ export interface VideoProject {
     | 'cancelled';
   progressPercent: number;
   scenes: VideoScene[];
+  sourceArticleIds?: string[];
   openingHook: string;
+  narrationScript?: string;
+  subtitlesSrt?: string;
   outputMediaUrl?: string;
   errorMessage?: string;
+  ffprobeReport?: Record<string, unknown>;
+  activeJob?: VideoJobInfo | null;
   createdAt: string;
 }
 

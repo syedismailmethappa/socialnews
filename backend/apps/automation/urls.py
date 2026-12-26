@@ -229,7 +229,16 @@ class WorkerJobContextView(APIView):
             else {}
         )
 
-        # Fetch explicitly referenced articles, else today's ranked DailyNewsSelection, else top non-duplicate verified articles
+        # Fetch explicitly referenced articles, else linked VideoProject source_articles, else today's ranked DailyNewsSelection
+        vp_id = payload.get("video_project_id")
+        vp_obj = (
+            VideoProject.objects.select_related("voice_config").prefetch_related("source_articles").filter(id=vp_id, workspace=ws).first()
+            if vp_id
+            else None
+        )
+        if vp_obj and vp_obj.language:
+            language = str(vp_obj.language).lower()
+
         limit = min(int(payload.get("limit") or ws.daily_news_limit or 10), 10)
         article_ids = payload.get("article_ids") or []
         if article_ids:
@@ -237,6 +246,10 @@ class WorkerJobContextView(APIView):
                 editorial_status=NewsArticle.EditorialStatus.REJECTED
             )[:limit]
             articles = list(articles_qs)
+        elif vp_obj and vp_obj.source_articles.exists():
+            articles = list(
+                vp_obj.source_articles.exclude(editorial_status=NewsArticle.EditorialStatus.REJECTED)[:limit]
+            )
         else:
             today = timezone.now().date()
             selections = (
@@ -282,41 +295,45 @@ class WorkerJobContextView(APIView):
         video_project_data = {}
         scenes_data = []
         voice_data = {}
-        vp_id = payload.get("video_project_id")
-        if vp_id:
-            vp = VideoProject.objects.select_related("voice_config").filter(id=vp_id, workspace=ws).first()
-            if vp:
-                video_project_data = {
-                    "id": str(vp.id),
-                    "title": vp.title,
-                    "language": vp.language,
-                    "narration_script": vp.narration_script,
-                    "target_duration_seconds": vp.target_duration_seconds,
-                    "aspect_ratio": vp.aspect_ratio,
+        if vp_obj:
+            vp = vp_obj
+            default_category = articles[0].category if articles else "Daily Recap"
+            video_project_data = {
+                "id": str(vp.id),
+                "title": vp.title,
+                "language": vp.language,
+                "opening_hook": vp.opening_hook,
+                "narration_script": vp.narration_script,
+                "target_duration_seconds": vp.target_duration_seconds,
+                "aspect_ratio": vp.aspect_ratio,
+                "fps": vp.fps,
+                "bitrate": vp.bitrate,
+                "source_article_ids": [str(a.id) for a in articles],
+            }
+            scenes_data = [
+                {
+                    "order_index": sc.order_index,
+                    "headline": sc.headline,
+                    "on_screen_text": sc.on_screen_text,
+                    "narration_text": sc.narration_text,
+                    "visual_instruction": sc.visual_instruction,
+                    "source_credit": sc.source_credit,
+                    "duration_seconds": sc.duration_seconds,
+                    "transition": sc.transition,
+                    "category": default_category,
+                    "image_url": sc.media_asset.url if sc.media_asset else "",
                 }
-                scenes_data = [
-                    {
-                        "order_index": sc.order_index,
-                        "headline": sc.headline,
-                        "on_screen_text": sc.on_screen_text,
-                        "narration_text": sc.narration_text,
-                        "visual_instruction": sc.visual_instruction,
-                        "source_credit": sc.source_credit,
-                        "duration_seconds": sc.duration_seconds,
-                        "transition": sc.transition,
-                        "image_url": sc.media_asset.url if sc.media_asset else "",
-                    }
-                    for sc in vp.scenes.select_related("media_asset").all().order_by("order_index")
-                ]
-                if vp.voice_config:
-                    vc = vp.voice_config
-                    voice_data = {
-                        "provider": vc.provider,
-                        "language": vc.language,
-                        "voice_id": vc.voice_id,
-                        "speed": vc.speed,
-                        "pitch": vc.pitch,
-                    }
+                for sc in vp.scenes.select_related("media_asset").all().order_by("order_index")
+            ]
+            if vp.voice_config:
+                vc = vp.voice_config
+                voice_data = {
+                    "provider": vc.provider,
+                    "language": vc.language,
+                    "voice_id": vc.voice_id,
+                    "speed": vc.speed,
+                    "pitch": vc.pitch,
+                }
 
         if not voice_data:
             vc = VoiceConfiguration.objects.filter(workspace=ws, language=language).first()
@@ -395,12 +412,17 @@ class WorkerCreateDraftView(APIView):
         if not job:
             return Response({"detail": "Job not found."}, status=status.HTTP_404_NOT_FOUND)
         ws = job.workspace
-        dry_run = bool(request.data.get("dry_run", (job.payload or {}).get("dry_run", False)))
+        dry_run = bool(request.data.get("dry_run", (job.payload or {}).get("dry_run", True)))
         want_schedule = bool(request.data.get("schedule", False)) and not dry_run
 
         article_ids = request.data.get("article_ids") or []
         media_asset_ids = request.data.get("media_asset_ids") or []
-        articles = list(NewsArticle.objects.filter(workspace=ws, id__in=article_ids))
+        vp_id = (job.payload or {}).get("video_project_id")
+        articles = list(NewsArticle.objects.filter(workspace=ws, id__in=article_ids)) if article_ids else []
+        if not articles and vp_id:
+            vp_for_links = VideoProject.objects.filter(id=vp_id, workspace=ws).first()
+            if vp_for_links:
+                articles = list(vp_for_links.source_articles.all())
         assets = list(MediaAsset.objects.filter(workspace=ws, id__in=media_asset_ids))
 
         has_sensitive_or_unverified = any(
@@ -434,9 +456,12 @@ class WorkerCreateDraftView(APIView):
         if assets:
             draft.media_assets.set(assets)
 
-        vp_id = (job.payload or {}).get("video_project_id")
         if vp_id:
-            update_fields: dict = {"status": VideoProject.Status.COMPLETED, "progress_percent": 100}
+            update_fields: dict = {
+                "status": VideoProject.Status.COMPLETED,
+                "progress_percent": 100,
+                "error_message": "",
+            }
             if request.data.get("subtitles_srt"):
                 update_fields["subtitles_srt"] = str(request.data["subtitles_srt"])
             if request.data.get("actual_duration_seconds") is not None:
@@ -608,20 +633,32 @@ class WorkerCompleteJobView(APIView):
             return Response({"detail": "Job not found."}, status=status.HTTP_404_NOT_FOUND)
         succeeded = bool(request.data.get("succeeded", False))
         job.result = request.data.get("result", {})
+        vp_id = (job.payload or {}).get("video_project_id")
         if succeeded:
             job.status = AutomationJob.Status.COMPLETED
             job.last_error = ""
+            if vp_id:
+                VideoProject.objects.filter(id=vp_id, workspace_id=job.workspace_id).update(
+                    status=VideoProject.Status.COMPLETED,
+                    progress_percent=100,
+                    error_message="",
+                )
         else:
             job.last_error = str(request.data.get("error", "Worker reported failure"))[:1000]
             job.status = (
                 AutomationJob.Status.FAILED if job.attempts >= job.max_attempts else AutomationJob.Status.QUEUED
             )
-            vp_id = (job.payload or {}).get("video_project_id")
-            if vp_id and job.status == AutomationJob.Status.FAILED:
-                VideoProject.objects.filter(id=vp_id, workspace_id=job.workspace_id).update(
-                    status=VideoProject.Status.FAILED,
-                    error_message=job.last_error,
-                )
+            if vp_id:
+                if job.status == AutomationJob.Status.FAILED:
+                    VideoProject.objects.filter(id=vp_id, workspace_id=job.workspace_id).update(
+                        status=VideoProject.Status.FAILED,
+                        error_message=job.last_error,
+                    )
+                else:
+                    VideoProject.objects.filter(id=vp_id, workspace_id=job.workspace_id).update(
+                        status=VideoProject.Status.QUEUED,
+                        error_message=f"Attempt {job.attempts}/{job.max_attempts} failed (retrying): {job.last_error}"[:1000],
+                    )
         job.save(update_fields=["status", "result", "last_error", "updated_at"])
         return Response({"status": job.status})
 

@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { CheckCircle2, ExternalLink, Film, Layers, Search, Sparkles, ShieldCheck, XCircle } from 'lucide-react';
 import { toast } from 'sonner';
-import { useAppStore, mapApiArticle } from '../stores/useAppStore';
+import { useAppStore, mapApiArticle, mapApiVideoProject } from '../stores/useAppStore';
 import { extractApiError, newspilotApi } from '../services/api';
 import type { LanguageCode, NewsArticle } from '../types';
 import { formatIstTime, labelVerification } from '../utils/cn';
@@ -10,10 +10,12 @@ import { formatIstTime, labelVerification } from '../utils/cn';
 export function NewsEditorialPage() {
   const {
     articles,
+    activeWorkspaceId,
     approveArticle,
     rejectArticle,
     updateArticleHeadline,
     upsertArticle,
+    upsertVideoProject,
     isDemoMode,
   } = useAppStore();
   const [search, setSearch] = useState('');
@@ -130,6 +132,60 @@ export function NewsEditorialPage() {
       toast.success(`Generated and saved ${lang.toUpperCase()} summary.`);
     } catch (err) {
       toast.error(extractApiError(err, 'Failed to generate AI summary.').message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleGenerateReel = async () => {
+    if (!selected) {
+      toast.error('Select an article first before generating a Reel.');
+      return;
+    }
+    if (!isDemoMode && !activeWorkspaceId) {
+      toast.error('No active workspace selected. Sign in or select a workspace first.');
+      return;
+    }
+    if (selected.editorialStatus === 'rejected') {
+      toast.error('Rejected articles cannot be turned into Reels.');
+      return;
+    }
+    if (selected.isSensitive && selected.editorialStatus !== 'approved') {
+      toast.error('Sensitive stories require explicit editorial approval before generating a Reel.');
+      return;
+    }
+    if (selected.editorialStatus !== 'approved') {
+      toast.error('Approve this article in Editorial Newsroom before generating a Reel.');
+      return;
+    }
+    if (isDemoMode) {
+      navigate(`/app/videos?articleId=${encodeURIComponent(selected.id)}&lang=${summaryLang}`);
+      toast.info('Opened Video Studio in Demo Mode. Sign in to Django to persist and render real MP4 Reels.');
+      return;
+    }
+
+    setBusyAction('reel');
+    try {
+      const resp = await newspilotApi.videos.generate({
+        article_ids: [selected.id],
+        language: summaryLang,
+        video_type: 'single',
+        target_duration_seconds: 30,
+        title: (selected.summaries[summaryLang]?.headline || selected.title).slice(0, 180),
+      });
+      const raw = resp.data as Record<string, unknown>;
+      const created = mapApiVideoProject(raw);
+      upsertVideoProject(created);
+      if (typeof raw.script_notice === 'string' && raw.script_notice) {
+        toast.info(raw.script_notice);
+      } else {
+        toast.success(`Created ${summaryLang.toUpperCase()} Reel project in Video Studio.`);
+      }
+      navigate(
+        `/app/videos?projectId=${encodeURIComponent(created.id)}&articleId=${encodeURIComponent(selected.id)}&lang=${summaryLang}`
+      );
+    } catch (err) {
+      toast.error(extractApiError(err, 'Failed to create Reel project. Check Django logs and try again.').message);
     } finally {
       setBusyAction(null);
     }
@@ -442,11 +498,17 @@ export function NewsEditorialPage() {
                     <span>Generate graphic</span>
                   </button>
                   <button
-                    onClick={() => navigate('/app/videos')}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#151E30]"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleGenerateReel()}
+                    title={
+                      selected.editorialStatus === 'approved'
+                        ? 'Create a Reel project in Django and open Video Studio'
+                        : 'Approve this article first to generate a Reel'
+                    }
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#151E30] disabled:opacity-60"
                   >
                     <Film className="w-3.5 h-3.5" />
-                    <span>Generate Reel</span>
+                    <span>{busyAction === 'reel' ? 'Creating Reel…' : 'Generate Reel'}</span>
                   </button>
                 </div>
               </div>
