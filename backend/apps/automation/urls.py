@@ -1,7 +1,9 @@
 import hashlib
 import hmac
+import uuid
 from datetime import timedelta
 from django.conf import settings
+from django.db.models import Q
 from django.urls import include, path
 from django.utils import timezone
 from rest_framework import permissions, serializers, status, viewsets
@@ -17,11 +19,48 @@ from apps.news.models import DailyNewsSelection, NewsArticle, NewsSummary
 from apps.publishing.models import ContentDraft, ScheduledPost
 from apps.sources.models import NewsSource
 from apps.templates.models import ContentTemplate
+from apps.videos.broadcast_templates import (
+    BROADCAST_TEMPLATE_MAP,
+    pick_default_template_id,
+    sanitize_design_settings,
+)
 from apps.videos.models import VideoProject, VoiceConfiguration
 from apps.workspaces.models import BrandKit, Workspace
 from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, WorkspaceScopedQuerySetMixin
 from .models import AutomationExecution, AutomationJob, AutomationWorkflow
 from .services import claim_next_job, validate_workflow_dag
+
+
+def _parse_uuid(value: object) -> uuid.UUID | None:
+    """Return a uuid.UUID when value is a valid UUID representation, else None."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, uuid.UUID):
+        return value
+    try:
+        return uuid.UUID(str(value).strip())
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _parse_uuid_list(values: object) -> list[uuid.UUID]:
+    """Filter an iterable down to valid UUID instances without raising ValidationError."""
+    if not isinstance(values, (list, tuple, set)):
+        return []
+    parsed: list[uuid.UUID] = []
+    for item in values:
+        uid = _parse_uuid(item)
+        if uid is not None:
+            parsed.append(uid)
+    return parsed
+
+
+def _normalize_broadcast_template_id(value: object) -> str | None:
+    """Return the canonical broadcast template key if value matches one of the 6 presets."""
+    if not isinstance(value, str):
+        return None
+    slug = value.strip().lower()
+    return slug if slug in BROADCAST_TEMPLATE_MAP else None
 
 
 class IsInternalWorker(permissions.BasePermission):
@@ -95,8 +134,8 @@ class AutomationPauseView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember, CanEditWorkspace]
 
     def post(self, request):
-        ws_id = request.headers.get("X-Workspace-Id") or request.data.get("workspace_id")
-        ws = Workspace.objects.filter(id=ws_id, members__user=request.user).first()
+        ws_id = _parse_uuid(request.headers.get("X-Workspace-Id") or request.data.get("workspace_id"))
+        ws = Workspace.objects.filter(id=ws_id, members__user=request.user).first() if ws_id else None
         if not ws:
             return Response({"detail": "Workspace not found."}, status=status.HTTP_404_NOT_FOUND)
         ws.automation_paused = True
@@ -108,8 +147,8 @@ class AutomationResumeView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember, CanEditWorkspace]
 
     def post(self, request):
-        ws_id = request.headers.get("X-Workspace-Id") or request.data.get("workspace_id")
-        ws = Workspace.objects.filter(id=ws_id, members__user=request.user).first()
+        ws_id = _parse_uuid(request.headers.get("X-Workspace-Id") or request.data.get("workspace_id"))
+        ws = Workspace.objects.filter(id=ws_id, members__user=request.user).first() if ws_id else None
         if not ws:
             return Response({"detail": "Workspace not found."}, status=status.HTTP_404_NOT_FOUND)
         ws.automation_paused = False
@@ -124,8 +163,8 @@ class DailyPipelineTriggerView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember, CanEditWorkspace]
 
     def post(self, request):
-        ws_id = request.headers.get("X-Workspace-Id") or request.data.get("workspace_id")
-        ws = Workspace.objects.filter(id=ws_id, members__user=request.user).first()
+        ws_id = _parse_uuid(request.headers.get("X-Workspace-Id") or request.data.get("workspace_id"))
+        ws = Workspace.objects.filter(id=ws_id, members__user=request.user).first() if ws_id else None
         if not ws:
             return Response({"detail": "Workspace not found."}, status=status.HTTP_404_NOT_FOUND)
         dry_run = bool(request.data.get("dry_run", True))
@@ -209,40 +248,24 @@ class WorkerJobContextView(APIView):
             else {}
         )
 
-        tpl_id = payload.get("template_id")
-        if not tpl_id and brand:
-            if job.job_type == AutomationJob.JobType.RENDER_CAROUSEL:
-                tpl_id = brand.default_carousel_template_id
-            elif job.job_type == AutomationJob.JobType.RENDER_VIDEO:
-                tpl_id = brand.default_video_template_id
-            else:
-                tpl_id = brand.default_image_template_id
-        tpl = ContentTemplate.objects.filter(id=tpl_id).first() if tpl_id else None
-        template_data = (
-            {
-                "id": str(tpl.id),
-                "name": tpl.name,
-                "format": tpl.format,
-                "canvas_json": tpl.canvas_json,
-            }
-            if tpl
-            else {}
-        )
-
-        # Fetch explicitly referenced articles, else linked VideoProject source_articles, else today's ranked DailyNewsSelection
-        vp_id = payload.get("video_project_id")
+        # Fetch linked VideoProject first so language, template_id, and source_articles inform resolution.
+        vp_uuid = _parse_uuid(payload.get("video_project_id"))
         vp_obj = (
-            VideoProject.objects.select_related("voice_config").prefetch_related("source_articles").filter(id=vp_id, workspace=ws).first()
-            if vp_id
+            VideoProject.objects.select_related("voice_config")
+            .prefetch_related("source_articles")
+            .filter(id=vp_uuid, workspace=ws)
+            .first()
+            if vp_uuid
             else None
         )
         if vp_obj and vp_obj.language:
             language = str(vp_obj.language).lower()
 
         limit = min(int(payload.get("limit") or ws.daily_news_limit or 10), 10)
-        article_ids = payload.get("article_ids") or []
-        if article_ids:
-            articles_qs = NewsArticle.objects.filter(workspace=ws, id__in=article_ids).exclude(
+        raw_article_ids = payload.get("article_ids") or []
+        article_uuids = _parse_uuid_list(raw_article_ids)
+        if raw_article_ids and article_uuids:
+            articles_qs = NewsArticle.objects.filter(workspace=ws, id__in=article_uuids).exclude(
                 editorial_status=NewsArticle.EditorialStatus.REJECTED
             )[:limit]
             articles = list(articles_qs)
@@ -264,6 +287,53 @@ class WorkerJobContextView(APIView):
                     .exclude(editorial_status=NewsArticle.EditorialStatus.REJECTED)
                     .order_by("-rank_score", "-published_at")[:limit]
                 )
+
+        # Keep broadcast string template IDs completely separate from database ContentTemplate UUIDs.
+        raw_tpl_id = payload.get("template_id")
+        broadcast_tpl_id = _normalize_broadcast_template_id(raw_tpl_id)
+        db_tpl_candidate = raw_tpl_id if (raw_tpl_id not in (None, "") and broadcast_tpl_id is None) else None
+
+        if db_tpl_candidate is None and broadcast_tpl_id is None and brand:
+            if job.job_type == AutomationJob.JobType.RENDER_CAROUSEL:
+                db_tpl_candidate = brand.default_carousel_template_id
+            elif job.job_type == AutomationJob.JobType.RENDER_VIDEO:
+                db_tpl_candidate = brand.default_video_template_id
+            else:
+                db_tpl_candidate = brand.default_image_template_id
+
+        db_tpl_uuid = _parse_uuid(db_tpl_candidate)
+        tpl = (
+            ContentTemplate.objects.filter(
+                Q(id=db_tpl_uuid) & (Q(workspace=ws) | Q(is_system_preset=True))
+            ).first()
+            if db_tpl_uuid is not None
+            else None
+        )
+        template_data = (
+            {
+                "id": str(tpl.id),
+                "name": tpl.name,
+                "format": tpl.format,
+                "canvas_json": tpl.canvas_json,
+            }
+            if tpl
+            else {}
+        )
+
+        # Resolve broadcast video template configuration safely without ever querying ContentTemplate.
+        broadcast_tpl_data: dict = {}
+        if job.job_type == AutomationJob.JobType.RENDER_VIDEO or broadcast_tpl_id is not None:
+            resolved_broadcast_id = (
+                broadcast_tpl_id
+                or (_normalize_broadcast_template_id(vp_obj.template_id) if vp_obj else None)
+                or pick_default_template_id(
+                    language,
+                    video_type=vp_obj.video_type if vp_obj else "single",
+                    category=articles[0].category if articles else "",
+                )
+            )
+            matched_broadcast = BROADCAST_TEMPLATE_MAP.get(resolved_broadcast_id) or BROADCAST_TEMPLATE_MAP["modern_news"]
+            broadcast_tpl_data = dict(matched_broadcast)
 
         summaries = {
             s.article_id: s
@@ -298,7 +368,7 @@ class WorkerJobContextView(APIView):
         if vp_obj:
             vp = vp_obj
             default_category = articles[0].category if articles else "Daily Recap"
-            ds = vp.design_settings if isinstance(vp.design_settings, dict) else {}
+            ds = sanitize_design_settings(vp.design_settings) if isinstance(vp.design_settings, dict) else {}
             scene_overrides = ds.get("scene_image_overrides") if isinstance(ds.get("scene_image_overrides"), dict) else {}
             default_bg_url = str(ds.get("background_image_url") or "").strip()
             article_visuals = [
@@ -306,11 +376,17 @@ class WorkerJobContextView(APIView):
                 for a in articles
                 if a.image_url
             ]
+            resolved_vp_tpl_id = (
+                broadcast_tpl_data.get("id")
+                or _normalize_broadcast_template_id(vp.template_id)
+                or pick_default_template_id(language, video_type=vp.video_type, category=default_category)
+            )
             video_project_data = {
                 "id": str(vp.id),
                 "title": vp.title,
                 "language": vp.language,
-                "template_id": vp.template_id or "modern_news",
+                "template_id": resolved_vp_tpl_id,
+                "broadcast_template": broadcast_tpl_data,
                 "design_settings": ds,
                 "opening_hook": vp.opening_hook,
                 "narration_script": vp.narration_script,
@@ -383,6 +459,7 @@ class WorkerJobContextView(APIView):
                 },
                 "brand_kit": brand_data,
                 "template": template_data,
+                "broadcast_template": broadcast_tpl_data,
                 "articles": articles_data,
                 "video_project": video_project_data,
                 "scenes": scenes_data,
@@ -420,9 +497,9 @@ class WorkerRegisterMediaView(APIView):
             license_name=str(request.data.get("license_name") or "")[:120],
             attribution_text=str(request.data.get("attribution_text") or "")[:255],
         )
-        vp_id = (job.payload or {}).get("video_project_id")
-        if vp_id and asset.asset_type == MediaAsset.AssetType.VIDEO:
-            VideoProject.objects.filter(id=vp_id, workspace=job.workspace).update(output_media=asset)
+        vp_uuid = _parse_uuid((job.payload or {}).get("video_project_id"))
+        if vp_uuid and asset.asset_type == MediaAsset.AssetType.VIDEO:
+            VideoProject.objects.filter(id=vp_uuid, workspace=job.workspace).update(output_media=asset)
         return Response({"id": str(asset.id), "url": asset.url}, status=status.HTTP_201_CREATED)
 
 
@@ -440,15 +517,15 @@ class WorkerCreateDraftView(APIView):
         dry_run = bool(request.data.get("dry_run", (job.payload or {}).get("dry_run", True)))
         want_schedule = bool(request.data.get("schedule", False)) and not dry_run
 
-        article_ids = request.data.get("article_ids") or []
-        media_asset_ids = request.data.get("media_asset_ids") or []
-        vp_id = (job.payload or {}).get("video_project_id")
-        articles = list(NewsArticle.objects.filter(workspace=ws, id__in=article_ids)) if article_ids else []
-        if not articles and vp_id:
-            vp_for_links = VideoProject.objects.filter(id=vp_id, workspace=ws).first()
+        article_uuids = _parse_uuid_list(request.data.get("article_ids") or [])
+        media_asset_uuids = _parse_uuid_list(request.data.get("media_asset_ids") or [])
+        vp_uuid = _parse_uuid((job.payload or {}).get("video_project_id"))
+        articles = list(NewsArticle.objects.filter(workspace=ws, id__in=article_uuids)) if article_uuids else []
+        if not articles and vp_uuid:
+            vp_for_links = VideoProject.objects.filter(id=vp_uuid, workspace=ws).first()
             if vp_for_links:
                 articles = list(vp_for_links.source_articles.all())
-        assets = list(MediaAsset.objects.filter(workspace=ws, id__in=media_asset_ids))
+        assets = list(MediaAsset.objects.filter(workspace=ws, id__in=media_asset_uuids)) if media_asset_uuids else []
 
         has_sensitive_or_unverified = any(
             a.is_sensitive or a.verification_status in {"unverified", "conflicting_reports", "needs_human_review"}
@@ -481,7 +558,7 @@ class WorkerCreateDraftView(APIView):
         if assets:
             draft.media_assets.set(assets)
 
-        if vp_id:
+        if vp_uuid:
             update_fields: dict = {
                 "status": VideoProject.Status.COMPLETED,
                 "progress_percent": 100,
@@ -493,7 +570,7 @@ class WorkerCreateDraftView(APIView):
                 update_fields["actual_duration_seconds"] = float(request.data["actual_duration_seconds"])
             if request.data.get("ffprobe_report"):
                 update_fields["ffprobe_report"] = request.data["ffprobe_report"]
-            VideoProject.objects.filter(id=vp_id, workspace=ws).update(**update_fields)
+            VideoProject.objects.filter(id=vp_uuid, workspace=ws).update(**update_fields)
 
         scheduled_id = None
         if auto_eligible:
@@ -611,8 +688,12 @@ class WorkerExecuteJobView(APIView):
         if job.job_type == AutomationJob.JobType.PUBLISH_POST:
             if (job.payload or {}).get("dry_run"):
                 return Response({"succeeded": True, "result": {"dry_run": True, "skipped_publish": True}})
-            scheduled_id = job.payload.get("scheduled_post_id")
-            scheduled = ScheduledPost.objects.filter(id=scheduled_id, workspace=job.workspace).first()
+            scheduled_uuid = _parse_uuid(job.payload.get("scheduled_post_id"))
+            scheduled = (
+                ScheduledPost.objects.filter(id=scheduled_uuid, workspace=job.workspace).first()
+                if scheduled_uuid
+                else None
+            )
             if not scheduled:
                 return Response({"succeeded": False, "error": "Scheduled post not found."}, status=status.HTTP_404_NOT_FOUND)
             published = execute_scheduled_publish(scheduled)
@@ -634,17 +715,17 @@ class WorkerHeartbeatView(APIView):
         job.lease_expires_at = now + timedelta(seconds=300)
         job.save(update_fields=["heartbeat_at", "lease_expires_at", "updated_at"])
 
-        vp_id = (job.payload or {}).get("video_project_id")
+        vp_uuid = _parse_uuid((job.payload or {}).get("video_project_id"))
         progress = request.data.get("progress_percent")
         status_label = request.data.get("status_label")
-        if vp_id and (progress is not None or status_label):
+        if vp_uuid and (progress is not None or status_label):
             updates: dict = {}
             if progress is not None:
                 updates["progress_percent"] = max(0, min(100, int(progress)))
             if status_label in dict(VideoProject.Status.choices):
                 updates["status"] = status_label
             if updates:
-                VideoProject.objects.filter(id=vp_id, workspace_id=job.workspace_id).update(**updates)
+                VideoProject.objects.filter(id=vp_uuid, workspace_id=job.workspace_id).update(**updates)
         return Response({"ok": True})
 
 
@@ -658,12 +739,12 @@ class WorkerCompleteJobView(APIView):
             return Response({"detail": "Job not found."}, status=status.HTTP_404_NOT_FOUND)
         succeeded = bool(request.data.get("succeeded", False))
         job.result = request.data.get("result", {})
-        vp_id = (job.payload or {}).get("video_project_id")
+        vp_uuid = _parse_uuid((job.payload or {}).get("video_project_id"))
         if succeeded:
             job.status = AutomationJob.Status.COMPLETED
             job.last_error = ""
-            if vp_id:
-                VideoProject.objects.filter(id=vp_id, workspace_id=job.workspace_id).update(
+            if vp_uuid:
+                VideoProject.objects.filter(id=vp_uuid, workspace_id=job.workspace_id).update(
                     status=VideoProject.Status.COMPLETED,
                     progress_percent=100,
                     error_message="",
@@ -673,14 +754,14 @@ class WorkerCompleteJobView(APIView):
             job.status = (
                 AutomationJob.Status.FAILED if job.attempts >= job.max_attempts else AutomationJob.Status.QUEUED
             )
-            if vp_id:
+            if vp_uuid:
                 if job.status == AutomationJob.Status.FAILED:
-                    VideoProject.objects.filter(id=vp_id, workspace_id=job.workspace_id).update(
+                    VideoProject.objects.filter(id=vp_uuid, workspace_id=job.workspace_id).update(
                         status=VideoProject.Status.FAILED,
                         error_message=job.last_error,
                     )
                 else:
-                    VideoProject.objects.filter(id=vp_id, workspace_id=job.workspace_id).update(
+                    VideoProject.objects.filter(id=vp_uuid, workspace_id=job.workspace_id).update(
                         status=VideoProject.Status.QUEUED,
                         error_message=f"Attempt {job.attempts}/{job.max_attempts} failed (retrying): {job.last_error}"[:1000],
                     )

@@ -435,6 +435,16 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                 status=status.HTTP_409_CONFLICT,
             )
 
+        raw_tpl_id = str(project.template_id or "").strip().lower()
+        resolved_tpl_id = (
+            raw_tpl_id
+            if raw_tpl_id in BROADCAST_TEMPLATE_MAP
+            else pick_default_template_id(
+                project.language,
+                video_type=project.video_type,
+                category=linked_articles[0].category if linked_articles else "",
+            )
+        )
         job = AutomationJob.objects.create(
             workspace=project.workspace,
             job_type=AutomationJob.JobType.RENDER_VIDEO,
@@ -443,7 +453,7 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                 "video_project_id": str(project.id),
                 "article_ids": [str(a.id) for a in linked_articles],
                 "language": project.language,
-                "template_id": project.template_id or "modern_news",
+                "template_id": resolved_tpl_id,
                 "dry_run": bool(dry_run),
                 "schedule": False,
             },
@@ -496,7 +506,19 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                 status=status.HTTP_429_TOO_MANY_REQUESTS,
             )
 
-        articles = list(NewsArticle.objects.filter(id__in=article_ids, workspace=workspace))
+        valid_article_uuids: list[uuid.UUID] = []
+        for aid in article_ids:
+            try:
+                valid_article_uuids.append(uuid.UUID(str(aid).strip()))
+            except (TypeError, ValueError, AttributeError):
+                continue
+        if not valid_article_uuids:
+            return Response(
+                {"detail": "No valid article UUIDs provided."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        articles = list(NewsArticle.objects.filter(id__in=valid_article_uuids, workspace=workspace))
         if not articles:
             return Response(
                 {"detail": "No matching articles found in the active workspace."},
@@ -510,7 +532,14 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         voice_config = None
         voice_config_id = request.data.get("voice_config")
         if voice_config_id:
-            voice_config = VoiceConfiguration.objects.filter(id=voice_config_id, workspace=workspace).first()
+            try:
+                voice_uuid = uuid.UUID(str(voice_config_id).strip())
+            except (TypeError, ValueError, AttributeError):
+                return Response(
+                    {"detail": "Selected voice configuration ID is not a valid UUID."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            voice_config = VoiceConfiguration.objects.filter(id=voice_uuid, workspace=workspace).first()
             if not voice_config:
                 return Response(
                     {"detail": "Selected voice configuration not found in this workspace."},
