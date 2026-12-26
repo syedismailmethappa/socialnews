@@ -22,7 +22,7 @@ class NewsArticle(UUIDTimeStampedModel):
     workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE, related_name="articles")
     primary_source = models.ForeignKey(NewsSource, on_delete=models.SET_NULL, null=True, related_name="articles")
     title = models.CharField(max_length=320)
-    canonical_url = models.URLField(max_length=600)
+    canonical_url = models.URLField(max_length=2048)
     content_hash = models.CharField(max_length=64, db_index=True)
     publisher_name = models.CharField(max_length=160)
     excerpt = models.TextField(blank=True)
@@ -67,7 +67,7 @@ class NewsArticle(UUIDTimeStampedModel):
 class NewsArticleSource(UUIDTimeStampedModel):
     article = models.ForeignKey(NewsArticle, on_delete=models.CASCADE, related_name="corroborating_sources")
     source = models.ForeignKey(NewsSource, on_delete=models.SET_NULL, null=True, blank=True)
-    url = models.URLField(max_length=600)
+    url = models.URLField(max_length=2048)
     publisher_name = models.CharField(max_length=160)
     headline = models.CharField(max_length=320)
     published_at = models.DateTimeField()
