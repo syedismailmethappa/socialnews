@@ -305,6 +305,7 @@ export const newspilotApi = {
   },
   videos: {
     list: () => apiClient.get('/videos/'),
+    templates: () => apiClient.get('/videos/templates/'),
     detail: (id: string) => apiClient.get(`/videos/${id}/`),
     remove: (id: string) => apiClient.delete(`/videos/${id}/`),
     voices: () => apiClient.get('/videos/voices/'),

@@ -172,6 +172,61 @@ export interface VideoJobInfo {
   updatedAt?: string | null;
 }
 
+export interface VideoBroadcastTemplate {
+  id: string;
+  name: string;
+  description: string;
+  primary_color: string;
+  secondary_color: string;
+  accent_color: string;
+  text_color: string;
+  muted_color: string;
+  badge_text_color: string;
+  subtitle_bg_color: string;
+  gradient_style: string;
+  default_badge: string;
+  headline_font_size: number;
+  scene_title_font_size: number;
+  supporting_font_size: number;
+  subtitle_font_size: number;
+  badge_font_size: number;
+}
+
+export interface VideoDesignSettings {
+  primary_color?: string;
+  secondary_color?: string;
+  accent_color?: string;
+  text_color?: string;
+  muted_color?: string;
+  brand_name?: string;
+  instagram_handle?: string;
+  brand_logo_url?: string;
+  headline_font_size?: number;
+  scene_title_font_size?: number;
+  supporting_font_size?: number;
+  subtitle_font_size?: number;
+  badge_font_size?: number;
+  subtitle_position?: 'upper_safe' | 'middle_safe' | 'lower_safe';
+  subtitle_margin_v?: number;
+  subtitle_highlight_enabled?: boolean;
+  transition_style?: 'crossfade' | 'slide' | 'fade' | 'cut';
+  narration_speed?: number;
+  background_music_url?: string;
+  background_music_volume?: number;
+  background_image_url?: string;
+  include_closing_card?: boolean;
+  closing_cta_text?: string;
+  scene_image_overrides?: Record<string, string>;
+}
+
+export interface ArticleImageOption {
+  article_id: string;
+  url: string;
+  title: string;
+  publisher: string;
+  license: string;
+}
+
 export interface VideoProject {
   id: string;
   title: string;
@@ -181,6 +236,9 @@ export interface VideoProject {
   actualDurationSeconds?: number;
   aspectRatio?: string;
   fps?: number;
+  templateId?: string;
+  designSettings?: VideoDesignSettings;
+  availableArticleImages?: ArticleImageOption[];
   voiceConfigId?: string;
   voiceId?: string;
   voiceName: string;

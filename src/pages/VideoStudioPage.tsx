@@ -6,13 +6,17 @@ import {
   Download,
   ExternalLink,
   Film,
+  Image as ImageIcon,
   Loader2,
+  Music,
+  Palette,
   Pause,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
+  Sliders,
   Subtitles,
   Trash2,
 } from 'lucide-react';
@@ -24,8 +28,13 @@ import {
   useAppStore,
 } from '../stores/useAppStore';
 import { extractApiError, newspilotApi, unwrapList } from '../services/api';
-import { DEMO_IMAGES } from '../data/demoData';
-import type { LanguageCode, VideoProject, VideoScene } from '../types';
+import type {
+  LanguageCode,
+  VideoBroadcastTemplate,
+  VideoDesignSettings,
+  VideoProject,
+  VideoScene,
+} from '../types';
 
 interface VoiceOption {
   id: string;
@@ -44,6 +53,129 @@ const FALLBACK_VOICES: VoiceOption[] = [
   { id: 'edge-hi-f', name: 'Swara — Hindi Female (Edge TTS)', provider: 'edge_tts', language: 'hi', voice_id: 'hi-IN-SwaraNeural' },
   { id: 'edge-hi-m', name: 'Madhur — Hindi Male (Edge TTS)', provider: 'edge_tts', language: 'hi', voice_id: 'hi-IN-MadhurNeural' },
 ];
+
+const FALLBACK_TEMPLATES: VideoBroadcastTemplate[] = [
+  {
+    id: 'breaking_news',
+    name: 'Breaking News',
+    description: 'Urgent red, white & obsidian broadcast style.',
+    primary_color: '#0B0D12',
+    secondary_color: '#230A0D',
+    accent_color: '#DC2626',
+    text_color: '#FFFFFF',
+    muted_color: '#E2E8F0',
+    badge_text_color: '#FFFFFF',
+    subtitle_bg_color: '#090A0F',
+    gradient_style: 'diagonal',
+    default_badge: 'BREAKING NEWS',
+    headline_font_size: 70,
+    scene_title_font_size: 54,
+    supporting_font_size: 36,
+    subtitle_font_size: 48,
+    badge_font_size: 28,
+  },
+  {
+    id: 'modern_news',
+    name: 'Modern News',
+    description: 'Navy blue, white & electric blue broadcast look.',
+    primary_color: '#0B1933',
+    secondary_color: '#071022',
+    accent_color: '#3B82F6',
+    text_color: '#F8FAFC',
+    muted_color: '#CBD5E1',
+    badge_text_color: '#FFFFFF',
+    subtitle_bg_color: '#060D1B',
+    gradient_style: 'vertical',
+    default_badge: 'NEWS BRIEFING',
+    headline_font_size: 68,
+    scene_title_font_size: 52,
+    supporting_font_size: 36,
+    subtitle_font_size: 46,
+    badge_font_size: 26,
+  },
+  {
+    id: 'tamil_news',
+    name: 'Tamil News',
+    description: 'Deep blue & gold tuned for Tamil Unicode.',
+    primary_color: '#0A1E3F',
+    secondary_color: '#051126',
+    accent_color: '#F59E0B',
+    text_color: '#FFFBEB',
+    muted_color: '#FDE68A',
+    badge_text_color: '#0A1E3F',
+    subtitle_bg_color: '#050F21',
+    gradient_style: 'editorial',
+    default_badge: 'தமிழ் செய்தி',
+    headline_font_size: 62,
+    scene_title_font_size: 48,
+    supporting_font_size: 34,
+    subtitle_font_size: 44,
+    badge_font_size: 26,
+  },
+  {
+    id: 'cinematic_news',
+    name: 'Cinematic News',
+    description: 'Charcoal & white editorial documentary look.',
+    primary_color: '#141619',
+    secondary_color: '#0B0C0E',
+    accent_color: '#E2E8F0',
+    text_color: '#FFFFFF',
+    muted_color: '#94A3B8',
+    badge_text_color: '#0F1115',
+    subtitle_bg_color: '#0C0D10',
+    gradient_style: 'vignette',
+    default_badge: 'SPECIAL REPORT',
+    headline_font_size: 68,
+    scene_title_font_size: 52,
+    supporting_font_size: 36,
+    subtitle_font_size: 46,
+    badge_font_size: 26,
+  },
+  {
+    id: 'technology_news',
+    name: 'Technology News',
+    description: 'Dark blue & cyan framing with grid accents.',
+    primary_color: '#061426',
+    secondary_color: '#030A14',
+    accent_color: '#06B6D4',
+    text_color: '#F0F9FF',
+    muted_color: '#7DD3FC',
+    badge_text_color: '#041322',
+    subtitle_bg_color: '#030A16',
+    gradient_style: 'tech_grid',
+    default_badge: 'TECH UPDATE',
+    headline_font_size: 66,
+    scene_title_font_size: 50,
+    supporting_font_size: 36,
+    subtitle_font_size: 46,
+    badge_font_size: 26,
+  },
+  {
+    id: 'business_news',
+    name: 'Business News',
+    description: 'Executive navy & emerald green market desk.',
+    primary_color: '#071A24',
+    secondary_color: '#041016',
+    accent_color: '#10B981',
+    text_color: '#F8FAFC',
+    muted_color: '#A7F3D0',
+    badge_text_color: '#041712',
+    subtitle_bg_color: '#040E13',
+    gradient_style: 'finance',
+    default_badge: 'MARKETS & BUSINESS',
+    headline_font_size: 66,
+    scene_title_font_size: 50,
+    supporting_font_size: 36,
+    subtitle_font_size: 46,
+    badge_font_size: 26,
+  },
+];
+
+const DEFAULT_CLOSING_CTA: Record<LanguageCode, string> = {
+  en: 'Follow for daily news updates',
+  ta: 'தினசரி செய்தி புதுப்பிப்புகளுக்கு பின்தொடரவும்',
+  hi: 'दैनिक समाचार अपडेट के लिए फ़ॉलो करें',
+};
 
 const PIPELINE_STEPS: { status: VideoProject['status']; label: string }[] = [
   { status: 'queued', label: 'Queued' },
@@ -83,13 +215,18 @@ export function VideoStudioPage() {
   const [selectedProjectId, setSelectedProjectId] = useState<string>(
     requestedProjectId || videoProjects[0]?.id || ''
   );
+  const [templates, setTemplates] = useState<VideoBroadcastTemplate[]>(FALLBACK_TEMPLATES);
   const [voices, setVoices] = useState<VoiceOption[]>(FALLBACK_VOICES);
   const [scenes, setScenes] = useState<VideoScene[]>([]);
   const [narrationScript, setNarrationScript] = useState('');
   const [language, setLanguage] = useState<LanguageCode>(requestedLang || 'en');
   const [selectedVoiceId, setSelectedVoiceId] = useState('');
+  const [templateId, setTemplateId] = useState<string>('modern_news');
+  const [design, setDesign] = useState<VideoDesignSettings>({});
   const [dryRun, setDryRun] = useState(true);
   const [activeSceneIndex, setActiveSceneIndex] = useState(0);
+  const [previewMode, setPreviewMode] = useState<'scene' | 'closing' | 'video'>('scene');
+  const [activeTab, setActiveTab] = useState<'design' | 'script' | 'audio'>('design');
   const [isPlayingPreview, setIsPlayingPreview] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [newArticleId, setNewArticleId] = useState(requestedArticleId || '');
@@ -108,6 +245,11 @@ export function VideoStudioPage() {
     [articles]
   );
 
+  const activeTemplate = useMemo(
+    () => templates.find((t) => t.id === templateId) ?? templates[1] ?? FALLBACK_TEMPLATES[1],
+    [templates, templateId]
+  );
+
   // Sync URL query param -> selected project
   useEffect(() => {
     if (requestedProjectId) {
@@ -116,8 +258,7 @@ export function VideoStudioPage() {
         void newspilotApi.videos
           .detail(requestedProjectId)
           .then((resp) => {
-            const loaded = mapApiVideoProject(resp.data as Record<string, unknown>);
-            upsertVideoProject(loaded);
+            upsertVideoProject(mapApiVideoProject(resp.data as Record<string, unknown>));
           })
           .catch((err) => {
             toast.error(extractApiError(err, 'Could not load requested video project.').message);
@@ -128,13 +269,24 @@ export function VideoStudioPage() {
     }
   }, [requestedProjectId, backendConnected, isDemoMode, upsertVideoProject, videoProjects, selectedProjectId]);
 
-  // Load real workspace voice configurations from Django
+  // Load real broadcast video templates + voices from Django
   useEffect(() => {
     if (isDemoMode || !backendConnected) {
       setVoices(FALLBACK_VOICES);
+      setTemplates(FALLBACK_TEMPLATES);
       return;
     }
     let cancelled = false;
+    void newspilotApi.videos
+      .templates()
+      .then((resp) => {
+        if (cancelled) return;
+        const list = unwrapList<VideoBroadcastTemplate>(resp.data);
+        if (list.length > 0) setTemplates(list);
+      })
+      .catch(() => {
+        if (!cancelled) setTemplates(FALLBACK_TEMPLATES);
+      });
     void newspilotApi.videos
       .voices()
       .then((resp) => {
@@ -143,13 +295,11 @@ export function VideoStudioPage() {
           id: String(v.id || ''),
           name: String(v.name || v.voice_id || 'Voice'),
           provider: String(v.provider || 'edge_tts'),
-          language: (String(v.language || 'en') as LanguageCode),
+          language: String(v.language || 'en') as LanguageCode,
           voice_id: String(v.voice_id || ''),
           gender: v.gender ? String(v.gender) : undefined,
         }));
-        if (list.length > 0) {
-          setVoices(list);
-        }
+        if (list.length > 0) setVoices(list);
       })
       .catch(() => {
         if (!cancelled) setVoices(FALLBACK_VOICES);
@@ -173,8 +323,20 @@ export function VideoStudioPage() {
     );
     setLanguage(project.language || 'en');
     setSelectedVoiceId(project.voiceConfigId || '');
+    setTemplateId(project.templateId || (project.language === 'ta' ? 'tamil_news' : 'modern_news'));
+    setDesign(project.designSettings || {});
+    setPreviewMode(project.outputMediaUrl ? 'video' : 'scene');
     setActiveSceneIndex((prev) => (prev < (project.scenes?.length || 0) ? prev : 0));
-  }, [project?.id, project?.language, project?.voiceConfigId, project?.narrationScript, project?.scenes]);
+  }, [
+    project?.id,
+    project?.language,
+    project?.voiceConfigId,
+    project?.narrationScript,
+    project?.scenes,
+    project?.templateId,
+    project?.designSettings,
+    project?.outputMediaUrl,
+  ]);
 
   // Ensure default voice matches active language when project has no saved voiceConfigId
   useEffect(() => {
@@ -183,6 +345,19 @@ export function VideoStudioPage() {
       if (match) setSelectedVoiceId(match.id);
     }
   }, [language, voices, selectedVoiceId]);
+
+  // Cycle scene preview when "Preview overlay" is playing
+  useEffect(() => {
+    if (!isPlayingPreview || scenes.length === 0) return;
+    const t = window.setInterval(() => {
+      setActiveSceneIndex((prev) => {
+        if (prev + 1 < scenes.length) return prev + 1;
+        setPreviewMode('closing');
+        return 0;
+      });
+    }, 3200);
+    return () => window.clearInterval(t);
+  }, [isPlayingPreview, scenes.length]);
 
   const refreshMediaAndDrafts = useCallback(async () => {
     if (isDemoMode || !backendConnected) return;
@@ -249,7 +424,8 @@ export function VideoStudioPage() {
 
       if (nextStatus === 'completed' && nextUrl && lastFetchedMediaForRef.current !== projectId) {
         lastFetchedMediaForRef.current = projectId;
-        toast.success('Video render completed and registered in Media Library.');
+        setPreviewMode('video');
+        toast.success('Broadcast Reel rendered and registered in Media Library.');
         void refreshMediaAndDrafts();
       }
     } catch {
@@ -257,7 +433,6 @@ export function VideoStudioPage() {
     }
   }, [backendConnected, isDemoMode, refreshMediaAndDrafts, upsertVideoProject]);
 
-  // Real backend-driven polling whenever an active render job exists
   const shouldPoll = Boolean(
     !isDemoMode &&
       backendConnected &&
@@ -283,6 +458,21 @@ export function VideoStudioPage() {
     };
   }, [shouldPoll, project?.id, pollStatus]);
 
+  const handleApplyTemplate = (tpl: VideoBroadcastTemplate) => {
+    setTemplateId(tpl.id);
+    setDesign((prev) => ({
+      ...prev,
+      primary_color: tpl.primary_color,
+      secondary_color: tpl.secondary_color,
+      accent_color: tpl.accent_color,
+      headline_font_size: tpl.headline_font_size,
+      scene_title_font_size: tpl.scene_title_font_size,
+      supporting_font_size: tpl.supporting_font_size,
+      subtitle_font_size: tpl.subtitle_font_size,
+      badge_font_size: tpl.badge_font_size,
+    }));
+  };
+
   const handleCreateFromArticle = async () => {
     if (!newArticleId) {
       toast.error('Select an approved article first.');
@@ -297,6 +487,7 @@ export function VideoStudioPage() {
       const resp = await newspilotApi.videos.generate({
         article_ids: [newArticleId],
         language: newLang,
+        template_id: newLang === 'ta' ? 'tamil_news' : 'modern_news',
         video_type: 'single',
         target_duration_seconds: 30,
       });
@@ -308,7 +499,7 @@ export function VideoStudioPage() {
       if (typeof raw.script_notice === 'string' && raw.script_notice) {
         toast.info(raw.script_notice);
       } else {
-        toast.success('Created new Reel project.');
+        toast.success('Created new broadcast Reel project.');
       }
     } catch (err) {
       toast.error(extractApiError(err, 'Failed to create Reel project.').message);
@@ -320,7 +511,7 @@ export function VideoStudioPage() {
   const handleSaveProjectSettings = async () => {
     if (!project) return;
     if (isDemoMode) {
-      toast.message('Project updated locally in Demo Mode.');
+      toast.message('Design settings previewed in Demo Mode.');
       return;
     }
     setBusy('project');
@@ -328,15 +519,17 @@ export function VideoStudioPage() {
       const payload: Record<string, unknown> = {
         language,
         narration_script: narrationScript,
+        template_id: templateId,
+        design_settings: design,
       };
       if (selectedVoiceId && !selectedVoiceId.startsWith('edge-')) {
         payload.voice_config = selectedVoiceId;
       }
       const resp = await newspilotApi.videos.update(project.id, payload);
       upsertVideoProject(mapApiVideoProject(resp.data as Record<string, unknown>));
-      toast.success('Project settings and narration script saved.');
+      toast.success('Broadcast template, design settings, and script saved.');
     } catch (err) {
-      toast.error(extractApiError(err, 'Failed to save project settings.').message);
+      toast.error(extractApiError(err, 'Failed to save design settings.').message);
     } finally {
       setBusy(null);
     }
@@ -379,7 +572,7 @@ export function VideoStudioPage() {
         project: project.id,
         order_index: nextOrder,
         headline: `Scene ${nextOrder}`,
-        on_screen_text: 'Add key summary text',
+        on_screen_text: 'Add key verified detail',
         narration_text: 'Enter narration text for this scene.',
         duration_seconds: 5,
         source_credit: scenes[0]?.sourceCredit || brandKit.brandName,
@@ -437,6 +630,15 @@ export function VideoStudioPage() {
     }
     setBusy('render');
     try {
+      // Auto-persist latest design settings right before queueing render so MP4 matches preview
+      await newspilotApi.videos.update(project.id, {
+        language,
+        narration_script: narrationScript,
+        template_id: templateId,
+        design_settings: design,
+        ...(selectedVoiceId && !selectedVoiceId.startsWith('edge-') ? { voice_config: selectedVoiceId } : {}),
+      });
+
       const resp = isRetry
         ? await newspilotApi.videos.retry(project.id, { dry_run: dryRun })
         : await newspilotApi.videos.render(project.id, { dry_run: dryRun });
@@ -445,6 +647,10 @@ export function VideoStudioPage() {
       lastFetchedMediaForRef.current = null;
       upsertVideoProject({
         ...project,
+        templateId,
+        designSettings: design,
+        language,
+        narrationScript,
         status: (data.project_status as VideoProject['status']) || 'queued',
         progressPercent: Number(data.progress_percent ?? 0),
         errorMessage: undefined,
@@ -466,7 +672,7 @@ export function VideoStudioPage() {
               schedule: false,
             },
       });
-      toast.success(`Queued FFmpeg render job (${String(data.job_id || '').slice(0, 8)}).`);
+      toast.success(`Saved design & queued render job (${String(data.job_id || '').slice(0, 8)}).`);
       void pollStatus(project.id);
     } catch (err) {
       toast.error(extractApiError(err, 'Failed to queue render job.').message);
@@ -479,16 +685,38 @@ export function VideoStudioPage() {
     setScenes((prev) => prev.map((s) => (s.id === id ? { ...s, ...patch } : s)));
   };
 
+  const updateDesign = (patch: Partial<VideoDesignSettings>) => {
+    setDesign((prev) => ({ ...prev, ...patch }));
+  };
+
+  // Resolved effective preview colors/typography (mirrors workers/video_templates.py)
+  const effPrimary = design.primary_color || activeTemplate.primary_color;
+  const effSecondary = design.secondary_color || activeTemplate.secondary_color;
+  const effAccent = design.accent_color || activeTemplate.accent_color;
+  const effText = design.text_color || activeTemplate.text_color;
+  const effMuted = design.muted_color || activeTemplate.muted_color;
+  const effBrandName = design.brand_name || brandKit.brandName || 'NewsPilot AI';
+  const effHandle = (design.instagram_handle || brandKit.instagramUsername || '').replace(/^@?/, (m) => (m || design.instagram_handle || brandKit.instagramUsername ? '@' : ''));
+  const effLogoUrl = design.brand_logo_url || brandKit.logoUrl || '';
+  const effSubPos = design.subtitle_position || 'middle_safe';
+  const effHeadlinePx = design.headline_font_size ?? activeTemplate.headline_font_size;
+  const effSubPx = design.subtitle_font_size ?? activeTemplate.subtitle_font_size;
+  const effCtaText = design.closing_cta_text || DEFAULT_CLOSING_CTA[language];
+  const effHighlight = design.subtitle_highlight_enabled ?? true;
+  const availableImages = project?.availableArticleImages || [];
+  const activeScene = scenes[activeSceneIndex] ?? scenes[0];
+  const sceneImageUrl =
+    (activeScene && design.scene_image_overrides?.[activeScene.id]) ||
+    availableImages[activeSceneIndex % Math.max(1, availableImages.length)]?.url ||
+    design.background_image_url ||
+    '';
+
   const isJobActive = Boolean(
     project?.activeJob && (project.activeJob.status === 'queued' || project.activeJob.status === 'leased')
   );
   const currentStepIndex = project
-    ? Math.max(
-        0,
-        PIPELINE_STEPS.findIndex((s) => s.status === project.status)
-      )
+    ? Math.max(0, PIPELINE_STEPS.findIndex((s) => s.status === project.status))
     : 0;
-  const activeScene = scenes[activeSceneIndex] ?? scenes[0];
   const totalSeconds = scenes.reduce((sum, s) => sum + Number(s.durationSeconds || 0), 0);
   const ffprobe = project?.ffprobeReport || {};
   const sortedVoices = useMemo(
@@ -501,14 +729,22 @@ export function VideoStudioPage() {
     [voices, language]
   );
 
+  // Split sample subtitle phrase to illustrate active-word accent highlight cleanly
+  const sampleSubWords = (activeScene?.narrationText || '')
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, language === 'en' ? 6 : 4);
+  const subtitleBottomPx = effSubPos === 'upper_safe' ? '26%' : effSubPos === 'lower_safe' ? '15.5%' : '20.5%';
+  const previewProgressPct = Math.round(((activeSceneIndex + 1) / Math.max(1, scenes.length + 1)) * 100);
+
   return (
     <div className="space-y-6">
       {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="font-display text-2xl font-bold tracking-tight">Video Studio</h1>
+          <h1 className="font-display text-2xl font-bold tracking-tight">Broadcast Video Studio</h1>
           <p className="text-sm text-slate-500 mt-1">
-            Compose 1080×1920 vertical 30 FPS H.264/AAC news Reels with Tamil, English, and Hindi narration, burned-in subtitles, and Cloudinary hosting.
+            Design 1080×1920 vertical 30 FPS H.264/AAC news Reels with 6 broadcast templates, Ken Burns visuals, and safe-area ASS subtitles.
           </p>
         </div>
 
@@ -524,6 +760,14 @@ export function VideoStudioPage() {
                 />
                 <span>Dry-run (draft only)</span>
               </label>
+              <button
+                disabled={!backendConnected || isDemoMode || busy !== null}
+                onClick={() => void handleSaveProjectSettings()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#151E30] disabled:opacity-45"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{busy === 'project' ? 'Saving…' : 'Save Design'}</span>
+              </button>
               <button
                 disabled={!backendConnected || isDemoMode || busy !== null}
                 onClick={() => void pollStatus(project.id)}
@@ -546,13 +790,6 @@ export function VideoStudioPage() {
                 <button
                   disabled={!backendConnected || isDemoMode || busy !== null || isJobActive}
                   onClick={() => void handleQueueRender(false)}
-                  title={
-                    isJobActive
-                      ? 'A render job is already queued or running for this project'
-                      : backendConnected && !isDemoMode
-                      ? 'Queue MP4 render job for workers/video_worker.py'
-                      : 'Requires connected Django backend'
-                  }
                   className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   {isJobActive || busy === 'render' ? (
@@ -645,7 +882,7 @@ export function VideoStudioPage() {
           <Film className="w-9 h-9 mx-auto text-slate-400" />
           <p className="text-sm font-semibold">No video projects yet</p>
           <p className="text-xs text-slate-500 max-w-md mx-auto">
-            Approve an article in Editorial Newsroom and click <strong>Generate Reel</strong>, or choose an approved article above to create a 9:16 vertical Reel project.
+            Approve an article in Editorial Newsroom and click <strong>Generate Reel</strong>, or choose an approved article above to create a 9:16 vertical broadcast Reel.
           </p>
           <Link
             to="/app/news"
@@ -672,9 +909,12 @@ export function VideoStudioPage() {
                 <span>
                   Status: <span className="uppercase">{project.status.replace(/_/g, ' ')}</span>
                 </span>
+                <span className="font-mono text-[11px] px-2 py-0.5 rounded border border-slate-200 dark:border-[#1F2A40] text-slate-500">
+                  {activeTemplate.name}
+                </span>
                 {project.activeJob?.id && (
                   <span className="font-mono text-[11px] text-slate-500">
-                    Job {project.activeJob.id.slice(0, 8)} · {project.activeJob.status} · Attempt {project.activeJob.attempts}/{project.activeJob.maxAttempts}
+                    Job {project.activeJob.id.slice(0, 8)} · Attempt {project.activeJob.attempts}/{project.activeJob.maxAttempts}
                   </span>
                 )}
               </div>
@@ -719,7 +959,7 @@ export function VideoStudioPage() {
 
             {project.status === 'queued' && project.activeJob?.status === 'queued' && (
               <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                Job is queued in Django and waiting for <code>workers/video_worker.py</code> to claim it. Polling status every 3 seconds.
+                Job is queued in Django and waiting for <code>workers/video_worker.py</code> to render the MP4. Polling every 3s.
               </p>
             )}
             {(project.errorMessage || project.activeJob?.lastError) && (
@@ -731,51 +971,227 @@ export function VideoStudioPage() {
           </div>
 
           <div className="grid lg:grid-cols-12 gap-6 items-start">
-            {/* Vertical 9:16 Preview & Output */}
-            <div className="lg:col-span-4 rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-5 flex flex-col items-center space-y-4">
-              <div className="relative w-full max-w-[300px] aspect-[9/16] rounded-xl overflow-hidden border border-slate-200 dark:border-[#1F2A40] bg-[#090D16]">
-                {project.outputMediaUrl ? (
+            {/* Live 9:16 Broadcast Preview */}
+            <div className="lg:col-span-4 rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-4 flex flex-col items-center space-y-3">
+              {/* Preview mode switcher */}
+              <div className="w-full flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#090D16] border border-slate-200 dark:border-[#1F2A40] text-[11px]">
+                <button
+                  onClick={() => setPreviewMode('scene')}
+                  className={`flex-1 py-1 rounded ${previewMode === 'scene' ? 'bg-white dark:bg-[#151E30] font-semibold shadow-sm' : 'text-slate-500'}`}
+                >
+                  Scene {activeSceneIndex + 1}
+                </button>
+                <button
+                  onClick={() => setPreviewMode('closing')}
+                  className={`flex-1 py-1 rounded ${previewMode === 'closing' ? 'bg-white dark:bg-[#151E30] font-semibold shadow-sm' : 'text-slate-500'}`}
+                >
+                  Closing CTA
+                </button>
+                {project.outputMediaUrl && (
+                  <button
+                    onClick={() => setPreviewMode('video')}
+                    className={`flex-1 py-1 rounded ${previewMode === 'video' ? 'bg-emerald-600 text-white font-semibold' : 'text-slate-500'}`}
+                  >
+                    Rendered MP4
+                  </button>
+                )}
+              </div>
+
+              <div
+                className="relative w-full max-w-[300px] aspect-[9/16] rounded-xl overflow-hidden border border-slate-200 dark:border-[#1F2A40] select-none"
+                style={{
+                  background: `linear-gradient(180deg, ${effPrimary} 0%, ${effSecondary} 100%)`,
+                }}
+              >
+                {previewMode === 'video' && project.outputMediaUrl ? (
                   <video src={project.outputMediaUrl} controls className="w-full h-full object-cover" />
+                ) : previewMode === 'closing' ? (
+                  <div className="relative w-full h-full flex flex-col items-center justify-center p-6 text-center">
+                    <div className="absolute top-0 left-0 right-0 h-1" style={{ backgroundColor: effAccent }} />
+                    {effLogoUrl ? (
+                      <img
+                        src={effLogoUrl}
+                        alt={effBrandName}
+                        referrerPolicy="no-referrer"
+                        className="w-16 h-16 rounded-xl object-contain bg-white/95 p-1.5 mb-4"
+                      />
+                    ) : (
+                      <div
+                        className="w-16 h-16 rounded-2xl flex items-center justify-center font-display font-bold text-2xl text-white mb-4"
+                        style={{ backgroundColor: effAccent }}
+                      >
+                        {effBrandName
+                          .split(/\s+/)
+                          .slice(0, 2)
+                          .map((p) => p[0])
+                          .join('')
+                          .toUpperCase() || 'NP'}
+                      </div>
+                    )}
+                    <p className="font-display font-bold text-xl" style={{ color: effText }}>
+                      {effBrandName}
+                    </p>
+                    {effHandle && (
+                      <p className="text-xs font-semibold mt-1" style={{ color: effAccent }}>
+                        {effHandle}
+                      </p>
+                    )}
+                    <div className="w-12 h-0.5 rounded my-4" style={{ backgroundColor: effAccent }} />
+                    <p className="text-sm font-semibold leading-snug max-w-[210px]" style={{ color: effText }}>
+                      {effCtaText}
+                    </p>
+                    <p className="absolute bottom-14 text-[9px] px-4" style={{ color: effMuted }}>
+                      Sources: {scenes[0]?.sourceCredit || 'Verified Source'}
+                    </p>
+                    <div
+                      className="absolute bottom-9 left-4 right-4 h-1 rounded-full"
+                      style={{ backgroundColor: effAccent }}
+                    />
+                  </div>
                 ) : (
                   <>
-                    <img
-                      src={DEMO_IMAGES.reelPreview}
-                      alt="Vertical Reel background preview"
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover opacity-50"
-                    />
+                    {/* Background photo or template accent backdrop */}
+                    {sceneImageUrl && (
+                      <img
+                        src={sceneImageUrl}
+                        alt={activeScene?.headline || 'Scene visual'}
+                        referrerPolicy="no-referrer"
+                        className="absolute inset-0 w-full h-full object-cover object-top"
+                      />
+                    )}
+                    {/* Broadcast top & bottom gradient scrims matching Pillow renderer */}
                     <div
-                      className="absolute inset-0 p-4 flex flex-col justify-between text-white"
+                      className="absolute inset-0"
                       style={{
-                        background: `linear-gradient(180deg, ${brandKit.primaryColor || '#090D16'}CC 0%, ${brandKit.primaryColor || '#090D16'}88 45%, ${brandKit.primaryColor || '#090D16'}F2 100%)`,
+                        background: sceneImageUrl
+                          ? `linear-gradient(180deg, ${effPrimary}D9 0%, ${effPrimary}33 24%, ${effPrimary}55 40%, ${effPrimary}E6 66%, ${effPrimary}F7 100%)`
+                          : `radial-gradient(circle at ${activeSceneIndex % 2 === 0 ? '25% 26%' : '75% 26%'}, ${effAccent}38 0%, transparent 55%), linear-gradient(180deg, ${effPrimary} 0%, ${effSecondary} 100%)`,
                       }}
-                    >
-                      <div className="flex items-center justify-between text-[10px] font-mono">
-                        <span>{brandKit.brandName}</span>
-                        <span>{language.toUpperCase()} · 1080×1920</span>
+                    />
+
+                    {/* Top Accent Hairline */}
+                    <div className="absolute top-0 left-0 right-0 h-1" style={{ backgroundColor: effAccent }} />
+
+                    {/* Top Channel Bar (y~84..168) */}
+                    <div className="absolute top-5 left-4 right-4 flex items-center justify-between">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {effLogoUrl ? (
+                          <img
+                            src={effLogoUrl}
+                            alt={effBrandName}
+                            referrerPolicy="no-referrer"
+                            className="w-6 h-6 rounded bg-white/95 object-contain p-0.5 shrink-0"
+                          />
+                        ) : (
+                          <div className="w-1 h-5 rounded" style={{ backgroundColor: effAccent }} />
+                        )}
+                        <span className="text-[11px] font-bold truncate" style={{ color: effText }}>
+                          {effBrandName}
+                        </span>
                       </div>
-                      {activeScene ? (
-                        <div className="space-y-3">
-                          <div className="space-y-1.5">
+                      {effHandle && (
+                        <span className="text-[8px] font-mono shrink-0" style={{ color: effMuted }}>
+                          {effHandle}
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Sliding Category Badge + Date (y~196..258) */}
+                    <div className="absolute top-12 left-4 right-4 flex items-center gap-2">
+                      <span
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[8px] font-bold uppercase tracking-wide"
+                        style={{ backgroundColor: effAccent, color: activeTemplate.badge_text_color }}
+                      >
+                        <span
+                          className="w-1.5 h-1.5 rounded-full"
+                          style={{ backgroundColor: activeTemplate.badge_text_color }}
+                        />
+                        {activeTemplate.default_badge}
+                      </span>
+                      <span className="text-[8px]" style={{ color: effMuted }}>
+                        {new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}
+                      </span>
+                    </div>
+
+                    {/* Headline & Supporting Zone (strictly above subtitle safe band!) */}
+                    {activeScene && (
+                      <div className="absolute left-4 right-4" style={{ top: '36%', maxHeight: '28%' }}>
+                        <div className="flex items-stretch gap-2">
+                          <div className="w-1 rounded shrink-0" style={{ backgroundColor: effAccent }} />
+                          <div className="min-w-0 space-y-1">
                             <p
-                              className="text-[10px] font-semibold uppercase tracking-wide"
-                              style={{ color: brandKit.accentColor || '#60A5FA' }}
+                              className="font-display font-bold leading-tight line-clamp-3"
+                              style={{
+                                color: effText,
+                                fontSize: `${Math.round(effHeadlinePx * 0.25)}px`,
+                                textShadow: '0 1px 6px rgba(0,0,0,0.65)',
+                              }}
                             >
-                              {activeScene.onScreenText}
+                              {activeScene.headline}
                             </p>
-                            <p className="font-display font-bold text-base leading-snug">{activeScene.headline}</p>
-                          </div>
-                          <div className="rounded bg-black/75 border border-white/10 p-2.5 text-[11px] leading-relaxed">
-                            {activeScene.narrationText}
-                          </div>
-                          <div className="flex items-center justify-between text-[10px] text-slate-300 border-t border-white/15 pt-2">
-                            <span>Source: {activeScene.sourceCredit}</span>
-                            <span className="font-mono tabular-nums">{activeScene.durationSeconds}s</span>
+                            {activeScene.onScreenText && activeScene.onScreenText !== activeScene.headline && (
+                              <p
+                                className="leading-snug line-clamp-2"
+                                style={{ color: effMuted, fontSize: `${Math.round((design.supporting_font_size ?? activeTemplate.supporting_font_size) * 0.26)}px` }}
+                              >
+                                {activeScene.onScreenText}
+                              </p>
+                            )}
                           </div>
                         </div>
-                      ) : (
-                        <p className="text-xs text-slate-300">No scenes configured.</p>
-                      )}
+                      </div>
+                    )}
+
+                    {/* Dedicated Lower-Middle Subtitle Safe Zone (ASS BorderStyle=3 style!) */}
+                    {sampleSubWords.length > 0 && (
+                      <div
+                        className="absolute left-4 right-7 flex justify-center pointer-events-none"
+                        style={{ bottom: subtitleBottomPx }}
+                      >
+                        <div
+                          className="rounded px-2.5 py-1 text-center font-bold leading-snug"
+                          style={{
+                            backgroundColor: `${activeTemplate.subtitle_bg_color}D4`,
+                            fontSize: `${Math.round(effSubPx * 0.23)}px`,
+                            color: '#FFFFFF',
+                          }}
+                        >
+                          {sampleSubWords.map((w, i) => (
+                            <span
+                              key={`${w}-${i}`}
+                              style={effHighlight && i === 1 ? { color: effAccent } : undefined}
+                            >
+                              {w}{i < sampleSubWords.length - 1 ? ' ' : ''}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Lower-Third Source Attribution (y~1600..1686) */}
+                    <div
+                      className="absolute bottom-11 left-4 right-7 rounded border px-2 py-1.5 flex items-center justify-between text-[8px]"
+                      style={{
+                        backgroundColor: `${effPrimary}D9`,
+                        borderColor: `${effAccent}70`,
+                        borderLeftWidth: '3px',
+                        borderLeftColor: effAccent,
+                      }}
+                    >
+                      <span className="truncate pr-2" style={{ color: effMuted }}>
+                        SOURCE: {activeScene?.sourceCredit || 'Verified Source'}
+                      </span>
+                      <span className="font-mono font-bold shrink-0" style={{ color: effAccent }}>
+                        {String(activeSceneIndex + 1).padStart(2, '0')} / {String(Math.max(1, scenes.length)).padStart(2, '0')}
+                      </span>
+                    </div>
+
+                    {/* Animated Progress Bar Track (y~1712..1720) */}
+                    <div className="absolute bottom-7 left-4 right-4 h-1 rounded-full bg-white/25 overflow-hidden">
+                      <div
+                        className="h-full transition-all duration-500"
+                        style={{ width: `${previewProgressPct}%`, backgroundColor: effAccent }}
+                      />
                     </div>
                   </>
                 )}
@@ -784,20 +1200,18 @@ export function VideoStudioPage() {
               <div className="w-full flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
                 <button
                   onClick={() => {
+                    setPreviewMode('scene');
                     setIsPlayingPreview((p) => !p);
-                    if (!isPlayingPreview) {
-                      toast.message('Previewing scene overlay (real MP4 audio/video comes from worker).');
-                    }
                   }}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#1F2A40] hover:bg-slate-100 dark:hover:bg-[#151E30]"
                 >
                   {isPlayingPreview ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                  <span>{isPlayingPreview ? 'Pause overlay' : 'Preview overlay'}</span>
+                  <span>{isPlayingPreview ? 'Stop cycle' : 'Preview scenes'}</span>
                 </button>
                 <span className="font-mono tabular-nums">
                   {project.actualDurationSeconds
                     ? `Actual: ${project.actualDurationSeconds.toFixed(1)}s`
-                    : `Est: ${totalSeconds.toFixed(1)}s`}
+                    : `Est: ${(totalSeconds + (design.include_closing_card !== false ? 2.8 : 0)).toFixed(1)}s`}
                 </span>
               </div>
 
@@ -819,211 +1233,535 @@ export function VideoStudioPage() {
                       className="inline-flex items-center gap-1 px-3 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] text-xs hover:bg-slate-100 dark:hover:bg-[#151E30]"
                     >
                       <ExternalLink className="w-3.5 h-3.5" />
-                      <span>Media Library</span>
+                      <span>Library</span>
                     </Link>
                   </div>
                   {Boolean(ffprobe.width && ffprobe.height) && (
                     <p className="text-[11px] font-mono text-slate-500 text-center">
-                      FFprobe: {String(ffprobe.width)}×{String(ffprobe.height)} · {String(ffprobe.video_codec || 'h264')}/{String(ffprobe.audio_codec || 'aac')} · {Number(ffprobe.duration || 0).toFixed(1)}s
+                      {String(ffprobe.width)}×{String(ffprobe.height)} · {String(ffprobe.fps || 30)}fps · {String(ffprobe.video_codec || 'h264')}/{String(ffprobe.audio_codec || 'aac')} · {Number(ffprobe.duration || 0).toFixed(1)}s
                     </p>
                   )}
                 </div>
               )}
-
-              <p className="w-full text-[11px] text-slate-500 border-t border-slate-200 dark:border-[#1F2A40] pt-3">
-                Brand Kit: <strong>{brandKit.brandName}</strong> ({brandKit.instagramUsername || '@handle'}) · Dry-run saves draft only, never auto-publishes.
-              </p>
             </div>
 
-            {/* Script, Language, Voice, Scenes & Subtitles */}
-            <div className="lg:col-span-8 space-y-5">
-              {/* Language, Voice & Narration Script */}
-              <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-5 space-y-4">
-                <div className="grid sm:grid-cols-3 gap-4">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-500 mb-1.5">Language</label>
-                    <select
-                      value={language}
-                      onChange={(e) => {
-                        const nextLang = e.target.value as LanguageCode;
-                        setLanguage(nextLang);
-                        const match = voices.find((v) => v.language === nextLang);
-                        if (match) setSelectedVoiceId(match.id);
-                      }}
-                      className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs"
-                    >
-                      <option value="en">English (EN)</option>
-                      <option value="ta">Tamil (TA)</option>
-                      <option value="hi">Hindi (HI)</option>
-                    </select>
-                  </div>
-
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs font-medium text-slate-500 mb-1.5">AI Voice (Edge TTS / configured provider)</label>
-                    <select
-                      value={selectedVoiceId}
-                      onChange={(e) => setSelectedVoiceId(e.target.value)}
-                      className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs"
-                    >
-                      {sortedVoices.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          [{v.language.toUpperCase()}] {v.name} ({v.voice_id})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label className="text-xs font-medium text-slate-500">Full narration script</label>
-                    <button
-                      disabled={isDemoMode || busy !== null}
-                      onClick={() => void handleSaveProjectSettings()}
-                      className="inline-flex items-center gap-1 text-xs font-medium text-[#3B82F6] hover:underline disabled:opacity-45"
-                    >
-                      <Save className="w-3.5 h-3.5" />
-                      <span>{busy === 'project' ? 'Saving…' : 'Save language, voice & script'}</span>
-                    </button>
-                  </div>
-                  <textarea
-                    rows={3}
-                    value={narrationScript}
-                    onChange={(e) => setNarrationScript(e.target.value)}
-                    placeholder="Narration text spoken in the vertical Reel..."
-                    className="w-full rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs leading-relaxed"
-                  />
-                </div>
+            {/* Right Workspace Tabs: Design / Script & Scenes / Audio & Subtitles */}
+            <div className="lg:col-span-8 space-y-4">
+              <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-[#0F1624] border border-slate-200 dark:border-[#1F2A40] text-xs">
+                <button
+                  onClick={() => setActiveTab('design')}
+                  className={`flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-lg ${activeTab === 'design' ? 'bg-white dark:bg-[#151E30] font-semibold shadow-sm' : 'text-slate-500'}`}
+                >
+                  <Palette className="w-3.5 h-3.5" />
+                  <span>Templates & Design</span>
+                </button>
+                <button
+                  onClick={() => setActiveTab('script')}
+                  className={`flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-lg ${activeTab === 'script' ? 'bg-white dark:bg-[#151E30] font-semibold shadow-sm' : 'text-slate-500'}`}
+                >
+                  <Sliders className="w-3.5 h-3.5" />
+                  <span>Script & Scenes ({scenes.length})</span>
+                </button>
+                <button
+                  onClick={() => setActiveTab('audio')}
+                  className={`flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-lg ${activeTab === 'audio' ? 'bg-white dark:bg-[#151E30] font-semibold shadow-sm' : 'text-slate-500'}`}
+                >
+                  <Music className="w-3.5 h-3.5" />
+                  <span>Audio & Subtitles</span>
+                </button>
               </div>
 
-              {/* Editable Scenes */}
-              <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] overflow-hidden">
-                <div className="px-5 py-3 border-b border-slate-200 dark:border-[#1F2A40] flex items-center justify-between">
-                  <h2 className="text-xs font-semibold">Editable Scenes ({scenes.length})</h2>
-                  {!isDemoMode && (
-                    <button
-                      disabled={busy !== null}
-                      onClick={() => void handleAddScene()}
-                      className="inline-flex items-center gap-1 text-xs text-[#3B82F6] hover:underline disabled:opacity-45"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>Add scene</span>
-                    </button>
-                  )}
-                </div>
+              {activeTab === 'design' && (
+                <div className="space-y-4">
+                  {/* 6 Broadcast Video Templates */}
+                  <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-5 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-xs font-semibold">Broadcast Video Templates</h2>
+                      <span className="text-[11px] text-slate-500">Applied directly to rendered MP4</span>
+                    </div>
+                    <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                      {templates.map((tpl) => {
+                        const active = templateId === tpl.id;
+                        return (
+                          <button
+                            key={tpl.id}
+                            onClick={() => handleApplyTemplate(tpl)}
+                            className={`text-left rounded-lg border p-3 transition-all ${
+                              active
+                                ? 'border-[#3B82F6] ring-2 ring-[#3B82F6]/25 bg-[#3B82F6]/5'
+                                : 'border-slate-200 dark:border-[#1F2A40] hover:border-slate-400 dark:hover:border-slate-600'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5 mb-2">
+                              <span className="w-5 h-5 rounded border border-white/15" style={{ backgroundColor: tpl.primary_color }} />
+                              <span className="w-5 h-5 rounded border border-white/15" style={{ backgroundColor: tpl.accent_color }} />
+                              <span className="w-5 h-5 rounded border border-slate-300/30" style={{ backgroundColor: tpl.text_color }} />
+                            </div>
+                            <p className="text-xs font-semibold">{tpl.name}</p>
+                            <p className="text-[11px] text-slate-500 mt-0.5 line-clamp-2">{tpl.description}</p>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
 
-                <div className="divide-y divide-slate-200 dark:divide-[#1F2A40]">
-                  {scenes.map((scene, idx) => (
-                    <div
-                      key={scene.id}
-                      onClick={() => setActiveSceneIndex(idx)}
-                      className={`p-5 space-y-2.5 cursor-pointer transition-colors ${
-                        idx === activeSceneIndex ? 'bg-[#3B82F6]/5' : 'hover:bg-slate-50 dark:hover:bg-[#151E30]/50'
-                      }`}
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-3">
-                        <span className="text-xs font-semibold">Scene {scene.order}</span>
-                        <div className="flex items-center gap-2 text-[11px]">
-                          <label className="text-slate-500">Duration (s)</label>
-                          <input
-                            type="number"
-                            min={2}
-                            max={60}
-                            step={0.5}
-                            value={scene.durationSeconds}
-                            onClick={(e) => e.stopPropagation()}
-                            onChange={(e) =>
-                              updateLocalScene(scene.id, { durationSeconds: Number(e.target.value) || 5 })
-                            }
-                            className="w-16 rounded border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-2 py-1 text-xs font-mono"
-                          />
-                          {!isDemoMode && (
-                            <>
-                              <button
-                                disabled={busy !== null}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleSaveScene(scene);
-                                }}
-                                className="inline-flex items-center gap-1 text-[#3B82F6] hover:underline disabled:opacity-45"
-                              >
-                                <Save className="w-3 h-3" />
-                                <span>Save</span>
-                              </button>
-                              <button
-                                disabled={busy !== null || scenes.length <= 1}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleDeleteScene(scene.id);
-                                }}
-                                className="inline-flex items-center gap-1 text-red-500 hover:underline disabled:opacity-35"
-                              >
-                                <Trash2 className="w-3 h-3" />
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="grid sm:grid-cols-2 gap-2.5">
-                        <input
-                          value={scene.headline}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={(e) => updateLocalScene(scene.id, { headline: e.target.value })}
-                          placeholder="Scene headline"
-                          className="rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-1.5 text-xs font-medium"
-                        />
-                        <input
-                          value={scene.sourceCredit}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={(e) => updateLocalScene(scene.id, { sourceCredit: e.target.value })}
-                          placeholder="Source credit"
-                          className="rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-1.5 text-xs"
-                        />
-                      </div>
-
+                  {/* Brand, Colors & Typography */}
+                  <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-5 grid sm:grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-500 mb-1">Channel brand name</label>
                       <input
-                        value={scene.onScreenText}
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={(e) => updateLocalScene(scene.id, { onScreenText: e.target.value })}
-                        placeholder="On-screen caption / kicker text"
-                        className="w-full rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-1.5 text-xs"
-                      />
-
-                      <textarea
-                        rows={2}
-                        value={scene.narrationText}
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={(e) => updateLocalScene(scene.id, { narrationText: e.target.value })}
-                        placeholder="Spoken narration for this scene"
-                        className="w-full rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs leading-relaxed"
+                        value={design.brand_name ?? brandKit.brandName ?? ''}
+                        onChange={(e) => updateDesign({ brand_name: e.target.value })}
+                        placeholder="NewsPilot AI"
+                        className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs"
                       />
                     </div>
-                  ))}
-                </div>
-              </div>
-
-              {/* Synchronized Subtitles Preview */}
-              <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-5 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 text-xs font-semibold">
-                    <Subtitles className="w-4 h-4 text-[#3B82F6]" />
-                    <span>Synchronized SRT Subtitles</span>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-500 mb-1">Instagram handle</label>
+                      <input
+                        value={design.instagram_handle ?? brandKit.instagramUsername ?? ''}
+                        onChange={(e) => updateDesign({ instagram_handle: e.target.value })}
+                        placeholder="@newspilot"
+                        className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-medium text-slate-500 mb-1">Brand logo HTTPS URL (optional)</label>
+                      <input
+                        value={design.brand_logo_url ?? brandKit.logoUrl ?? ''}
+                        onChange={(e) => updateDesign({ brand_logo_url: e.target.value })}
+                        placeholder="https://res.cloudinary.com/.../logo.png"
+                        className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs font-mono"
+                      />
+                    </div>
+                    <div className="sm:col-span-2 grid grid-cols-3 gap-3">
+                      <label className="space-y-1 text-[11px] text-slate-500">
+                        <span>Primary</span>
+                        <input
+                          type="color"
+                          value={effPrimary}
+                          onChange={(e) => updateDesign({ primary_color: e.target.value })}
+                          className="w-full h-9 rounded border border-slate-300 dark:border-[#1F2A40] bg-transparent cursor-pointer"
+                        />
+                      </label>
+                      <label className="space-y-1 text-[11px] text-slate-500">
+                        <span>Secondary</span>
+                        <input
+                          type="color"
+                          value={effSecondary}
+                          onChange={(e) => updateDesign({ secondary_color: e.target.value })}
+                          className="w-full h-9 rounded border border-slate-300 dark:border-[#1F2A40] bg-transparent cursor-pointer"
+                        />
+                      </label>
+                      <label className="space-y-1 text-[11px] text-slate-500">
+                        <span>Accent</span>
+                        <input
+                          type="color"
+                          value={effAccent}
+                          onChange={(e) => updateDesign({ accent_color: e.target.value })}
+                          className="w-full h-9 rounded border border-slate-300 dark:border-[#1F2A40] bg-transparent cursor-pointer"
+                        />
+                      </label>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                        Headline font size ({effHeadlinePx}px)
+                      </label>
+                      <input
+                        type="range"
+                        min={52}
+                        max={76}
+                        value={effHeadlinePx}
+                        onChange={(e) => updateDesign({ headline_font_size: Number(e.target.value) })}
+                        className="w-full"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                        Supporting text size ({design.supporting_font_size ?? activeTemplate.supporting_font_size}px)
+                      </label>
+                      <input
+                        type="range"
+                        min={30}
+                        max={44}
+                        value={design.supporting_font_size ?? activeTemplate.supporting_font_size}
+                        onChange={(e) => updateDesign({ supporting_font_size: Number(e.target.value) })}
+                        className="w-full"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-500 mb-1">Scene transition style</label>
+                      <select
+                        value={design.transition_style || 'crossfade'}
+                        onChange={(e) =>
+                          updateDesign({ transition_style: e.target.value as VideoDesignSettings['transition_style'] })
+                        }
+                        className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs"
+                      >
+                        <option value="crossfade">Smooth Crossfade</option>
+                        <option value="slide">Broadcast Slide Left</option>
+                        <option value="fade">Fade to Dark</option>
+                        <option value="cut">Clean Cut</option>
+                      </select>
+                    </div>
+                    <div className="flex items-end">
+                      <label className="inline-flex items-center gap-2 text-xs pb-2">
+                        <input
+                          type="checkbox"
+                          checked={design.include_closing_card ?? true}
+                          onChange={(e) => updateDesign({ include_closing_card: e.target.checked })}
+                          className="rounded border-slate-300"
+                        />
+                        <span>Include branded closing card (2.8s)</span>
+                      </label>
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-medium text-slate-500 mb-1">Closing card message</label>
+                      <input
+                        value={design.closing_cta_text ?? DEFAULT_CLOSING_CTA[language]}
+                        onChange={(e) => updateDesign({ closing_cta_text: e.target.value })}
+                        placeholder="Follow for daily news updates"
+                        className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs"
+                      />
+                    </div>
                   </div>
-                  {!isDemoMode && (
-                    <button
-                      disabled={busy !== null}
-                      onClick={() => void handleGenerateDraftSubtitles()}
-                      className="text-xs text-[#3B82F6] hover:underline disabled:opacity-45"
-                    >
-                      {busy === 'subtitles' ? 'Generating…' : 'Refresh draft SRT'}
-                    </button>
-                  )}
+
+                  {/* Background Image Picker (Real article photos!) */}
+                  <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-5 space-y-3">
+                    <div className="flex items-center gap-2 text-xs font-semibold">
+                      <ImageIcon className="w-4 h-4 text-[#3B82F6]" />
+                      <span>Background News Imagery</span>
+                    </div>
+                    {availableImages.length > 0 && (
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                        {availableImages.map((img) => {
+                          const selectedBg = design.background_image_url === img.url;
+                          return (
+                            <button
+                              key={img.url}
+                              onClick={() => updateDesign({ background_image_url: selectedBg ? '' : img.url })}
+                              className={`relative rounded-lg overflow-hidden border h-20 ${selectedBg ? 'border-[#3B82F6] ring-2 ring-[#3B82F6]/30' : 'border-slate-200 dark:border-[#1F2A40]'}`}
+                            >
+                              <img
+                                src={img.url}
+                                alt={img.title}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                              />
+                              <span className="absolute bottom-0 inset-x-0 bg-black/70 text-white text-[9px] px-1.5 py-0.5 truncate">
+                                {img.publisher}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                    <input
+                      value={design.background_image_url || ''}
+                      onChange={(e) => updateDesign({ background_image_url: e.target.value })}
+                      placeholder="Optional default licensed HTTPS image URL (leave blank to use article images or template motion backdrop)"
+                      className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs font-mono"
+                    />
+                  </div>
                 </div>
-                <pre className="max-h-44 overflow-auto rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-slate-50 dark:bg-[#090D16] p-3 text-[11px] font-mono leading-relaxed whitespace-pre-wrap text-slate-600 dark:text-slate-300">
-                  {project.subtitlesSrt || 'No SRT subtitles yet. Click "Refresh draft SRT" for a pacing preview; exact timestamps are generated during narration synthesis by workers/video_worker.py.'}
-                </pre>
-              </div>
+              )}
+
+              {activeTab === 'script' && (
+                <div className="space-y-4">
+                  <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-5 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-semibold">Full narration script</label>
+                      <button
+                        disabled={isDemoMode || busy !== null}
+                        onClick={() => void handleSaveProjectSettings()}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-[#3B82F6] hover:underline disabled:opacity-45"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        <span>{busy === 'project' ? 'Saving…' : 'Save script'}</span>
+                      </button>
+                    </div>
+                    <textarea
+                      rows={4}
+                      value={narrationScript}
+                      onChange={(e) => setNarrationScript(e.target.value)}
+                      placeholder="Narration text spoken in the vertical Reel..."
+                      className="w-full rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs leading-relaxed"
+                    />
+                  </div>
+
+                  {/* Editable Scenes */}
+                  <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] overflow-hidden">
+                    <div className="px-5 py-3 border-b border-slate-200 dark:border-[#1F2A40] flex items-center justify-between">
+                      <h2 className="text-xs font-semibold">Editable Scenes ({scenes.length})</h2>
+                      {!isDemoMode && (
+                        <button
+                          disabled={busy !== null}
+                          onClick={() => void handleAddScene()}
+                          className="inline-flex items-center gap-1 text-xs text-[#3B82F6] hover:underline disabled:opacity-45"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>Add scene</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="divide-y divide-slate-200 dark:divide-[#1F2A40]">
+                      {scenes.map((scene, idx) => (
+                        <div
+                          key={scene.id}
+                          onClick={() => {
+                            setActiveSceneIndex(idx);
+                            setPreviewMode('scene');
+                          }}
+                          className={`p-5 space-y-2.5 cursor-pointer transition-colors ${
+                            idx === activeSceneIndex ? 'bg-[#3B82F6]/5' : 'hover:bg-slate-50 dark:hover:bg-[#151E30]/50'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <span className="text-xs font-semibold">
+                              Scene {scene.order} {idx === 0 ? '· Opening Hook' : ''}
+                            </span>
+                            <div className="flex items-center gap-2 text-[11px]">
+                              <label className="text-slate-500">Duration (s)</label>
+                              <input
+                                type="number"
+                                min={2}
+                                max={60}
+                                step={0.5}
+                                value={scene.durationSeconds}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) =>
+                                  updateLocalScene(scene.id, { durationSeconds: Number(e.target.value) || 5 })
+                                }
+                                className="w-16 rounded border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-2 py-1 text-xs font-mono"
+                              />
+                              {!isDemoMode && (
+                                <>
+                                  <button
+                                    disabled={busy !== null}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleSaveScene(scene);
+                                    }}
+                                    className="inline-flex items-center gap-1 text-[#3B82F6] hover:underline disabled:opacity-45"
+                                  >
+                                    <Save className="w-3 h-3" />
+                                    <span>Save</span>
+                                  </button>
+                                  <button
+                                    disabled={busy !== null || scenes.length <= 1}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleDeleteScene(scene.id);
+                                    }}
+                                    className="inline-flex items-center gap-1 text-red-500 hover:underline disabled:opacity-35"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="grid sm:grid-cols-2 gap-2.5">
+                            <input
+                              value={scene.headline}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) => updateLocalScene(scene.id, { headline: e.target.value })}
+                              placeholder="Scene headline"
+                              className="rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-1.5 text-xs font-medium"
+                            />
+                            <input
+                              value={scene.sourceCredit}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) => updateLocalScene(scene.id, { sourceCredit: e.target.value })}
+                              placeholder="Source credit"
+                              className="rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-1.5 text-xs"
+                            />
+                          </div>
+
+                          <input
+                            value={scene.onScreenText}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => updateLocalScene(scene.id, { onScreenText: e.target.value })}
+                            placeholder="Supporting on-screen text (kept separate from subtitles)"
+                            className="w-full rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-1.5 text-xs"
+                          />
+
+                          <textarea
+                            rows={2}
+                            value={scene.narrationText}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => updateLocalScene(scene.id, { narrationText: e.target.value })}
+                            placeholder="Spoken narration for this scene"
+                            className="w-full rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs leading-relaxed"
+                          />
+
+                          <input
+                            value={design.scene_image_overrides?.[scene.id] || ''}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) =>
+                              updateDesign({
+                                scene_image_overrides: {
+                                  ...(design.scene_image_overrides || {}),
+                                  [scene.id]: e.target.value,
+                                },
+                              })
+                            }
+                            placeholder="Optional scene image HTTPS URL override (defaults to article photo)"
+                            className="w-full rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-1.5 text-[11px] font-mono"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {activeTab === 'audio' && (
+                <div className="space-y-4">
+                  {/* Language, Voice & Audio Mastering Controls */}
+                  <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-5 grid sm:grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-500 mb-1.5">Language</label>
+                      <select
+                        value={language}
+                        onChange={(e) => {
+                          const nextLang = e.target.value as LanguageCode;
+                          setLanguage(nextLang);
+                          const match = voices.find((v) => v.language === nextLang);
+                          if (match) setSelectedVoiceId(match.id);
+                        }}
+                        className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs"
+                      >
+                        <option value="en">English (EN — Noto Sans)</option>
+                        <option value="ta">Tamil (TA — Noto Sans Tamil)</option>
+                        <option value="hi">Hindi (HI — Noto Sans Devanagari)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-500 mb-1.5">AI Voice</label>
+                      <select
+                        value={selectedVoiceId}
+                        onChange={(e) => setSelectedVoiceId(e.target.value)}
+                        className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs"
+                      >
+                        {sortedVoices.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            [{v.language.toUpperCase()}] {v.name} ({v.voice_id})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                        Narration speed ({(design.narration_speed ?? 1.0).toFixed(2)}×)
+                      </label>
+                      <input
+                        type="range"
+                        min={0.8}
+                        max={1.25}
+                        step={0.05}
+                        value={design.narration_speed ?? 1.0}
+                        onChange={(e) => updateDesign({ narration_speed: Number(e.target.value) })}
+                        className="w-full"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                        Background music volume ({Math.round((design.background_music_volume ?? 0.09) * 100)}%)
+                      </label>
+                      <input
+                        type="range"
+                        min={0}
+                        max={0.3}
+                        step={0.01}
+                        value={design.background_music_volume ?? 0.09}
+                        onChange={(e) => updateDesign({ background_music_volume: Number(e.target.value) })}
+                        className="w-full"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                        Optional licensed background music HTTPS URL (MP3 / WAV / AAC)
+                      </label>
+                      <input
+                        value={design.background_music_url || ''}
+                        onChange={(e) => updateDesign({ background_music_url: e.target.value })}
+                        placeholder="https://example.com/licensed-news-bed.mp3"
+                        className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs font-mono"
+                      />
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        Narration is loudness-normalized (-16 LUFS) with fade-in/out and peak limiter; BGM stays softly mixed underneath.
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Subtitle Styling & Safe Area */}
+                  <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-5 space-y-4">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2 text-xs font-semibold">
+                        <Subtitles className="w-4 h-4 text-[#3B82F6]" />
+                        <span>Safe-Area ASS Subtitles (Max 2 lines)</span>
+                      </div>
+                      {!isDemoMode && (
+                        <button
+                          disabled={busy !== null}
+                          onClick={() => void handleGenerateDraftSubtitles()}
+                          className="text-xs text-[#3B82F6] hover:underline disabled:opacity-45"
+                        >
+                          {busy === 'subtitles' ? 'Generating…' : 'Refresh draft SRT'}
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="grid sm:grid-cols-3 gap-4">
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                          Subtitle font size ({effSubPx}px)
+                        </label>
+                        <input
+                          type="range"
+                          min={38}
+                          max={54}
+                          value={effSubPx}
+                          onChange={(e) => updateDesign({ subtitle_font_size: Number(e.target.value) })}
+                          className="w-full"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-500 mb-1">Safe-area position</label>
+                        <select
+                          value={effSubPos}
+                          onChange={(e) =>
+                            updateDesign({ subtitle_position: e.target.value as VideoDesignSettings['subtitle_position'] })
+                          }
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs"
+                        >
+                          <option value="upper_safe">Upper safe zone</option>
+                          <option value="middle_safe">Lower-middle safe zone (recommended)</option>
+                          <option value="lower_safe">Lower safe zone (above attribution)</option>
+                        </select>
+                      </div>
+                      <div className="flex items-end">
+                        <label className="inline-flex items-center gap-2 text-xs pb-2">
+                          <input
+                            type="checkbox"
+                            checked={effHighlight}
+                            onChange={(e) => updateDesign({ subtitle_highlight_enabled: e.target.checked })}
+                            className="rounded border-slate-300"
+                          />
+                          <span>Highlight active word in accent color</span>
+                        </label>
+                      </div>
+                    </div>
+
+                    <pre className="max-h-44 overflow-auto rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-slate-50 dark:bg-[#090D16] p-3 text-[11px] font-mono leading-relaxed whitespace-pre-wrap text-slate-600 dark:text-slate-300">
+                      {project.subtitlesSrt || 'No SRT subtitles yet. Click "Refresh draft SRT" for a pacing preview; exact WordBoundary ASS subtitles are burned in during rendering by workers/video_worker.py.'}
+                    </pre>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </>

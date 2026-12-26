@@ -298,10 +298,20 @@ class WorkerJobContextView(APIView):
         if vp_obj:
             vp = vp_obj
             default_category = articles[0].category if articles else "Daily Recap"
+            ds = vp.design_settings if isinstance(vp.design_settings, dict) else {}
+            scene_overrides = ds.get("scene_image_overrides") if isinstance(ds.get("scene_image_overrides"), dict) else {}
+            default_bg_url = str(ds.get("background_image_url") or "").strip()
+            article_visuals = [
+                (a.image_url, a.image_license or a.publisher_name)
+                for a in articles
+                if a.image_url
+            ]
             video_project_data = {
                 "id": str(vp.id),
                 "title": vp.title,
                 "language": vp.language,
+                "template_id": vp.template_id or "modern_news",
+                "design_settings": ds,
                 "opening_hook": vp.opening_hook,
                 "narration_script": vp.narration_script,
                 "target_duration_seconds": vp.target_duration_seconds,
@@ -310,21 +320,36 @@ class WorkerJobContextView(APIView):
                 "bitrate": vp.bitrate,
                 "source_article_ids": [str(a.id) for a in articles],
             }
-            scenes_data = [
-                {
-                    "order_index": sc.order_index,
-                    "headline": sc.headline,
-                    "on_screen_text": sc.on_screen_text,
-                    "narration_text": sc.narration_text,
-                    "visual_instruction": sc.visual_instruction,
-                    "source_credit": sc.source_credit,
-                    "duration_seconds": sc.duration_seconds,
-                    "transition": sc.transition,
-                    "category": default_category,
-                    "image_url": sc.media_asset.url if sc.media_asset else "",
-                }
-                for sc in vp.scenes.select_related("media_asset").all().order_by("order_index")
-            ]
+            scenes_data = []
+            for idx, sc in enumerate(vp.scenes.select_related("media_asset").all().order_by("order_index")):
+                sc_id = str(sc.id)
+                sc_img = (
+                    str(scene_overrides.get(sc_id) or "").strip()
+                    or (sc.media_asset.url if sc.media_asset else "")
+                    or (article_visuals[idx % len(article_visuals)][0] if article_visuals else "")
+                    or default_bg_url
+                )
+                sc_lic = (
+                    (sc.media_asset.license_name or sc.media_asset.attribution_text)
+                    if sc.media_asset
+                    else (article_visuals[idx % len(article_visuals)][1] if article_visuals else "")
+                )
+                scenes_data.append(
+                    {
+                        "id": sc_id,
+                        "order_index": sc.order_index,
+                        "headline": sc.headline,
+                        "on_screen_text": sc.on_screen_text,
+                        "narration_text": sc.narration_text,
+                        "visual_instruction": sc.visual_instruction,
+                        "source_credit": sc.source_credit,
+                        "duration_seconds": sc.duration_seconds,
+                        "transition": sc.transition,
+                        "category": default_category,
+                        "image_url": sc_img,
+                        "image_license": sc_lic or "",
+                    }
+                )
             if vp.voice_config:
                 vc = vp.voice_config
                 voice_data = {

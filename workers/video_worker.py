@@ -1,18 +1,24 @@
 """
-Vertical 9:16 (1080x1920) H.264/AAC news video rendering worker executed by GitHub Actions.
+Premium Broadcast Vertical 9:16 (1080x1920) H.264/AAC news Reel rendering worker.
 Complete pipeline:
   1. Verify FFmpeg & FFprobe availability
-  2. Claim queued render_video job and fetch workspace/brand/content/voice context
-  3. Generate or load structured scene-by-scene narration script (Gemini if needed)
-  4. Securely download licensed scene assets, brand logo, and optional background music
-  5. Synthesize real voice-over narration via configurable TTS provider (EN/TA/HI)
-  6. Measure actual audio duration via FFprobe & generate synchronized SRT subtitles
-  7. Render animated 1080x1920 scenes with Pillow + FFmpeg (zoom/pan, transitions, watermark, credits)
-  8. Combine scenes, narration, optional licensed BGM (low volume), and export H.264/AAC MP4
-  9. Validate final MP4 with FFprobe (codec, 1080x1920, duration > 0, audio stream)
- 10. Upload to Cloudinary, verify public URL reachability, register MediaAsset,
-     create Reel draft, and schedule only when authorized and not in dry-run mode.
-Never returns fake success or placeholder media URLs.
+  2. Claim queued render_video job and fetch workspace/brand/template/design/content context
+  3. Resolve 1 of 6 broadcast templates + safe-area layout & user design overrides
+  4. Securely download licensed scene images, brand logo, and optional licensed BGM (SSRF-safe)
+  5. Synthesize multilingual narration (EN/TA/HI) via Edge TTS / configured provider
+  6. Measure real narration duration via FFprobe & generate pixel-exact ASS v4+ + SRT subtitles
+  7. Render layered broadcast scenes:
+       - Ken Burns zoom/pan background (real photo or branded motion backdrop)
+       - Animated sliding category badge
+       - Fading headline, supporting text & source attribution lower-third
+       - Scene transitions (crossfade / slide / fade / cut)
+       - Animated full-length progress bar
+       - Branded closing CTA card ("Follow for daily news updates")
+  8. Burn pixel-exact ASS subtitles using bundled Noto fonts inside lower-middle safe zone
+  9. Normalize narration loudness, mix quiet licensed BGM, apply fade-in/out & limiter
+ 10. Validate final MP4 with FFprobe (H.264, AAC, 1080x1920, 30 FPS, duration > 0)
+ 11. Upload to Cloudinary, verify public URL reachability, register MediaAsset,
+     create Reel draft (dry-run by default; never auto-publishes test videos).
 """
 from __future__ import annotations
 
@@ -26,7 +32,12 @@ from typing import Any
 
 import requests
 
-from renderer_utils import render_news_graphic
+from renderer_utils import (
+    render_closing_card_layers,
+    render_scene_background,
+    render_scene_badge_layer,
+    render_scene_overlay_layer,
+)
 from safe_media import (
     MAX_AUDIO_BYTES,
     MAX_IMAGE_BYTES,
@@ -34,14 +45,27 @@ from safe_media import (
     download_secure_asset,
     render_temp_workspace,
 )
-from tts_provider import TTSProviderError, build_srt_subtitles, get_tts_provider
+from tts_provider import (
+    TTSProviderError,
+    build_ass_subtitles,
+    build_srt_subtitles,
+    get_tts_provider,
+)
+from video_templates import (
+    CONTENT_WIDTH,
+    SAFE_MARGIN_LEFT,
+    TARGET_FPS,
+    TARGET_HEIGHT,
+    TARGET_WIDTH,
+    ZONE_PROGRESS_BAR,
+    hex_to_rgb,
+    resolve_effective_design,
+)
 from worker_client import WorkerClient
 
 IMAGE_FORMATS = {"png", "jpg", "webp"}
 AUDIO_FORMATS = {"mp3", "wav", "aac"}
-TARGET_WIDTH = 1080
-TARGET_HEIGHT = 1920
-TARGET_FPS = 30
+CLOSING_CARD_SECONDS = 2.8
 
 
 class VideoWorkerError(RuntimeError):
@@ -59,11 +83,11 @@ def _run_ffmpeg(args: list[str], label: str) -> None:
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args]
     res = subprocess.run(cmd, capture_output=True, text=True, shell=False)
     if res.returncode != 0:
-        raise VideoWorkerError(f"FFmpeg step '{label}' failed: {(res.stderr or res.stdout)[-600:]}")
+        raise VideoWorkerError(f"FFmpeg step '{label}' failed: {(res.stderr or res.stdout)[-800:]}")
 
 
 def validate_video_with_ffprobe(mp4_path: Path) -> dict[str, Any]:
-    """Validate codec, dimensions, fps, audio stream, and duration using FFprobe."""
+    """Validate codec, dimensions, fps, pixel format, audio stream, and duration using FFprobe."""
     if not mp4_path.exists() or mp4_path.stat().st_size == 0:
         raise VideoWorkerError(f"Rendered MP4 is missing or empty: {mp4_path}")
     cmd = [
@@ -78,13 +102,21 @@ def validate_video_with_ffprobe(mp4_path: Path) -> dict[str, Any]:
     report = json.loads(res.stdout)
     video_stream = next((s for s in report.get("streams", []) if s.get("codec_type") == "video"), {})
     audio_stream = next((s for s in report.get("streams", []) if s.get("codec_type") == "audio"), {})
+    r_fps = str(video_stream.get("r_frame_rate") or "0/1")
+    try:
+        num, den = r_fps.split("/")
+        fps_val = round(float(num) / max(1.0, float(den)), 2)
+    except Exception:
+        fps_val = 0.0
+
     info = {
         "video_codec": video_stream.get("codec_name"),
         "audio_codec": audio_stream.get("codec_name"),
         "pixel_format": video_stream.get("pix_fmt"),
         "width": int(video_stream.get("width") or 0),
         "height": int(video_stream.get("height") or 0),
-        "duration": float(report.get("format", {}).get("duration") or 0.0),
+        "fps": fps_val,
+        "duration": round(float(report.get("format", {}).get("duration") or 0.0), 2),
         "file_size_bytes": mp4_path.stat().st_size,
     }
     if info["video_codec"] != "h264":
@@ -92,7 +124,9 @@ def validate_video_with_ffprobe(mp4_path: Path) -> dict[str, Any]:
     if info["audio_codec"] != "aac":
         raise VideoWorkerError(f"Invalid audio codec '{info['audio_codec']}' (expected aac).")
     if info["width"] != TARGET_WIDTH or info["height"] != TARGET_HEIGHT:
-        raise VideoWorkerError(f"Invalid dimensions {info['width']}x{info['height']} (expected {TARGET_WIDTH}x{TARGET_HEIGHT}).")
+        raise VideoWorkerError(
+            f"Invalid dimensions {info['width']}x{info['height']} (expected {TARGET_WIDTH}x{TARGET_HEIGHT})."
+        )
     if info["duration"] <= 0.5:
         raise VideoWorkerError(f"Invalid duration {info['duration']}s.")
     return info
@@ -140,7 +174,6 @@ def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) 
     """Generate structured narration script and scene instructions using Google Gemini API."""
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        # Construct deterministic factual script strictly from verified headlines without fabricating facts
         scenes = []
         script_parts = []
         for idx, art in enumerate(articles[:10], start=1):
@@ -201,10 +234,21 @@ def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) 
     return full_script, scenes
 
 
+def _is_image_url_allowed(url: str) -> bool:
+    """Reject placeholder/watermarked stock preview URLs that shouldn't appear in news Reels."""
+    lower = (url or "").strip().lower()
+    if not lower.startswith("https://"):
+        return False
+    blocked_fragments = ("watermark", "shutterstock.com/preview", "gettyimages.com/detail", "1x1", "pixel.gif")
+    return not any(frag in lower for frag in blocked_fragments)
+
+
 def _try_download(url: str, cache_dir: Path, allowed: set[str], max_bytes: int) -> tuple[Path | None, str]:
     cleaned = (url or "").strip()
     if not cleaned:
         return None, ""
+    if allowed == IMAGE_FORMATS and not _is_image_url_allowed(cleaned):
+        return None, f"Skipped ineligible image URL {cleaned[:70]}"
     try:
         asset = download_secure_asset(cleaned, cache_dir=cache_dir, allowed_formats=allowed, max_bytes=max_bytes)
         return asset.path, ""
@@ -216,35 +260,91 @@ def _escape_ffmpeg_sub_path(path: Path) -> str:
     return str(path).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
 
 
-def _render_scene_clip(
-    png_path: Path,
+def _render_animated_scene_clip(
+    bg_png: Path,
+    overlay_png: Path,
     out_mp4: Path,
+    *,
     duration_sec: float,
     scene_idx: int,
+    badge_png: Path | None = None,
+    transition_style: str = "crossfade",
+    is_closing: bool = False,
 ) -> None:
-    """Animate a static 1080x1920 news plate into a smooth vertical clip with subtle zoom and fade."""
+    """
+    Compose a single broadcast scene clip (1080x1920 @ 30 FPS) with:
+      - Smooth Ken Burns zoom & gentle pan on background layer
+      - Sliding category badge entrance (cubic ease-out from left)
+      - Smooth fade-in headline/lower-third overlay
+      - Subtle scene exit fade when transition_style='fade'
+    """
     dur = max(2.2, float(duration_sec))
-    frames = max(30, int(round(dur * TARGET_FPS)))
-    fade_out_start = max(0.2, dur - 0.35)
-    # Alternate subtle zoom-in / zoom-out motion per scene
-    if scene_idx % 2 == 0:
-        zoom_expr = "min(zoom+0.0008,1.06)"
+    frames = max(60, int(round(dur * TARGET_FPS)))
+    fade_out_start = max(0.25, dur - 0.35)
+
+    # Alternate 4 subtle Ken Burns motion curves so consecutive scenes feel dynamic
+    mode = scene_idx % 4
+    if is_closing:
+        zoom_expr = "min(zoom+0.00035,1.03)"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = "ih/2-(ih/zoom/2)"
+    elif mode == 1:
+        zoom_expr = "min(zoom+0.00065,1.08)"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = "ih/2-(ih/zoom/2)"
+    elif mode == 2:
+        zoom_expr = "if(lte(zoom,1.0),1.08,max(1.001,zoom-0.00065))"
+        x_expr = "(iw-iw/zoom)*0.25+(iw-iw/zoom)*0.5*(on/" + str(frames) + ")"
+        y_expr = "ih/2-(ih/zoom/2)"
+    elif mode == 3:
+        zoom_expr = "min(zoom+0.00055,1.07)"
+        x_expr = "(iw-iw/zoom)*0.75-(iw-iw/zoom)*0.5*(on/" + str(frames) + ")"
+        y_expr = "ih/2-(ih/zoom/2)"
     else:
-        zoom_expr = "if(lte(zoom,1.0),1.06,max(1.001,zoom-0.0008))"
-    vf = (
-        f"scale={TARGET_WIDTH}:{TARGET_HEIGHT},"
-        f"zoompan=z='{zoom_expr}':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+        zoom_expr = "min(zoom+0.0005,1.06)"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = "(ih-ih/zoom)*0.40"
+
+    bg_chain = (
+        f"[0:v]scale={TARGET_WIDTH * 2}:{TARGET_HEIGHT * 2},"
+        f"zoompan=z='{zoom_expr}':d={frames}:x='{x_expr}':y='{y_expr}':"
         f"s={TARGET_WIDTH}x{TARGET_HEIGHT}:fps={TARGET_FPS},"
-        f"fade=t=in:st=0:d=0.35,fade=t=out:st={fade_out_start:.2f}:d=0.35,"
-        f"format=yuv420p"
+        f"format=rgba[bg]"
     )
+
+    inputs = ["-i", str(bg_png), "-loop", "1", "-t", f"{dur:.3f}", "-i", str(overlay_png)]
+    if badge_png and badge_png.exists():
+        inputs.extend(["-loop", "1", "-t", f"{dur:.3f}", "-i", str(badge_png)])
+        # Overlay fades in smoothly over 0.38s; badge slides in from left with ease-out cubic
+        ov_chain = f"[1:v]format=rgba,fade=t=in:st=0.05:d=0.38:alpha=1[ov]"
+        badge_chain = f"[2:v]format=rgba,fade=t=in:st=0:d=0.22:alpha=1[bdg]"
+        slide_x = "if(lt(t,0.42),-380+380*(1-pow(1-t/0.42,3)),0)"
+        compose = f"[bg][ov]overlay=0:0:shortest=1[tmp1];[tmp1][bdg]overlay=x='{slide_x}':y=0:shortest=1"
+    else:
+        ov_chain = f"[1:v]format=rgba,fade=t=in:st=0.05:d=0.42:alpha=1[ov]"
+        badge_chain = ""
+        compose = "[bg][ov]overlay=0:0:shortest=1"
+
+    tail_fx = ""
+    if transition_style == "fade":
+        tail_fx = f",fade=t=in:st=0:d=0.28,fade=t=out:st={fade_out_start:.2f}:d=0.35"
+    elif is_closing:
+        tail_fx = f",fade=t=out:st={max(0.4, dur - 0.5):.2f}:d=0.45"
+
+    filter_parts = [bg_chain, ov_chain]
+    if badge_chain:
+        filter_parts.append(badge_chain)
+    filter_parts.append(f"{compose}{tail_fx},format=yuv420p[vout]")
+
     _run_ffmpeg(
         [
-            "-i", str(png_path),
-            "-vf", vf,
-            "-frames:v", str(frames),
+            *inputs,
+            "-filter_complex", ";".join(filter_parts),
+            "-map", "[vout]",
+            "-t", f"{dur:.3f}",
             "-c:v", "libx264",
             "-preset", "veryfast",
+            "-crf", "20",
             "-pix_fmt", "yuv420p",
             "-r", str(TARGET_FPS),
             "-an",
@@ -252,6 +352,168 @@ def _render_scene_clip(
         ],
         f"scene_clip_{scene_idx}",
     )
+
+
+def _join_scene_clips(
+    clip_paths: list[Path],
+    durations: list[float],
+    out_mp4: Path,
+    transition_style: str,
+) -> float:
+    """
+    Combine animated scene clips using smooth FFmpeg xfade transitions when supported
+    (crossfade / slide), or clean concat for fade / cut. Returns final video duration.
+    """
+    if len(clip_paths) == 1:
+        shutil.copy2(clip_paths[0], out_mp4)
+        return durations[0]
+
+    use_xfade = transition_style in ("crossfade", "slide")
+    if not use_xfade:
+        concat_list = out_mp4.parent / "concat.txt"
+        concat_list.write_text("\n".join(f"file '{p.as_posix()}'" for p in clip_paths) + "\n", encoding="utf-8")
+        _run_ffmpeg(
+            ["-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", str(out_mp4)],
+            "concat_scenes",
+        )
+        return sum(durations)
+
+    xfade_dur = 0.45
+    xfade_name = "slideleft" if transition_style == "slide" else "fade"
+    inputs: list[str] = []
+    for p in clip_paths:
+        inputs.extend(["-i", str(p)])
+
+    filter_parts: list[str] = []
+    prev_label = "[0:v]"
+    running_end = durations[0]
+    for i in range(1, len(clip_paths)):
+        # Ensure offset stays strictly positive and safe for shorter scenes
+        safe_d = min(xfade_dur, max(0.15, min(durations[i - 1], durations[i]) * 0.25))
+        offset = max(0.2, running_end - safe_d)
+        next_label = f"[xf{i}]" if i < len(clip_paths) - 1 else "[vjoined]"
+        filter_parts.append(
+            f"{prev_label}[{i}:v]xfade=transition={xfade_name}:duration={safe_d:.3f}:offset={offset:.3f}{next_label}"
+        )
+        prev_label = next_label
+        running_end = offset + durations[i]
+
+    try:
+        _run_ffmpeg(
+            [
+                *inputs,
+                "-filter_complex", ";".join(filter_parts),
+                "-map", "[vjoined]",
+                "-c:v", "libx264",
+                "-preset", "veryfast",
+                "-crf", "20",
+                "-pix_fmt", "yuv420p",
+                "-r", str(TARGET_FPS),
+                "-an",
+                str(out_mp4),
+            ],
+            f"xfade_{xfade_name}",
+        )
+        return running_end
+    except VideoWorkerError:
+        # Clean fallback if an older FFmpeg build lacks xfade support
+        concat_list = out_mp4.parent / "concat.txt"
+        concat_list.write_text("\n".join(f"file '{p.as_posix()}'" for p in clip_paths) + "\n", encoding="utf-8")
+        _run_ffmpeg(
+            ["-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", str(out_mp4)],
+            "concat_scenes_fallback",
+        )
+        return sum(durations)
+
+
+def _mux_final_broadcast_mp4(
+    *,
+    joined_video: Path,
+    narration_audio: Path,
+    ass_path: Path,
+    final_mp4: Path,
+    total_video_duration: float,
+    design: dict[str, Any],
+    bgm_path: Path | None = None,
+) -> None:
+    """
+    Mux joined scenes + animated progress bar + pixel-exact ASS subtitles + mastered audio:
+      - Narration loudness normalized (loudnorm I=-16 LUFS, TP=-1.5 dBTP)
+      - Quiet background music mixed below narration (user volume 0..0.30, default 0.09)
+      - Smooth fade-in/fade-out and final peak limiter to prevent clipping
+      - Video padded cleanly to hold closing card while subtitles end strictly after narration
+    """
+    accent_rgb = hex_to_rgb(design["accent_color"], (59, 130, 246))
+    accent_hex = f"0x{accent_rgb[0]:02X}{accent_rgb[1]:02X}{accent_rgb[2]:02X}"
+    py0, py1 = ZONE_PROGRESS_BAR
+    bar_h = max(6, py1 - py0)
+    bar_w = CONTENT_WIDTH
+    dur_safe = max(1.0, total_video_duration)
+    fade_out_start = max(0.5, dur_safe - 0.85)
+
+    bundled_fonts_dir = Path(__file__).resolve().parents[1] / "backend" / "assets" / "fonts"
+    fontsdir_opt = f":fontsdir='{_escape_ffmpeg_sub_path(bundled_fonts_dir)}'" if bundled_fonts_dir.exists() else ""
+    ass_filter = f"ass='{_escape_ffmpeg_sub_path(ass_path)}'{fontsdir_opt}"
+
+    # Animated left->right progress bar clipped cleanly inside a 952x8 transparent sub-canvas
+    # (works identically on FFmpeg 4.x through 7.x on both Windows and Linux)
+    video_chain = (
+        f"[0:v]{ass_filter}[vsub];"
+        f"color=c=black@0.0:s={bar_w}x{bar_h}:r={TARGET_FPS}:d={dur_safe:.3f},format=rgba[pbar_bg];"
+        f"color=c={accent_hex}@0.98:s={bar_w}x{bar_h}:r={TARGET_FPS}:d={dur_safe:.3f},format=rgba[pbar_fg];"
+        f"[pbar_bg][pbar_fg]overlay=x='-w+w*min(1,t/{dur_safe:.3f})':y=0:eval=frame:shortest=1[pbar];"
+        f"[vsub][pbar]overlay=x={SAFE_MARGIN_LEFT}:y={py0}:shortest=1,format=yuv420p[vout]"
+    )
+
+    bgm_vol = max(0.0, min(0.30, float(design.get("background_music_volume", 0.09))))
+    if bgm_path and bgm_path.exists() and bgm_vol > 0.005:
+        audio_chain = (
+            f"[1:a]loudnorm=I=-16:TP=-1.5:LRA=11,apad=whole_dur={dur_safe:.3f},"
+            f"afade=t=in:st=0:d=0.35,afade=t=out:st={fade_out_start:.2f}:d=0.75[narr];"
+            f"[2:a]volume={bgm_vol:.3f},atrim=0:{dur_safe:.3f},asetpts=PTS-STARTPTS,"
+            f"afade=t=in:st=0:d=0.80,afade=t=out:st={fade_out_start:.2f}:d=0.85[bgm];"
+            f"[narr][bgm]amix=inputs=2:duration=first:dropout_transition=2,"
+            f"alimiter=limit=0.95[aout]"
+        )
+        _run_ffmpeg(
+            [
+                "-i", str(joined_video),
+                "-i", str(narration_audio),
+                "-stream_loop", "-1", "-i", str(bgm_path),
+                "-filter_complex", f"{video_chain};{audio_chain}",
+                "-map", "[vout]",
+                "-map", "[aout]",
+                "-t", f"{dur_safe:.3f}",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-b:v", "5000k", "-maxrate", "6500k", "-bufsize", "10000k",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
+                "-movflags", "+faststart",
+                str(final_mp4),
+            ],
+            "mux_broadcast_video_bgm_ass",
+        )
+    else:
+        audio_chain = (
+            f"[1:a]loudnorm=I=-16:TP=-1.5:LRA=11,apad=whole_dur={dur_safe:.3f},"
+            f"afade=t=in:st=0:d=0.35,afade=t=out:st={fade_out_start:.2f}:d=0.75,"
+            f"alimiter=limit=0.95[aout]"
+        )
+        _run_ffmpeg(
+            [
+                "-i", str(joined_video),
+                "-i", str(narration_audio),
+                "-filter_complex", f"{video_chain};{audio_chain}",
+                "-map", "[vout]",
+                "-map", "[aout]",
+                "-t", f"{dur_safe:.3f}",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-b:v", "5000k", "-maxrate", "6500k", "-bufsize", "10000k",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
+                "-movflags", "+faststart",
+                str(final_mp4),
+            ],
+            "mux_broadcast_video_ass",
+        )
 
 
 def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
@@ -277,9 +539,14 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
         or (workspace.get("preferred_languages") or ["en"])[0]
         or "en"
     ).lower()
-    brand_name = brand.get("brand_name") or workspace.get("name") or "NewsPilot AI"
-    brand_primary = brand.get("primary_color") or "#090D16"
-    brand_accent = brand.get("accent_color") or "#3B82F6"
+
+    design = resolve_effective_design(
+        template_id=video_project.get("template_id") or payload.get("template_id"),
+        design_settings=video_project.get("design_settings"),
+        brand_kit=brand,
+        language=language,
+    )
+    brand_name = design["brand_name"]
     date_label = payload.get("date_label") or datetime.now(timezone.utc).strftime("%d %b %Y")
     warnings: list[str] = []
 
@@ -298,21 +565,30 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
     if not full_script or not scenes:
         raise VideoWorkerError("Narration script or scenes list is empty.")
 
+    # Resolve relevant article image URLs for every scene (no unrelated stock photos!)
+    article_images = [
+        (a.get("image_url") or "", a.get("image_license") or "", a.get("publisher_name") or "")
+        for a in articles
+        if a.get("image_url")
+    ]
+    scene_overrides = design.get("scene_image_overrides") or {}
+    default_bg_url = design.get("background_image_url") or ""
+
     with render_temp_workspace(prefix="newspilot_vid_") as work_dir:
         cache_dir = work_dir / "cache"
-        logo_path, logo_warn = _try_download(brand.get("logo_url", ""), cache_dir, IMAGE_FORMATS, MAX_IMAGE_BYTES)
+        logo_path, logo_warn = _try_download(design.get("brand_logo_url", ""), cache_dir, IMAGE_FORMATS, MAX_IMAGE_BYTES)
         if logo_warn:
             warnings.append(logo_warn)
 
         bgm_path = None
-        bgm_url = (payload.get("background_music_url") or os.getenv("LICENSED_BGM_URL", "")).strip()
+        bgm_url = (design.get("background_music_url") or payload.get("background_music_url") or os.getenv("LICENSED_BGM_URL", "")).strip()
         if bgm_url:
             bgm_path, bgm_warn = _try_download(bgm_url, cache_dir, AUDIO_FORMATS, MAX_AUDIO_BYTES)
             if bgm_warn:
                 warnings.append(bgm_warn)
 
-        # Synthesize required narration via configured TTS provider (never omit silently)
-        client.heartbeat(job_id, progress_percent=28, status_label="generating_voice")
+        # Synthesize required narration via configured TTS provider
+        client.heartbeat(job_id, progress_percent=24, status_label="generating_voice")
         provider_name = voice_cfg.get("provider") or os.getenv("TTS_PROVIDER", "edge_tts")
         tts = get_tts_provider(provider_name)
         narration_mp3 = work_dir / "narration.mp3"
@@ -322,133 +598,189 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 language=language,
                 output_path=narration_mp3,
                 voice_id=voice_cfg.get("voice_id") or None,
-                speed=float(voice_cfg.get("speed") or 1.0),
+                speed=float(design.get("narration_speed") or voice_cfg.get("speed") or 1.0),
                 pitch=str(voice_cfg.get("pitch") or "+0Hz"),
             )
         except TTSProviderError as exc:
             raise VideoWorkerError(f"Required narration synthesis failed ({provider_name}): {exc}") from exc
 
-        total_duration = tts_result.duration_seconds
-        client.heartbeat(job_id, progress_percent=42, status_label="generating_subtitles")
-        srt_text, alignment_method = build_srt_subtitles(
+        narration_duration = tts_result.duration_seconds
+        include_closing = bool(design.get("include_closing_card", True))
+        closing_duration = CLOSING_CARD_SECONDS if include_closing else 0.0
+
+        # Build both SRT (for download/storage) and pixel-exact ASS (for burned-in rendering)
+        client.heartbeat(job_id, progress_percent=38, status_label="generating_subtitles")
+        srt_text, srt_method = build_srt_subtitles(
             full_script,
-            total_duration,
+            narration_duration,
             word_timings=tts_result.word_timings,
         )
-        srt_path = work_dir / "subtitles.srt"
-        srt_path.write_text(srt_text, encoding="utf-8")
+        # Convert Pillow background alpha (0..255 opaque) -> ASS transparency (0x00 opaque..0xFF transparent)
+        ass_alpha = max(35, min(145, 255 - int(design.get("subtitle_bg_alpha", 200))))
+        ass_text, ass_method = build_ass_subtitles(
+            full_script,
+            narration_duration,
+            language=language,
+            word_timings=tts_result.word_timings,
+            font_size=int(design.get("subtitle_font_size", 46)),
+            margin_v=int(design.get("subtitle_margin_v", 430)),
+            accent_color=design["accent_color"],
+            bg_color=design["subtitle_bg_color"],
+            bg_alpha_byte=ass_alpha,
+            highlight_active_word=bool(design.get("subtitle_highlight_enabled", True)),
+            max_end_seconds=narration_duration,
+        )
+        ass_path = work_dir / "subtitles.ass"
+        ass_path.write_text(ass_text, encoding="utf-8")
 
-        # Distribute narration duration proportionally across scenes by text weight
-        weights = [max(8, len((s.get("narration_text") or s.get("headline") or "").strip())) for s in scenes]
-        weight_sum = sum(weights)
-        scene_durations = [max(2.2, (w / weight_sum) * total_duration) for w in weights]
-        scale_factor = total_duration / sum(scene_durations)
+        # Distribute real narration duration across story scenes by text weight
+        # respecting user-configured relative scene durations when provided
+        weights = []
+        for s in scenes:
+            user_dur = float(s.get("duration_seconds") or 0.0)
+            text_w = max(12, len((s.get("narration_text") or s.get("headline") or "").strip()))
+            weights.append(user_dur * 18.0 if user_dur >= 2.0 else float(text_w))
+        weight_sum = max(1.0, sum(weights))
+        scene_durations = [max(2.4, (w / weight_sum) * narration_duration) for w in weights]
+        scale_factor = narration_duration / sum(scene_durations)
         scene_durations = [d * scale_factor for d in scene_durations]
 
-        # Render animated vertical clip for each scene
-        client.heartbeat(job_id, progress_percent=52, status_label="rendering")
+        # Compensate for xfade overlap so audio and visual timeline match closely
+        transition_style = design.get("transition_style", "crossfade")
+        xfade_overlap = 0.45 if transition_style in ("crossfade", "slide") else 0.0
+        total_visual_scenes = len(scenes) + (1 if include_closing else 0)
+        if xfade_overlap > 0 and total_visual_scenes > 1:
+            scene_durations = [d + xfade_overlap * 0.65 for d in scene_durations]
+
+        # Render layered broadcast clips
+        client.heartbeat(job_id, progress_percent=48, status_label="rendering")
         clip_paths: list[Path] = []
+        final_durations: list[float] = []
+        all_sources = sorted({str(s.get("source_credit") or "").strip() for s in scenes if s.get("source_credit")})
+        sources_summary = ", ".join(all_sources[:4]) or "Verified Source"
+
         for idx, (scene, clip_dur) in enumerate(zip(scenes, scene_durations), start=1):
-            bg_path, bg_warn = _try_download(scene.get("image_url", ""), cache_dir, IMAGE_FORMATS, MAX_IMAGE_BYTES)
+            scene_id = str(scene.get("id") or idx)
+            chosen_url = (
+                str(scene_overrides.get(scene_id) or "").strip()
+                or str(scene.get("image_url") or "").strip()
+                or default_bg_url
+            )
+            photo_credit = str(scene.get("image_license") or "")
+            if not chosen_url and article_images:
+                art_img, art_lic, art_pub = article_images[(idx - 1) % len(article_images)]
+                chosen_url = art_img
+                photo_credit = art_lic or art_pub
+
+            bg_photo_path, bg_warn = _try_download(chosen_url, cache_dir, IMAGE_FORMATS, MAX_IMAGE_BYTES)
             if bg_warn:
                 warnings.append(bg_warn)
-            plate_png = work_dir / f"scene_{idx:02d}.png"
-            render_news_graphic(
-                plate_png,
-                width=TARGET_WIDTH,
-                height=TARGET_HEIGHT,
-                headline=scene.get("headline") or "Verified News Update",
-                summary=scene.get("on_screen_text") or scene.get("narration_text", "")[:220],
-                category=scene.get("category") or "Daily Recap",
-                date_label=date_label,
-                source_label=scene.get("source_credit") or "Verified Source",
-                brand_name=brand_name,
-                language=language,
-                headline_number=idx,
-                brand_primary=brand_primary,
-                brand_accent=brand_accent,
-                background_image_path=bg_path,
-                logo_path=logo_path,
-                is_illustrative=bg_path is None,
+
+            bg_png = work_dir / f"scene_{idx:02d}_bg.png"
+            badge_png = work_dir / f"scene_{idx:02d}_badge.png"
+            overlay_png = work_dir / f"scene_{idx:02d}_overlay.png"
+
+            render_scene_background(
+                bg_png,
+                design=design,
+                scene_index=idx,
+                background_image_path=bg_photo_path,
             )
+            badge_label = str(scene.get("category") or design["default_badge"]).replace("_", " ")
+            render_scene_badge_layer(
+                badge_png,
+                badge_text=badge_label,
+                date_label=date_label,
+                language=language,
+                design=design,
+            )
+            supporting = str(scene.get("on_screen_text") or "").strip()
+            headline = str(scene.get("headline") or video_project.get("title") or "Verified News Update").strip()
+            if supporting == headline:
+                supporting = ""
+            render_scene_overlay_layer(
+                overlay_png,
+                headline=headline,
+                supporting_text=supporting,
+                source_label=str(scene.get("source_credit") or sources_summary),
+                language=language,
+                design=design,
+                scene_index=idx,
+                total_scenes=len(scenes),
+                is_hook=(idx == 1),
+                logo_path=logo_path,
+                photo_credit=photo_credit if bg_photo_path else "",
+            )
+
             clip_mp4 = work_dir / f"clip_{idx:02d}.mp4"
-            _render_scene_clip(plate_png, clip_mp4, clip_dur, idx)
+            _render_animated_scene_clip(
+                bg_png,
+                overlay_png,
+                clip_mp4,
+                duration_sec=clip_dur,
+                scene_idx=idx,
+                badge_png=badge_png,
+                transition_style=transition_style,
+                is_closing=False,
+            )
             clip_paths.append(clip_mp4)
-            pct = 52 + int((idx / max(1, len(scenes))) * 22)
+            final_durations.append(clip_dur)
+            pct = 48 + int((idx / max(1, total_visual_scenes)) * 28)
             client.heartbeat(job_id, progress_percent=pct, status_label="rendering")
 
-        # Concatenate scene clips
-        concat_list = work_dir / "concat.txt"
-        concat_list.write_text("\n".join(f"file '{p.as_posix()}'" for p in clip_paths) + "\n", encoding="utf-8")
-        joined_video = work_dir / "joined_video.mp4"
-        _run_ffmpeg(
-            ["-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", str(joined_video)],
-            "concat_scenes",
-        )
+        if include_closing:
+            c_bg = work_dir / "closing_bg.png"
+            c_ov = work_dir / "closing_overlay.png"
+            render_closing_card_layers(
+                c_bg,
+                c_ov,
+                language=language,
+                design=design,
+                sources_text=sources_summary,
+                logo_path=logo_path,
+            )
+            c_mp4 = work_dir / "clip_closing.mp4"
+            _render_animated_scene_clip(
+                c_bg,
+                c_ov,
+                c_mp4,
+                duration_sec=closing_duration,
+                scene_idx=total_visual_scenes,
+                badge_png=None,
+                transition_style=transition_style,
+                is_closing=True,
+            )
+            clip_paths.append(c_mp4)
+            final_durations.append(closing_duration)
 
-        # Combine video + narration + optional low-volume BGM + burned-in SRT subtitles using bundled Noto fonts
+        joined_video = work_dir / "joined_video.mp4"
+        total_video_duration = _join_scene_clips(clip_paths, final_durations, joined_video, transition_style)
+
         final_mp4 = work_dir / f"newspilot_reel_{job_id}.mp4"
-        bundled_fonts_dir = Path(__file__).resolve().parents[1] / "backend" / "assets" / "fonts"
-        sub_font_name = {
-            "ta": "Noto Sans Tamil",
-            "hi": "Noto Sans Devanagari",
-            "en": "Noto Sans",
-        }.get(language, "Noto Sans")
-        fontsdir_opt = f":fontsdir='{_escape_ffmpeg_sub_path(bundled_fonts_dir)}'" if bundled_fonts_dir.exists() else ""
-        sub_filter = (
-            f"subtitles='{_escape_ffmpeg_sub_path(srt_path)}'{fontsdir_opt}:"
-            f"force_style='FontName={sub_font_name},Alignment=2,MarginV=210,FontSize=20,"
-            f"PrimaryColour=&H00FFFFFF,OutlineColour=&H00090D16,BorderStyle=1,Outline=2'"
+        _mux_final_broadcast_mp4(
+            joined_video=joined_video,
+            narration_audio=narration_mp3,
+            ass_path=ass_path,
+            final_mp4=final_mp4,
+            total_video_duration=total_video_duration,
+            design=design,
+            bgm_path=bgm_path,
         )
-        if bgm_path and bgm_path.exists():
-            _run_ffmpeg(
-                [
-                    "-i", str(joined_video),
-                    "-i", str(narration_mp3),
-                    "-stream_loop", "-1",
-                    "-i", str(bgm_path),
-                    "-filter_complex",
-                    f"[0:v]{sub_filter}[vout];[1:a]volume=1.0[narr];[2:a]volume=0.10[bgm];[narr][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]",
-                    "-map", "[vout]",
-                    "-map", "[aout]",
-                    "-c:v", "libx264", "-preset", "veryfast", "-b:v", "5000k", "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
-                    "-movflags", "+faststart",
-                    "-shortest",
-                    str(final_mp4),
-                ],
-                "mux_video_narr_bgm_subs",
-            )
-        else:
-            _run_ffmpeg(
-                [
-                    "-i", str(joined_video),
-                    "-i", str(narration_mp3),
-                    "-vf", sub_filter,
-                    "-map", "0:v:0",
-                    "-map", "1:a:0",
-                    "-c:v", "libx264", "-preset", "veryfast", "-b:v", "5000k", "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
-                    "-movflags", "+faststart",
-                    "-shortest",
-                    str(final_mp4),
-                ],
-                "mux_video_narr_subs",
-            )
 
         # Validate final MP4 strictly with FFprobe before upload
-        client.heartbeat(job_id, progress_percent=82, status_label="validating")
+        client.heartbeat(job_id, progress_percent=84, status_label="validating")
         ffprobe_report = validate_video_with_ffprobe(final_mp4)
+        ffprobe_report["template_id"] = design["template_id"]
+        ffprobe_report["subtitle_format"] = "ass_v4plus"
+        ffprobe_report["subtitle_alignment"] = ass_method
 
         # Upload final Reel MP4 to Cloudinary & verify URL reachability
-        client.heartbeat(job_id, progress_percent=88, status_label="uploading")
+        client.heartbeat(job_id, progress_percent=90, status_label="uploading")
         upload = upload_to_cloudinary(final_mp4, public_id=f"reel_{job_id}")
         _verify_public_video_url(upload["secure_url"])
 
-        # Register MediaAsset and create Instagram Reel draft (scheduled only if authorized and not dry-run)
-        source_credits = ", ".join(sorted({s.get("source_credit", "") for s in scenes if s.get("source_credit")}))
         primary_article_id = articles[0]["id"] if articles and articles[0].get("id") else ""
-        attribution_parts = [p for p in [source_credits, f"Lang: {language.upper()}"] if p]
+        attribution_parts = [p for p in [sources_summary, f"Lang: {language.upper()}", f"Tpl: {design['template_id']}"] if p]
         if primary_article_id:
             attribution_parts.append(f"Article: {primary_article_id}")
         media_attribution = " | ".join(attribution_parts)[:250]
@@ -467,7 +799,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 "height": ffprobe_report["height"],
                 "duration_seconds": ffprobe_report["duration"],
                 "is_ai_generated": True,
-                "license_name": f"Rendered video / TTS: {tts_result.provider_name}",
+                "license_name": f"Broadcast Reel ({design['template_name']}) / TTS: {tts_result.provider_name}",
                 "attribution_text": media_attribution,
             },
         )
@@ -475,7 +807,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
         reel_caption = (
             f"{video_project.get('title') or f'Daily News Recap — {date_label}'}\n\n"
             + "\n".join(f"• {s.get('headline')}" for s in scenes[:5] if s.get("headline"))
-            + f"\n\nNarrated in {language.upper()} · — {brand_name}"
+            + f"\n\nNarrated in {language.upper()} · {design['closing_cta_text']} — {brand_name}"
         )
         default_tags = [t if str(t).startswith("#") else f"#{t}" for t in (brand.get("default_hashtags") or [])][:15]
         draft_res = client.create_draft_and_schedule(
@@ -486,7 +818,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 "language": language,
                 "caption": reel_caption,
                 "hashtags": default_tags,
-                "source_attribution": source_credits[:250],
+                "source_attribution": sources_summary[:250],
                 "article_ids": [a["id"] for a in articles if a.get("id")],
                 "media_asset_ids": [media_rec["id"]],
                 "dry_run": dry_run,
@@ -503,14 +835,17 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
         succeeded=True,
         result={
             "dry_run": dry_run,
+            "template_id": design["template_id"],
             "media_asset_id": media_rec["id"],
             "video_url": upload["secure_url"],
             "duration_seconds": ffprobe_report["duration"],
             "ffprobe_report": ffprobe_report,
             "tts_provider": tts_result.provider_name,
             "voice_id": tts_result.voice_id,
-            "subtitle_alignment": alignment_method,
+            "subtitle_alignment": ass_method,
+            "srt_alignment": srt_method,
             "scene_count": len(scenes),
+            "closing_card": include_closing,
             "draft": draft_res,
             "warnings": warnings,
         },
