@@ -5,7 +5,7 @@ services:
     rootDir: backend
     plan: free
     buildCommand: pip install -r requirements.txt && python manage.py collectstatic --noinput
-    startCommand: gunicorn config.wsgi:application --bind 0.0.0.0:$PORT --workers 2 --timeout 120
+    startCommand: python manage.py migrate --noinput && gunicorn config.wsgi:application --bind 0.0.0.0:$PORT --workers 2 --timeout 120
     healthCheckPath: /api/health/
     envVars:
       - key: DJANGO_SETTINGS_MODULE
@@ -46,3 +46,45 @@ services:
         sync: false
       - key: WORKER_SERVICE_TOKEN
         sync: false
+      - key: DRY_RUN
+        value: "true"
+      - key: ALLOW_LIVE_PUBLISHING
+        value: "false"
+      - key: ENABLE_SCHEDULED_LIVE_PUBLISHING
+        value: "false"
+      - key: MAX_PUBLISH_PER_RUN
+        value: "2"
+      - key: GEMINI_DEFAULT_MODEL
+        sync: false
+      - key: AI_DEFAULT_PROVIDER
+        value: "gemini"
+      - key: INSTAGRAM_USER_ID
+        sync: false
+      - key: INSTAGRAM_ACCESS_TOKEN
+        sync: false
+      - key: INSTAGRAM_GRAPH_API_VERSION
+        sync: false
+      - key: INSTAGRAM_LOGIN_MODE
+        value: "facebook_login"
+      - key: INSTAGRAM_OAUTH_SCOPES
+        sync: false
+      - key: TTS_PROVIDER
+        sync: false
+      - key: AUTOMATION_ENABLED
+        value: "false"
+      - key: DEFAULT_TIMEZONE
+        value: "Asia/Kolkata"
+      - key: DAILY_NEWS_LIMIT
+        value: "10"
+      - key: MAX_ARTICLES_DAILY
+        value: "120"
+      - key: MAX_AI_REQUESTS_DAILY
+        value: "60"
+      - key: MAX_IMAGES_DAILY
+        value: "15"
+      - key: MAX_VIDEOS_DAILY
+        value: "10"
+      - key: MAX_VIDEO_DURATION_SECONDS
+        value: "90"
+      - key: MAX_RETRY_ATTEMPTS
+        value: "3"

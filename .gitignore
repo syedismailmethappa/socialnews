@@ -10,3 +10,14 @@ coverage/
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# Local database and secrets
+*.sqlite3
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.pyc
+node_modules/
+staticfiles/
