@@ -30,6 +30,11 @@ CATEGORY_BADGES_BY_LANG: dict[str, dict[str, str]] = {
     "national": {"en": "NATIONAL", "ta": "தேசியச் செய்திகள்", "hi": "राष्ट्रीय"},
     "tamil_nadu": {"en": "TAMIL NADU", "ta": "தமிழ்நாடு", "hi": "तमिलनाडु"},
     "sports": {"en": "SPORTS", "ta": "விளையாட்டு", "hi": "खेल"},
+    "cricket": {"en": "SPORTS", "ta": "விளையாட்டு", "hi": "खेल"},
+    "odi": {"en": "SPORTS", "ta": "விளையாட்டு", "hi": "खेल"},
+    "t20": {"en": "SPORTS", "ta": "விளையாட்டு", "hi": "खेल"},
+    "ipl": {"en": "SPORTS", "ta": "விளையாட்டு", "hi": "खेल"},
+    "football": {"en": "SPORTS", "ta": "விளையாட்டு", "hi": "खेल"},
     "entertainment": {"en": "ENTERTAINMENT", "ta": "பொழுதுபோக்கு", "hi": "मनोरंजन"},
     "health": {"en": "HEALTH", "ta": "சுகாதாரம்", "hi": "स्वास्थ्य"},
     "education": {"en": "EDUCATION", "ta": "கல்வி", "hi": "शिक्षा"},
@@ -163,6 +168,8 @@ def pick_default_template_id(language: str, video_type: str = "single", category
         return "breaking_news"
     if (language or "").lower() == "ta":
         return "tamil_news"
+    if cat in {"sports", "sport", "cricket", "odi", "t20", "ipl", "football", "tennis"}:
+        return "modern_news"
     if cat in {"technology", "tech", "ai", "science"}:
         return "technology_news"
     if cat in {"business", "finance", "economy", "markets"}:

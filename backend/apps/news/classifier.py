@@ -90,10 +90,14 @@ TOPIC_PATTERNS: list[tuple[str, tuple[str, ...]]] = [
     (
         "sports",
         (
-            "cricket", "football", "soccer", "tennis", "badminton", "hockey", "olympic",
-            "fifa", "ipl", "bcci", "icc ", "world cup", "championship", "grand slam",
-            "formula 1", "f1 ", "premier league", "nba", "rugby", "athlete", "match report",
-            "final over", "wicket", "goal", "tournament", "கிரிக்கெட்", "விளையாட்டு", "क्रिकेट",
+            "cricket", "cricketer", "odi", "odis", "t20", "t20i", "test match", "test series",
+            "selector", "selectors", "opener", "innings", "batter", "batsman", "bowler",
+            "batting", "bowling", "wicket", "wickets", "century", "half-century", "final over",
+            "champions trophy", "ranji", "ashes", "jaiswal", "srikkanth",
+            "football", "soccer", "tennis", "badminton", "hockey", "olympic", "olympics",
+            "fifa", "ipl", "bcci", "icc", "world cup", "championship", "grand slam",
+            "formula 1", "f1", "premier league", "nba", "rugby", "athlete", "match report",
+            "goal", "tournament", "கிரிக்கெட்", "விளையாட்டு", "क्रिकेट",
         ),
     ),
     (
@@ -149,6 +153,7 @@ URL_PATH_REGIONS: list[tuple[str, str, str]] = [
 ]
 
 URL_PATH_TOPICS: list[tuple[str, str]] = [
+    ("/cricket", "sports"),
     ("/sport", "sports"),
     ("/sports", "sports"),
     ("/business", "business"),

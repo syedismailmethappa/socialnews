@@ -32,6 +32,9 @@ class NewsArticle(UUIDTimeStampedModel):
     published_at = models.DateTimeField(db_index=True)
     image_url = models.URLField(max_length=600, blank=True)
     image_license = models.CharField(max_length=160, blank=True)
+    aggregator_url = models.URLField(max_length=600, blank=True)
+    image_status = models.CharField(max_length=32, blank=True, db_index=True)
+    image_error = models.CharField(max_length=300, blank=True)
     is_duplicate = models.BooleanField(default=False)
     duplicate_of = models.ForeignKey("self", on_delete=models.SET_NULL, null=True, blank=True)
     verification_status = models.CharField(

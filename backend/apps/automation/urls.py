@@ -427,9 +427,11 @@ class WorkerJobContextView(APIView):
                     "language": language if s else art.language,
                     "publisher_name": art.publisher_name,
                     "canonical_url": art.canonical_url,
+                    "aggregator_url": getattr(art, "aggregator_url", "") or "",
                     "image_url": art_img_url,
                     "image_license": art.image_license,
                     "image_rights_status": art_rights,
+                    "image_status": getattr(art, "image_status", "") or "",
                     "verification_status": art.verification_status,
                     "is_sensitive": art.is_sensitive,
                 }
@@ -507,7 +509,20 @@ class WorkerJobContextView(APIView):
                     sc_lic = ""
                     sc_rights = "missing"
 
-                sc_category = sc_article.category if sc_article else default_category
+                sc_category = (sc_article.category if sc_article else default_category) or ""
+                if sc_category.strip().lower() in {"", "general", "news", "world", "india", "daily_recap"}:
+                    from apps.news.classifier import classify_article
+                    ref_title = (sc_article.title if sc_article else "") or sc.headline or ""
+                    ref_excerpt = (sc_article.excerpt if sc_article else "") or sc.on_screen_text or ""
+                    ref_url = (sc_article.canonical_url if sc_article else "") or ""
+                    reclassified = classify_article(
+                        title=ref_title,
+                        excerpt=ref_excerpt,
+                        canonical_url=ref_url,
+                        source_category=sc_category,
+                    )
+                    if reclassified["category"] == "sports":
+                        sc_category = "sports"
                 scenes_data.append(
                     {
                         "id": sc_id,
@@ -679,6 +694,18 @@ class WorkerCreateDraftView(APIView):
                 auto_publish_blocked_reason = (
                     "Automatic publishing blocked: one or more images have pending/unverified licensing rights. "
                     "Verify license attribution in Video Studio before auto-publishing."
+                )
+            elif any(
+                (getattr(a, "image_status", "") or "") in {
+                    "unresolved_publisher_url",
+                    "extraction_failed",
+                    "manual_required",
+                    "rights_pending",
+                }
+                for a in articles
+            ):
+                auto_publish_blocked_reason = (
+                    "Automatic publishing blocked: one or more linked articles have unresolved photos or pending image rights."
                 )
 
         auto_eligible = (
