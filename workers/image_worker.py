@@ -16,14 +16,24 @@ from typing import Any
 
 import requests
 
-from renderer_utils import render_news_graphic
-from safe_media import (
-    MAX_IMAGE_BYTES,
-    UnsafeMediaError,
-    download_secure_asset,
-    render_temp_workspace,
-)
-from worker_client import WorkerClient
+if __package__:
+    from .renderer_utils import render_news_graphic
+    from .safe_media import (
+        MAX_IMAGE_BYTES,
+        UnsafeMediaError,
+        download_secure_asset,
+        render_temp_workspace,
+    )
+    from .worker_client import WorkerClient
+else:
+    from renderer_utils import render_news_graphic
+    from safe_media import (
+        MAX_IMAGE_BYTES,
+        UnsafeMediaError,
+        download_secure_asset,
+        render_temp_workspace,
+    )
+    from worker_client import WorkerClient
 
 IMAGE_ALLOWED_FORMATS = {"png", "jpg", "webp"}
 
