@@ -34,6 +34,7 @@ import requests
 
 from renderer_utils import (
     render_closing_card_layers,
+    render_media_stage_layer,
     render_scene_background,
     render_scene_badge_layer,
     render_scene_overlay_layer,
@@ -57,6 +58,7 @@ from video_templates import (
     TARGET_FPS,
     TARGET_HEIGHT,
     TARGET_WIDTH,
+    ZONE_MEDIA_STAGE,
     ZONE_PROGRESS_BAR,
     hex_to_rgb,
     resolve_effective_design,
@@ -244,16 +246,37 @@ def _is_image_url_allowed(url: str) -> bool:
 
 
 def _try_download(url: str, cache_dir: Path, allowed: set[str], max_bytes: int) -> tuple[Path | None, str]:
+    path, warn, _status, _reason = _try_download_diag(url, cache_dir, allowed, max_bytes)
+    return path, warn
+
+
+def _try_download_diag(
+    url: str,
+    cache_dir: Path,
+    allowed: set[str],
+    max_bytes: int,
+) -> tuple[Path | None, str, str, str]:
+    """Download an asset securely and return (path, warning_msg, diag_status, diag_reason)."""
     cleaned = (url or "").strip()
     if not cleaned:
-        return None, ""
+        return None, "", "fallback_no_url", "No licensed image URL configured on article or scene."
     if allowed == IMAGE_FORMATS and not _is_image_url_allowed(cleaned):
-        return None, f"Skipped ineligible image URL {cleaned[:70]}"
+        reason = (
+            "URL must use HTTPS."
+            if not cleaned.lower().startswith("https://")
+            else "URL rejected as potential watermark/placeholder preview."
+        )
+        return None, f"Skipped ineligible image URL {cleaned[:70]} ({reason})", "fallback_ineligible_url", reason
     try:
         asset = download_secure_asset(cleaned, cache_dir=cache_dir, allowed_formats=allowed, max_bytes=max_bytes)
-        return asset.path, ""
-    except (UnsafeMediaError, requests.RequestException) as exc:
-        return None, f"Skipped asset {cleaned[:70]}: {exc}"
+        return asset.path, "", "downloaded", ""
+    except UnsafeMediaError as exc:
+        msg = str(exc)
+        status_code = "fallback_invalid_format" if "format" in msg.lower() else "fallback_ineligible_url"
+        return None, f"Skipped asset {cleaned[:70]}: {msg}", status_code, msg[:200]
+    except requests.RequestException as exc:
+        msg = str(exc)
+        return None, f"Skipped asset {cleaned[:70]}: {msg}", "fallback_download_failed", msg[:200]
 
 
 def _escape_ffmpeg_sub_path(path: Path) -> str:
@@ -268,14 +291,16 @@ def _render_animated_scene_clip(
     duration_sec: float,
     scene_idx: int,
     badge_png: Path | None = None,
+    stage_png: Path | None = None,
     transition_style: str = "crossfade",
     is_closing: bool = False,
 ) -> None:
     """
     Compose a single broadcast scene clip (1080x1920 @ 30 FPS) with:
-      - Smooth Ken Burns zoom & gentle pan on background layer
-      - Sliding category badge entrance (cubic ease-out from left)
-      - Smooth fade-in headline/lower-third overlay
+      - Smooth Ken Burns zoom & gentle pan inside the dedicated 952x690 visual media stage
+      - Subtle ambient studio background motion
+      - Sliding localized category badge entrance (cubic ease-out from left)
+      - Smooth fade-in headline/lower-third overlay (and gentle upward glide on closing CTA card)
       - Subtle scene exit fade when transition_style='fade'
     """
     dur = max(2.2, float(duration_sec))
@@ -285,45 +310,76 @@ def _render_animated_scene_clip(
     # Alternate 4 subtle Ken Burns motion curves so consecutive scenes feel dynamic
     mode = scene_idx % 4
     if is_closing:
-        zoom_expr = "min(zoom+0.00035,1.03)"
+        zoom_expr = "min(zoom+0.00045,1.045)"
         x_expr = "iw/2-(iw/zoom/2)"
         y_expr = "ih/2-(ih/zoom/2)"
     elif mode == 1:
-        zoom_expr = "min(zoom+0.00065,1.08)"
+        zoom_expr = "min(zoom+0.00070,1.085)"
         x_expr = "iw/2-(iw/zoom/2)"
         y_expr = "ih/2-(ih/zoom/2)"
     elif mode == 2:
-        zoom_expr = "if(lte(zoom,1.0),1.08,max(1.001,zoom-0.00065))"
-        x_expr = "(iw-iw/zoom)*0.25+(iw-iw/zoom)*0.5*(on/" + str(frames) + ")"
+        zoom_expr = "if(lte(zoom,1.0),1.085,max(1.001,zoom-0.00065))"
+        x_expr = "(iw-iw/zoom)*0.22+(iw-iw/zoom)*0.56*(on/" + str(frames) + ")"
         y_expr = "ih/2-(ih/zoom/2)"
     elif mode == 3:
-        zoom_expr = "min(zoom+0.00055,1.07)"
-        x_expr = "(iw-iw/zoom)*0.75-(iw-iw/zoom)*0.5*(on/" + str(frames) + ")"
+        zoom_expr = "min(zoom+0.00060,1.075)"
+        x_expr = "(iw-iw/zoom)*0.78-(iw-iw/zoom)*0.56*(on/" + str(frames) + ")"
         y_expr = "ih/2-(ih/zoom/2)"
     else:
-        zoom_expr = "min(zoom+0.0005,1.06)"
+        zoom_expr = "min(zoom+0.00055,1.065)"
         x_expr = "iw/2-(iw/zoom/2)"
-        y_expr = "(ih-ih/zoom)*0.40"
+        y_expr = "(ih-ih/zoom)*0.36"
 
-    bg_chain = (
-        f"[0:v]scale={TARGET_WIDTH * 2}:{TARGET_HEIGHT * 2},"
-        f"zoompan=z='{zoom_expr}':d={frames}:x='{x_expr}':y='{y_expr}':"
-        f"s={TARGET_WIDTH}x{TARGET_HEIGHT}:fps={TARGET_FPS},"
-        f"format=rgba[bg]"
-    )
+    sy0, sy1 = ZONE_MEDIA_STAGE
+    stage_w = CONTENT_WIDTH
+    stage_h = sy1 - sy0
 
     inputs = ["-i", str(bg_png), "-loop", "1", "-t", f"{dur:.3f}", "-i", str(overlay_png)]
+    next_in = 2
+    stage_idx = None
+    badge_idx = None
+    if stage_png and stage_png.exists():
+        inputs.extend(["-i", str(stage_png)])
+        stage_idx = next_in
+        next_in += 1
     if badge_png and badge_png.exists():
         inputs.extend(["-loop", "1", "-t", f"{dur:.3f}", "-i", str(badge_png)])
-        # Overlay fades in smoothly over 0.38s; badge slides in from left with ease-out cubic
-        ov_chain = f"[1:v]format=rgba,fade=t=in:st=0.05:d=0.38:alpha=1[ov]"
-        badge_chain = f"[2:v]format=rgba,fade=t=in:st=0:d=0.22:alpha=1[bdg]"
-        slide_x = "if(lt(t,0.42),-380+380*(1-pow(1-t/0.42,3)),0)"
-        compose = f"[bg][ov]overlay=0:0:shortest=1[tmp1];[tmp1][bdg]overlay=x='{slide_x}':y=0:shortest=1"
+        badge_idx = next_in
+        next_in += 1
+
+    # Subtle ambient background motion (faster/stronger inside dedicated media stage when present)
+    bg_zoom = "min(zoom+0.00025,1.025)" if stage_idx is not None else zoom_expr
+    filter_parts = [
+        f"[0:v]scale={TARGET_WIDTH * 2}:{TARGET_HEIGHT * 2},"
+        f"zoompan=z='{bg_zoom}':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+        f"s={TARGET_WIDTH}x{TARGET_HEIGHT}:fps={TARGET_FPS},format=rgba[bg]"
+    ]
+
+    cur = "[bg]"
+    if stage_idx is not None:
+        filter_parts.append(
+            f"[{stage_idx}:v]scale={stage_w * 2}:{stage_h * 2},"
+            f"zoompan=z='{zoom_expr}':d={frames}:x='{x_expr}':y='{y_expr}':"
+            f"s={stage_w}x{stage_h}:fps={TARGET_FPS},format=rgba[stg]"
+        )
+        filter_parts.append(f"{cur}[stg]overlay=x={SAFE_MARGIN_LEFT}:y={sy0}:shortest=1[with_stg]")
+        cur = "[with_stg]"
+
+    if is_closing:
+        # Smooth upward ease-out glide + fade-in for the closing ISMA NEWS logo/CTA card
+        filter_parts.append("[1:v]format=rgba,fade=t=in:st=0.04:d=0.45:alpha=1[ov]")
+        glide_y = "if(lt(t,0.52),38*pow(1-t/0.52,3),0)"
+        filter_parts.append(f"{cur}[ov]overlay=x=0:y='{glide_y}':shortest=1[tmp1]")
     else:
-        ov_chain = f"[1:v]format=rgba,fade=t=in:st=0.05:d=0.42:alpha=1[ov]"
-        badge_chain = ""
-        compose = "[bg][ov]overlay=0:0:shortest=1"
+        filter_parts.append("[1:v]format=rgba,fade=t=in:st=0.05:d=0.36:alpha=1[ov]")
+        filter_parts.append(f"{cur}[ov]overlay=0:0:shortest=1[tmp1]")
+    cur = "[tmp1]"
+
+    if badge_idx is not None:
+        filter_parts.append(f"[{badge_idx}:v]format=rgba,fade=t=in:st=0:d=0.22:alpha=1[bdg]")
+        slide_x = "if(lt(t,0.42),-380+380*(1-pow(1-t/0.42,3)),0)"
+        filter_parts.append(f"{cur}[bdg]overlay=x='{slide_x}':y=0:shortest=1[tmp2]")
+        cur = "[tmp2]"
 
     tail_fx = ""
     if transition_style == "fade":
@@ -331,10 +387,7 @@ def _render_animated_scene_clip(
     elif is_closing:
         tail_fx = f",fade=t=out:st={max(0.4, dur - 0.5):.2f}:d=0.45"
 
-    filter_parts = [bg_chain, ov_chain]
-    if badge_chain:
-        filter_parts.append(badge_chain)
-    filter_parts.append(f"{compose}{tail_fx},format=yuv420p[vout]")
+    filter_parts.append(f"{cur}{tail_fx},format=yuv420p[vout]")
 
     _run_ffmpeg(
         [
@@ -660,34 +713,70 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
         all_sources = sorted({str(s.get("source_credit") or "").strip() for s in scenes if s.get("source_credit")})
         sources_summary = ", ".join(all_sources[:4]) or "Verified Source"
 
+        image_diagnostics: list[dict[str, Any]] = []
         for idx, (scene, clip_dur) in enumerate(zip(scenes, scene_durations), start=1):
             scene_id = str(scene.get("id") or idx)
-            chosen_url = (
-                str(scene_overrides.get(scene_id) or "").strip()
-                or str(scene.get("image_url") or "").strip()
-                or default_bg_url
-            )
-            photo_credit = str(scene.get("image_license") or "")
-            if not chosen_url and article_images:
+            override_url = str(scene_overrides.get(scene_id) or "").strip()
+            scene_url = str(scene.get("image_url") or "").strip()
+            if override_url:
+                chosen_url, origin = override_url, "scene_override"
+            elif scene_url:
+                chosen_url, origin = scene_url, "scene_asset_or_article"
+            elif default_bg_url:
+                chosen_url, origin = default_bg_url, "background_default"
+            elif article_images:
                 art_img, art_lic, art_pub = article_images[(idx - 1) % len(article_images)]
-                chosen_url = art_img
-                photo_credit = art_lic or art_pub
+                chosen_url, origin = art_img, "article_image"
+                if not scene.get("image_license"):
+                    scene["image_license"] = art_lic or art_pub
+            else:
+                chosen_url, origin = "", "none"
 
-            bg_photo_path, bg_warn = _try_download(chosen_url, cache_dir, IMAGE_FORMATS, MAX_IMAGE_BYTES)
+            photo_credit = str(scene.get("image_license") or "")
+            bg_photo_path, bg_warn, diag_status, diag_reason = _try_download_diag(
+                chosen_url, cache_dir, IMAGE_FORMATS, MAX_IMAGE_BYTES
+            )
             if bg_warn:
                 warnings.append(bg_warn)
 
             bg_png = work_dir / f"scene_{idx:02d}_bg.png"
+            stage_png = work_dir / f"scene_{idx:02d}_stage.png"
             badge_png = work_dir / f"scene_{idx:02d}_badge.png"
             overlay_png = work_dir / f"scene_{idx:02d}_overlay.png"
+            badge_label = str(scene.get("category") or design["default_badge"]).replace("_", " ")
+
+            stage_path, used_real_photo, src_dims = render_media_stage_layer(
+                stage_png,
+                design=design,
+                scene_index=idx,
+                background_image_path=bg_photo_path,
+                category_label=badge_label,
+                language=language,
+            )
+            if bg_photo_path and not used_real_photo:
+                diag_status = "fallback_invalid_format"
+                diag_reason = "Downloaded image could not be decoded by Pillow; fell back to broadcast graphic."
+
+            image_diagnostics.append(
+                {
+                    "scene_id": scene_id,
+                    "scene_index": idx,
+                    "origin": origin,
+                    "source_url": chosen_url,
+                    "status": "downloaded" if used_real_photo else diag_status,
+                    "reason": "" if used_real_photo else (diag_reason or "No licensed image available."),
+                    "photo_credit": photo_credit if used_real_photo else "",
+                    "file_bytes": bg_photo_path.stat().st_size if (bg_photo_path and bg_photo_path.exists()) else 0,
+                    "dimensions": f"{src_dims[0]}x{src_dims[1]}" if src_dims[0] and src_dims[1] else "",
+                }
+            )
 
             render_scene_background(
                 bg_png,
                 design=design,
                 scene_index=idx,
-                background_image_path=bg_photo_path,
+                background_image_path=bg_photo_path if used_real_photo else None,
             )
-            badge_label = str(scene.get("category") or design["default_badge"]).replace("_", " ")
             render_scene_badge_layer(
                 badge_png,
                 badge_text=badge_label,
@@ -710,7 +799,8 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 total_scenes=len(scenes),
                 is_hook=(idx == 1),
                 logo_path=logo_path,
-                photo_credit=photo_credit if bg_photo_path else "",
+                photo_credit=photo_credit if used_real_photo else "",
+                has_media_stage_cutout=True,
             )
 
             clip_mp4 = work_dir / f"clip_{idx:02d}.mp4"
@@ -721,6 +811,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 duration_sec=clip_dur,
                 scene_idx=idx,
                 badge_png=badge_png,
+                stage_png=stage_path,
                 transition_style=transition_style,
                 is_closing=False,
             )
@@ -772,8 +863,12 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
         client.heartbeat(job_id, progress_percent=84, status_label="validating")
         ffprobe_report = validate_video_with_ffprobe(final_mp4)
         ffprobe_report["template_id"] = design["template_id"]
+        ffprobe_report["brand_name"] = brand_name
         ffprobe_report["subtitle_format"] = "ass_v4plus"
         ffprobe_report["subtitle_alignment"] = ass_method
+        ffprobe_report["image_diagnostics"] = image_diagnostics
+        ffprobe_report["images_downloaded"] = sum(1 for d in image_diagnostics if d["status"] == "downloaded")
+        ffprobe_report["images_total"] = len(image_diagnostics)
 
         # Upload final Reel MP4 to Cloudinary & verify URL reachability
         client.heartbeat(job_id, progress_percent=90, status_label="uploading")
@@ -847,6 +942,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             "srt_alignment": srt_method,
             "scene_count": len(scenes),
             "closing_card": include_closing,
+            "image_diagnostics": image_diagnostics,
             "draft": draft_res,
             "warnings": warnings,
         },

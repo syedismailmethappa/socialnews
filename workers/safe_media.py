@@ -120,12 +120,20 @@ def download_secure_asset(
                 )
 
         # Pin resolved IP check via response peer socket check after connecting
+        req_headers = {
+            "User-Agent": "Mozilla/5.0 (compatible; NewsPilotAI-Worker/1.0; +https://newspilot.ai)",
+            "Accept": (
+                "image/webp,image/png,image/jpeg,image/*;q=0.9,*/*;q=0.5"
+                if allowed_formats & {"png", "jpg", "webp"}
+                else "audio/*,*/*;q=0.8"
+            ),
+        }
         with requests.get(
             current_url,
             stream=True,
             allow_redirects=False,
             timeout=timeout,
-            headers={"User-Agent": "NewsPilotAI-Worker/1.0 (+https://newspilot.ai)"},
+            headers=req_headers,
         ) as resp:
             if resp.is_redirect or resp.status_code in {301, 302, 303, 307, 308}:
                 location = resp.headers.get("Location")

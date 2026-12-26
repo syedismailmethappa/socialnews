@@ -320,6 +320,11 @@ export const newspilotApi = {
       apiClient.post(`/videos/${id}/render/`, { dry_run: payload.dry_run ?? true, schedule: false }),
     retry: (id: string, payload: { dry_run?: boolean } = { dry_run: true }) =>
       apiClient.post(`/videos/${id}/retry/`, { dry_run: payload.dry_run ?? true, schedule: false }),
+    uploadImage: (id: string, formData: FormData) =>
+      apiClient.post(`/videos/${id}/upload-image/`, formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 30000,
+      }),
     status: (id: string) => apiClient.get(`/videos/${id}/status/`),
   },
   instagram: {

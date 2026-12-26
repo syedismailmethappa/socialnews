@@ -19,6 +19,7 @@ import {
   Sliders,
   Subtitles,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
@@ -171,10 +172,83 @@ const FALLBACK_TEMPLATES: VideoBroadcastTemplate[] = [
   },
 ];
 
+const DEFAULT_BRAND_NAME = 'ISMA NEWS';
+
 const DEFAULT_CLOSING_CTA: Record<LanguageCode, string> = {
   en: 'Follow for daily news updates',
   ta: 'தினசரி செய்தி புதுப்பிப்புகளுக்கு பின்தொடரவும்',
   hi: 'दैनिक समाचार अपडेट के लिए फ़ॉलो करें',
+};
+
+const BADGE_DEFAULT_BY_LANG: Record<LanguageCode, string> = {
+  en: 'VERIFIED UPDATE',
+  ta: 'சரிபார்க்கப்பட்ட செய்தி',
+  hi: 'सत्यापित समाचार',
+};
+
+const BREAKING_BADGE_BY_LANG: Record<LanguageCode, string> = {
+  en: 'BREAKING NEWS',
+  ta: 'முக்கிய செய்தி',
+  hi: 'ब्रेकिंग न्यूज़',
+};
+
+const CATEGORY_BADGES_BY_LANG: Record<string, Record<LanguageCode, string>> = {
+  breaking: { en: 'BREAKING NEWS', ta: 'முக்கிய செய்தி', hi: 'ब्रेकिंग न्यूज़' },
+  news: { en: 'NEWS UPDATE', ta: 'செய்தி புதுப்பிப்பு', hi: 'समाचार अपडेट' },
+  daily_recap: { en: 'DAILY RECAP', ta: 'இன்றைய முக்கிய செய்திகள்', hi: 'दैनिक समाचार सार' },
+  general: { en: 'TOP STORY', ta: 'முதன்மைச் செய்தி', hi: 'प्रमुख खबर' },
+  technology: { en: 'TECH UPDATE', ta: 'தொழில்நுட்பம்', hi: 'टेक अपडेट' },
+  tech: { en: 'TECH UPDATE', ta: 'தொழில்நுட்பம்', hi: 'टेक अपडेट' },
+  ai: { en: 'AI & TECH', ta: 'செயற்கை நுண்ணறிவு', hi: 'एआई और टेक' },
+  science: { en: 'SCIENCE', ta: 'அறிவியல்', hi: 'विज्ञान' },
+  business: { en: 'BUSINESS', ta: 'வணிகம்', hi: 'व्यापार' },
+  finance: { en: 'FINANCE', ta: 'நிதிச் செய்திகள்', hi: 'वित्त समाचार' },
+  economy: { en: 'ECONOMY', ta: 'பொருளாதாரம்', hi: 'अर्थव्यवस्था' },
+  markets: { en: 'MARKETS', ta: 'பங்குச் சந்தை', hi: 'बाज़ार' },
+  politics: { en: 'POLITICS', ta: 'அரசியல்', hi: 'राजनीति' },
+  world: { en: 'WORLD NEWS', ta: 'உலகச் செய்திகள்', hi: 'विश्व समाचार' },
+  international: { en: 'WORLD NEWS', ta: 'உலகச் செய்திகள்', hi: 'विश्व समाचार' },
+  india: { en: 'INDIA NEWS', ta: 'இந்தியச் செய்திகள்', hi: 'भारत समाचार' },
+  national: { en: 'NATIONAL', ta: 'தேசியச் செய்திகள்', hi: 'राष्ट्रीय' },
+  tamil_nadu: { en: 'TAMIL NADU', ta: 'தமிழ்நாடு', hi: 'तमिलनाडु' },
+  regional: { en: 'REGIONAL', ta: 'மாநிலச் செய்திகள்', hi: 'क्षेत्रीय' },
+  sports: { en: 'SPORTS', ta: 'விளையாட்டு', hi: 'खेल' },
+  entertainment: { en: 'ENTERTAINMENT', ta: 'பொழுதுபோக்கு', hi: 'मनोरंजन' },
+  health: { en: 'HEALTH', ta: 'நலம் & மருத்துவம்', hi: 'स्वास्थ्य' },
+  education: { en: 'EDUCATION', ta: 'கல்வி', hi: 'शिक्षा' },
+  weather: { en: 'WEATHER', ta: 'வானிலை', hi: 'मौसम' },
+  environment: { en: 'CLIMATE', ta: 'சுற்றுச்சூழல்', hi: 'पर्यावरण' },
+  crime: { en: 'CRIME', ta: 'குற்றச் செய்தி', hi: 'अपराध' },
+  auto: { en: 'AUTO', ta: 'ஆட்டோமொபைல்', hi: 'ऑटो' },
+  lifestyle: { en: 'LIFESTYLE', ta: 'வாழ்க்கை முறை', hi: 'लाइफस्टाइल' },
+};
+
+function localizeCategoryBadge(category: string | undefined, language: LanguageCode, templateId: string): string {
+  const raw = (category || '').trim();
+  const key = raw.toLowerCase().replace(/-/g, '_').replace(/&/g, '').replace(/\s+/g, '_');
+  if (templateId === 'breaking_news' && (!key || key === 'news' || key === 'general' || key === 'daily_recap' || key === 'top_story')) {
+    return BREAKING_BADGE_BY_LANG[language];
+  }
+  if (CATEGORY_BADGES_BY_LANG[key]) {
+    return CATEGORY_BADGES_BY_LANG[key][language];
+  }
+  for (const [dictKey, labels] of Object.entries(CATEGORY_BADGES_BY_LANG)) {
+    if (dictKey.length >= 4 && key.includes(dictKey)) {
+      return labels[language];
+    }
+  }
+  if (raw) {
+    return language === 'en' ? raw.replace(/_/g, ' ').toUpperCase() : raw.replace(/_/g, ' ');
+  }
+  if (templateId === 'breaking_news') return BREAKING_BADGE_BY_LANG[language];
+  if (templateId === 'tamil_news' && language === 'ta') return 'தமிழ் செய்தி';
+  return BADGE_DEFAULT_BY_LANG[language];
+}
+
+const SOURCE_LABEL_BY_LANG: Record<LanguageCode, string> = {
+  en: 'SOURCE',
+  ta: 'ஆதாரம்',
+  hi: 'स्रोत',
 };
 
 const PIPELINE_STEPS: { status: VideoProject['status']; label: string }[] = [
@@ -231,6 +305,8 @@ export function VideoStudioPage() {
   const [busy, setBusy] = useState<string | null>(null);
   const [newArticleId, setNewArticleId] = useState(requestedArticleId || '');
   const [newLang, setNewLang] = useState<LanguageCode>(requestedLang || 'en');
+  const [uploadLicense, setUploadLicense] = useState('Licensed / Owned');
+  const [uploadCredit, setUploadCredit] = useState('');
 
   const pollTimerRef = useRef<number | null>(null);
   const lastFetchedMediaForRef = useRef<string | null>(null);
@@ -407,6 +483,12 @@ export function VideoStudioPage() {
           data.ffprobe_report && typeof data.ffprobe_report === 'object'
             ? (data.ffprobe_report as Record<string, unknown>)
             : current.ffprobeReport,
+        imageDiagnostics: Array.isArray(data.image_diagnostics)
+          ? (data.image_diagnostics as VideoProject['imageDiagnostics'])
+          : current.imageDiagnostics,
+        articleImageStatus: Array.isArray(data.article_image_status)
+          ? (data.article_image_status as VideoProject['articleImageStatus'])
+          : current.articleImageStatus,
         activeJob: rawJob
           ? {
               id: String(rawJob.id || ''),
@@ -689,14 +771,83 @@ export function VideoStudioPage() {
     setDesign((prev) => ({ ...prev, ...patch }));
   };
 
+  const handleUploadImage = async (file: File | null | undefined, target: 'scene' | 'background' | 'logo', sceneId?: string) => {
+    if (!file || !project) return;
+    if (isDemoMode) {
+      toast.info('Manual image uploads require signing in to Django with Cloudinary configured.');
+      return;
+    }
+    const allowedTypes = ['image/png', 'image/jpeg', 'image/webp'];
+    if (!allowedTypes.includes(file.type)) {
+      toast.error('Upload a PNG, JPEG, or WebP image file.');
+      return;
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      toast.error('Image exceeds the 15 MB limit.');
+      return;
+    }
+    const key = target === 'scene' ? `upload-scene-${sceneId}` : `upload-${target}`;
+    setBusy(key);
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      formData.append('target', target);
+      if (target === 'scene' && sceneId) formData.append('scene_id', sceneId);
+      formData.append('license_name', uploadLicense.trim() || 'Manual Upload (Licensed)');
+      formData.append('attribution_text', uploadCredit.trim());
+      const resp = await newspilotApi.videos.uploadImage(project.id, formData);
+      const data = resp.data as Record<string, unknown>;
+      const uploadedUrl = String(data.url || '');
+      if (data.project && typeof data.project === 'object') {
+        const updatedProj = mapApiVideoProject(data.project as Record<string, unknown>);
+        upsertVideoProject(updatedProj);
+        setDesign(updatedProj.designSettings || {});
+      } else if (uploadedUrl) {
+        if (target === 'logo') updateDesign({ brand_logo_url: uploadedUrl });
+        else if (target === 'background') updateDesign({ background_image_url: uploadedUrl });
+        else if (target === 'scene' && sceneId) {
+          updateDesign({
+            scene_image_overrides: { ...(design.scene_image_overrides || {}), [sceneId]: uploadedUrl },
+          });
+        }
+      }
+      toast.success(
+        target === 'logo'
+          ? 'Channel logo uploaded and saved.'
+          : target === 'scene'
+          ? 'Scene photo uploaded and linked.'
+          : 'Default Reel background photo uploaded and saved.'
+      );
+      void refreshMediaAndDrafts();
+    } catch (err) {
+      toast.error(extractApiError(err, 'Image upload failed.').message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   // Resolved effective preview colors/typography (mirrors workers/video_templates.py)
   const effPrimary = design.primary_color || activeTemplate.primary_color;
   const effSecondary = design.secondary_color || activeTemplate.secondary_color;
   const effAccent = design.accent_color || activeTemplate.accent_color;
   const effText = design.text_color || activeTemplate.text_color;
   const effMuted = design.muted_color || activeTemplate.muted_color;
-  const effBrandName = design.brand_name || brandKit.brandName || 'NewsPilot AI';
-  const effHandle = (design.instagram_handle || brandKit.instagramUsername || '').replace(/^@?/, (m) => (m || design.instagram_handle || brandKit.instagramUsername ? '@' : ''));
+  const normalizedBkName =
+    brandKit.brandName && !['my newsroom', 'newspilot ai'].includes(brandKit.brandName.trim().toLowerCase())
+      ? brandKit.brandName.trim()
+      : '';
+  const effBrandName = (design.brand_name ?? '').trim() || normalizedBkName || DEFAULT_BRAND_NAME;
+  const brandMonogram =
+    effBrandName
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((p) => p[0])
+      .join('')
+      .toUpperCase() || 'IN';
+  const effHandle = (design.instagram_handle || brandKit.instagramUsername || '').replace(/^@?/, (m) =>
+    m || design.instagram_handle || brandKit.instagramUsername ? '@' : ''
+  );
   const effLogoUrl = design.brand_logo_url || brandKit.logoUrl || '';
   const effSubPos = design.subtitle_position || 'middle_safe';
   const effHeadlinePx = design.headline_font_size ?? activeTemplate.headline_font_size;
@@ -704,12 +855,25 @@ export function VideoStudioPage() {
   const effCtaText = design.closing_cta_text || DEFAULT_CLOSING_CTA[language];
   const effHighlight = design.subtitle_highlight_enabled ?? true;
   const availableImages = project?.availableArticleImages || [];
+  const linkedArticleCategory = useMemo(() => {
+    const firstId = project?.sourceArticleIds?.[0];
+    return articles.find((a) => a.id === firstId)?.category || project?.videoType || 'news';
+  }, [articles, project?.sourceArticleIds, project?.videoType]);
+  const effBadgeLabel = localizeCategoryBadge(linkedArticleCategory, language, templateId);
   const activeScene = scenes[activeSceneIndex] ?? scenes[0];
+  const activeImgOption = availableImages[activeSceneIndex % Math.max(1, availableImages.length)];
   const sceneImageUrl =
     (activeScene && design.scene_image_overrides?.[activeScene.id]) ||
-    availableImages[activeSceneIndex % Math.max(1, availableImages.length)]?.url ||
+    activeImgOption?.url ||
     design.background_image_url ||
     '';
+  const activePhotoCredit =
+    (activeScene && design.scene_image_overrides?.[activeScene.id] && uploadCredit) ||
+    activeImgOption?.publisher ||
+    activeScene?.sourceCredit ||
+    '';
+  const articleImgStatus = project?.articleImageStatus || [];
+  const imageDiags = project?.imageDiagnostics || [];
 
   const isJobActive = Boolean(
     project?.activeJob && (project.activeJob.status === 'queued' || project.activeJob.status === 'leased')
@@ -734,7 +898,9 @@ export function VideoStudioPage() {
     .split(/\s+/)
     .filter(Boolean)
     .slice(0, language === 'en' ? 6 : 4);
-  const subtitleBottomPx = effSubPos === 'upper_safe' ? '26%' : effSubPos === 'lower_safe' ? '15.5%' : '20.5%';
+  // Exact 1080x1920 MarginV parity with workers/video_templates.py SUBTITLE_POSITION_MARGIN_V
+  const subtitleBottomPx =
+    effSubPos === 'upper_safe' ? '26.6%' : effSubPos === 'lower_safe' ? '19.1%' : '23.2%';
   const previewProgressPct = Math.round(((activeSceneIndex + 1) / Math.max(1, scenes.length + 1)) * 100);
 
   return (
@@ -1006,116 +1172,211 @@ export function VideoStudioPage() {
                 {previewMode === 'video' && project.outputMediaUrl ? (
                   <video src={project.outputMediaUrl} controls className="w-full h-full object-cover" />
                 ) : previewMode === 'closing' ? (
-                  <div className="relative w-full h-full flex flex-col items-center justify-center p-6 text-center">
-                    <div className="absolute top-0 left-0 right-0 h-1" style={{ backgroundColor: effAccent }} />
-                    {effLogoUrl ? (
-                      <img
-                        src={effLogoUrl}
-                        alt={effBrandName}
-                        referrerPolicy="no-referrer"
-                        className="w-16 h-16 rounded-xl object-contain bg-white/95 p-1.5 mb-4"
-                      />
-                    ) : (
+                  <div
+                    className="relative w-full h-full flex flex-col items-center justify-center px-5 text-center overflow-hidden"
+                    style={{
+                      background: `radial-gradient(circle at 50% 42%, ${effAccent}30 0%, transparent 55%), linear-gradient(180deg, ${effPrimary} 0%, ${effSecondary} 100%)`,
+                    }}
+                  >
+                    <div className="absolute top-0 left-0 right-0 h-1.5" style={{ backgroundColor: effAccent }} />
+                    {/* Broadcast signal halo rings */}
+                    <div
+                      className="relative flex items-center justify-center mb-4"
+                      style={{ width: '96px', height: '96px' }}
+                    >
                       <div
-                        className="w-16 h-16 rounded-2xl flex items-center justify-center font-display font-bold text-2xl text-white mb-4"
-                        style={{ backgroundColor: effAccent }}
-                      >
-                        {effBrandName
-                          .split(/\s+/)
-                          .slice(0, 2)
-                          .map((p) => p[0])
-                          .join('')
-                          .toUpperCase() || 'NP'}
-                      </div>
-                    )}
-                    <p className="font-display font-bold text-xl" style={{ color: effText }}>
+                        className="absolute inset-0 rounded-full opacity-25"
+                        style={{ border: `1.5px solid ${effAccent}` }}
+                      />
+                      <div
+                        className="absolute inset-2 rounded-full opacity-45"
+                        style={{ border: `1.5px solid ${effAccent}` }}
+                      />
+                      {effLogoUrl ? (
+                        <img
+                          src={effLogoUrl}
+                          alt={effBrandName}
+                          referrerPolicy="no-referrer"
+                          className="relative w-14 h-14 rounded-xl object-contain bg-white/95 p-1.5 shadow-lg"
+                        />
+                      ) : (
+                        <div
+                          className="relative w-14 h-14 rounded-xl flex items-center justify-center font-display font-black text-xl text-white shadow-lg border"
+                          style={{ backgroundColor: effAccent, borderColor: 'rgba(255,255,255,0.45)' }}
+                        >
+                          {brandMonogram}
+                          <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-white" />
+                        </div>
+                      )}
+                    </div>
+                    <p className="font-display font-extrabold text-xl tracking-wide" style={{ color: effText }}>
                       {effBrandName}
                     </p>
                     {effHandle && (
-                      <p className="text-xs font-semibold mt-1" style={{ color: effAccent }}>
+                      <p className="text-[11px] font-semibold mt-1" style={{ color: effAccent }}>
                         {effHandle}
                       </p>
                     )}
-                    <div className="w-12 h-0.5 rounded my-4" style={{ backgroundColor: effAccent }} />
-                    <p className="text-sm font-semibold leading-snug max-w-[210px]" style={{ color: effText }}>
+                    <div className="w-12 h-0.5 rounded my-3.5" style={{ backgroundColor: effAccent }} />
+                    <p className="text-xs font-semibold leading-snug max-w-[215px]" style={{ color: effText }}>
                       {effCtaText}
                     </p>
-                    <p className="absolute bottom-14 text-[9px] px-4" style={{ color: effMuted }}>
-                      Sources: {scenes[0]?.sourceCredit || 'Verified Source'}
+                    <p
+                      className="absolute left-[5.9%] right-[5.9%] text-[9px] truncate"
+                      style={{ top: '82.9%', color: effMuted }}
+                    >
+                      {SOURCE_LABEL_BY_LANG[language]}: {scenes[0]?.sourceCredit || 'Verified Source'}
                     </p>
                     <div
-                      className="absolute bottom-9 left-4 right-4 h-1 rounded-full"
-                      style={{ backgroundColor: effAccent }}
-                    />
+                      className="absolute left-[5.9%] right-[5.9%] rounded-full overflow-hidden"
+                      style={{ top: '89.2%', height: '0.52%', backgroundColor: 'rgba(255,255,255,0.22)' }}
+                    >
+                      <div className="h-full w-full" style={{ backgroundColor: effAccent }} />
+                    </div>
                   </div>
                 ) : (
                   <>
-                    {/* Background photo or template accent backdrop */}
+                    {/* Ambient blurred-photo aura backdrop matching render_scene_background */}
                     {sceneImageUrl && (
                       <img
                         src={sceneImageUrl}
-                        alt={activeScene?.headline || 'Scene visual'}
+                        alt=""
+                        aria-hidden="true"
                         referrerPolicy="no-referrer"
-                        className="absolute inset-0 w-full h-full object-cover object-top"
+                        className="absolute inset-0 w-full h-full object-cover blur-md scale-110 opacity-40"
                       />
                     )}
-                    {/* Broadcast top & bottom gradient scrims matching Pillow renderer */}
                     <div
                       className="absolute inset-0"
                       style={{
                         background: sceneImageUrl
-                          ? `linear-gradient(180deg, ${effPrimary}D9 0%, ${effPrimary}33 24%, ${effPrimary}55 40%, ${effPrimary}E6 66%, ${effPrimary}F7 100%)`
-                          : `radial-gradient(circle at ${activeSceneIndex % 2 === 0 ? '25% 26%' : '75% 26%'}, ${effAccent}38 0%, transparent 55%), linear-gradient(180deg, ${effPrimary} 0%, ${effSecondary} 100%)`,
+                          ? `linear-gradient(180deg, ${effPrimary}EE 0%, ${effPrimary}C4 22%, ${effPrimary}D4 50%, ${effPrimary}F0 72%, ${effSecondary}FA 100%)`
+                          : `radial-gradient(circle at ${activeSceneIndex % 2 === 0 ? '25% 24%' : '75% 24%'}, ${effAccent}30 0%, transparent 55%), linear-gradient(180deg, ${effPrimary} 0%, ${effSecondary} 100%)`,
                       }}
                     />
 
                     {/* Top Accent Hairline */}
-                    <div className="absolute top-0 left-0 right-0 h-1" style={{ backgroundColor: effAccent }} />
+                    <div className="absolute top-0 left-0 right-0 h-1.5" style={{ backgroundColor: effAccent }} />
 
-                    {/* Top Channel Bar (y~84..168) */}
-                    <div className="absolute top-5 left-4 right-4 flex items-center justify-between">
+                    {/* Top Channel Header (y=76..176 -> 4.0%..9.2%) */}
+                    <div
+                      className="absolute left-[5.9%] right-[5.9%] flex items-center justify-between gap-2"
+                      style={{ top: '4.0%', height: '5.2%' }}
+                    >
                       <div className="flex items-center gap-2 min-w-0">
                         {effLogoUrl ? (
                           <img
                             src={effLogoUrl}
                             alt={effBrandName}
                             referrerPolicy="no-referrer"
-                            className="w-6 h-6 rounded bg-white/95 object-contain p-0.5 shrink-0"
+                            className="w-6 h-6 rounded-md bg-white/95 object-contain p-0.5 shrink-0"
                           />
                         ) : (
-                          <div className="w-1 h-5 rounded" style={{ backgroundColor: effAccent }} />
+                          <div
+                            className="relative w-6 h-6 rounded-md flex items-center justify-center font-display font-black text-[9px] text-white shrink-0 border"
+                            style={{ backgroundColor: effAccent, borderColor: 'rgba(255,255,255,0.45)' }}
+                          >
+                            {brandMonogram}
+                            <span className="absolute top-0.5 right-0.5 w-1 h-1 rounded-full bg-white" />
+                          </div>
                         )}
-                        <span className="text-[11px] font-bold truncate" style={{ color: effText }}>
-                          {effBrandName}
-                        </span>
+                        <div className="min-w-0 leading-tight">
+                          <p className="text-[11px] font-extrabold tracking-wide truncate" style={{ color: effText }}>
+                            {effBrandName}
+                          </p>
+                          {effHandle && (
+                            <p className="text-[7px] font-mono truncate opacity-85" style={{ color: effMuted }}>
+                              {effHandle}
+                            </p>
+                          )}
+                        </div>
                       </div>
-                      {effHandle && (
-                        <span className="text-[8px] font-mono shrink-0" style={{ color: effMuted }}>
-                          {effHandle}
-                        </span>
-                      )}
+                      <span
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[7px] font-bold uppercase tracking-wider shrink-0 border"
+                        style={{
+                          backgroundColor: templateId === 'breaking_news' ? `${effAccent}EE` : 'rgba(255,255,255,0.12)',
+                          borderColor: templateId === 'breaking_news' ? effAccent : 'rgba(255,255,255,0.22)',
+                          color: '#FFFFFF',
+                        }}
+                      >
+                        <span
+                          className="w-1 h-1 rounded-full"
+                          style={{ backgroundColor: templateId === 'breaking_news' ? '#FFFFFF' : effAccent }}
+                        />
+                        {templateId === 'breaking_news' ? 'LIVE' : 'HD'}
+                      </span>
                     </div>
 
-                    {/* Sliding Category Badge + Date (y~196..258) */}
-                    <div className="absolute top-12 left-4 right-4 flex items-center gap-2">
+                    {/* Localized EN/TA/HI Category Badge + Date (y=194..252 -> 10.1%..13.1%) */}
+                    <div
+                      className="absolute left-[5.9%] right-[5.9%] flex items-center gap-2"
+                      style={{ top: '10.1%', height: '3.0%' }}
+                    >
                       <span
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[8px] font-bold uppercase tracking-wide"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[7.5px] font-bold tracking-wide truncate max-w-[68%]"
                         style={{ backgroundColor: effAccent, color: activeTemplate.badge_text_color }}
                       >
                         <span
-                          className="w-1.5 h-1.5 rounded-full"
+                          className="w-1.5 h-1.5 rounded-full shrink-0"
                           style={{ backgroundColor: activeTemplate.badge_text_color }}
                         />
-                        {activeTemplate.default_badge}
+                        <span className="truncate">{effBadgeLabel}</span>
                       </span>
-                      <span className="text-[8px]" style={{ color: effMuted }}>
+                      <span className="text-[7.5px] font-medium shrink-0" style={{ color: effMuted }}>
                         {new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}
                       </span>
                     </div>
 
-                    {/* Headline & Supporting Zone (strictly above subtitle safe band!) */}
+                    {/* Dedicated 35.9% Broadcast Media Stage (y=268..958 -> top 14.0%, height 35.9%) */}
+                    <div
+                      className="absolute left-[5.9%] right-[5.9%] rounded-lg overflow-hidden"
+                      style={{
+                        top: '14.0%',
+                        height: '35.9%',
+                        border: `1.5px solid ${effAccent}99`,
+                        background: sceneImageUrl
+                          ? '#05080F'
+                          : `radial-gradient(circle at 28% 35%, ${effAccent}42 0%, transparent 58%), radial-gradient(circle at 76% 72%, ${effAccent}24 0%, transparent 55%), linear-gradient(135deg, ${effPrimary} 0%, ${effSecondary} 100%)`,
+                      }}
+                    >
+                      {sceneImageUrl ? (
+                        <img
+                          src={sceneImageUrl}
+                          alt={activeScene?.headline || 'Scene visual'}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover object-top"
+                        />
+                      ) : (
+                        <div className="w-full h-full flex flex-col items-center justify-center p-4 text-center relative">
+                          <div
+                            className="w-16 h-16 rounded-full border-2 flex items-center justify-center mb-2"
+                            style={{ borderColor: `${effAccent}88`, backgroundColor: `${effAccent}18` }}
+                          >
+                            <ImageIcon className="w-7 h-7" style={{ color: effAccent }} />
+                          </div>
+                          <p className="text-[8px] font-bold uppercase tracking-widest" style={{ color: effText }}>
+                            {effBadgeLabel}
+                          </p>
+                          <p className="text-[7px] mt-1 max-w-[160px] opacity-80" style={{ color: effMuted }}>
+                            Add a licensed photo or upload one below
+                          </p>
+                        </div>
+                      )}
+                      {sceneImageUrl && activePhotoCredit && (
+                        <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/80 via-black/35 to-transparent px-2 py-1 flex items-center justify-end">
+                          <span className="text-[6.5px] font-medium text-white/90 truncate">
+                            Photo: {activePhotoCredit}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Headline & Supporting Zone tightly anchored beneath media stage (y=986..1278 -> 51.4%..66.6%) */}
                     {activeScene && (
-                      <div className="absolute left-4 right-4" style={{ top: '36%', maxHeight: '28%' }}>
+                      <div
+                        className="absolute left-[5.9%] right-[5.9%] overflow-hidden"
+                        style={{ top: '51.4%', maxHeight: '15.2%' }}
+                      >
                         <div className="flex items-stretch gap-2">
                           <div className="w-1 rounded shrink-0" style={{ backgroundColor: effAccent }} />
                           <div className="min-w-0 space-y-1">
@@ -1123,7 +1384,7 @@ export function VideoStudioPage() {
                               className="font-display font-bold leading-tight line-clamp-3"
                               style={{
                                 color: effText,
-                                fontSize: `${Math.round(effHeadlinePx * 0.25)}px`,
+                                fontSize: `${Math.round(effHeadlinePx * 0.21)}px`,
                                 textShadow: '0 1px 6px rgba(0,0,0,0.65)',
                               }}
                             >
@@ -1131,8 +1392,11 @@ export function VideoStudioPage() {
                             </p>
                             {activeScene.onScreenText && activeScene.onScreenText !== activeScene.headline && (
                               <p
-                                className="leading-snug line-clamp-2"
-                                style={{ color: effMuted, fontSize: `${Math.round((design.supporting_font_size ?? activeTemplate.supporting_font_size) * 0.26)}px` }}
+                                className="leading-snug line-clamp-1"
+                                style={{
+                                  color: effMuted,
+                                  fontSize: `${Math.round((design.supporting_font_size ?? activeTemplate.supporting_font_size) * 0.23)}px`,
+                                }}
                               >
                                 {activeScene.onScreenText}
                               </p>
@@ -1142,17 +1406,17 @@ export function VideoStudioPage() {
                       </div>
                     )}
 
-                    {/* Dedicated Lower-Middle Subtitle Safe Zone (ASS BorderStyle=3 style!) */}
+                    {/* Dedicated Lower-Middle Subtitle Safe Zone (exact MarginV % match!) */}
                     {sampleSubWords.length > 0 && (
                       <div
-                        className="absolute left-4 right-7 flex justify-center pointer-events-none"
+                        className="absolute left-[5.9%] right-[12.2%] flex justify-center pointer-events-none"
                         style={{ bottom: subtitleBottomPx }}
                       >
                         <div
-                          className="rounded px-2.5 py-1 text-center font-bold leading-snug"
+                          className="rounded px-2 py-1 text-center font-bold leading-snug"
                           style={{
                             backgroundColor: `${activeTemplate.subtitle_bg_color}D4`,
-                            fontSize: `${Math.round(effSubPx * 0.23)}px`,
+                            fontSize: `${Math.round(effSubPx * 0.22)}px`,
                             color: '#FFFFFF',
                           }}
                         >
@@ -1168,26 +1432,31 @@ export function VideoStudioPage() {
                       </div>
                     )}
 
-                    {/* Lower-Third Source Attribution (y~1600..1686) */}
+                    {/* High-Contrast Lower-Third Source Attribution (y=1592..1686 -> 82.9%..87.8%) */}
                     <div
-                      className="absolute bottom-11 left-4 right-7 rounded border px-2 py-1.5 flex items-center justify-between text-[8px]"
+                      className="absolute left-[5.9%] right-[12.2%] rounded border px-2 flex items-center justify-between text-[7.5px]"
                       style={{
-                        backgroundColor: `${effPrimary}D9`,
-                        borderColor: `${effAccent}70`,
+                        top: '82.9%',
+                        height: '4.9%',
+                        backgroundColor: `${effPrimary}E8`,
+                        borderColor: `${effAccent}75`,
                         borderLeftWidth: '3px',
                         borderLeftColor: effAccent,
                       }}
                     >
-                      <span className="truncate pr-2" style={{ color: effMuted }}>
-                        SOURCE: {activeScene?.sourceCredit || 'Verified Source'}
+                      <span className="truncate pr-2 font-medium" style={{ color: effText }}>
+                        {SOURCE_LABEL_BY_LANG[language]}: {activeScene?.sourceCredit || 'Verified Source'}
                       </span>
                       <span className="font-mono font-bold shrink-0" style={{ color: effAccent }}>
                         {String(activeSceneIndex + 1).padStart(2, '0')} / {String(Math.max(1, scenes.length)).padStart(2, '0')}
                       </span>
                     </div>
 
-                    {/* Animated Progress Bar Track (y~1712..1720) */}
-                    <div className="absolute bottom-7 left-4 right-4 h-1 rounded-full bg-white/25 overflow-hidden">
+                    {/* Animated Progress Bar Track (y=1712..1722 -> 89.2%) */}
+                    <div
+                      className="absolute left-[5.9%] right-[5.9%] rounded-full overflow-hidden"
+                      style={{ top: '89.2%', height: '0.52%', backgroundColor: 'rgba(255,255,255,0.24)' }}
+                    >
                       <div
                         className="h-full transition-all duration-500"
                         style={{ width: `${previewProgressPct}%`, backgroundColor: effAccent }}
@@ -1310,9 +1579,9 @@ export function VideoStudioPage() {
                     <div>
                       <label className="block text-[11px] font-medium text-slate-500 mb-1">Channel brand name</label>
                       <input
-                        value={design.brand_name ?? brandKit.brandName ?? ''}
+                        value={design.brand_name ?? normalizedBkName ?? ''}
                         onChange={(e) => updateDesign({ brand_name: e.target.value })}
-                        placeholder="NewsPilot AI"
+                        placeholder={DEFAULT_BRAND_NAME}
                         className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs"
                       />
                     </div>
@@ -1321,18 +1590,38 @@ export function VideoStudioPage() {
                       <input
                         value={design.instagram_handle ?? brandKit.instagramUsername ?? ''}
                         onChange={(e) => updateDesign({ instagram_handle: e.target.value })}
-                        placeholder="@newspilot"
+                        placeholder="@ismanews"
                         className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs"
                       />
                     </div>
-                    <div className="sm:col-span-2">
-                      <label className="block text-[11px] font-medium text-slate-500 mb-1">Brand logo HTTPS URL (optional)</label>
-                      <input
-                        value={design.brand_logo_url ?? brandKit.logoUrl ?? ''}
-                        onChange={(e) => updateDesign({ brand_logo_url: e.target.value })}
-                        placeholder="https://res.cloudinary.com/.../logo.png"
-                        className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs font-mono"
-                      />
+                    <div className="sm:col-span-2 space-y-1.5">
+                      <label className="block text-[11px] font-medium text-slate-500">Brand logo HTTPS URL or Upload (PNG / JPG / WebP)</label>
+                      <div className="flex items-center gap-2">
+                        <input
+                          value={design.brand_logo_url ?? brandKit.logoUrl ?? ''}
+                          onChange={(e) => updateDesign({ brand_logo_url: e.target.value })}
+                          placeholder="https://res.cloudinary.com/.../logo.png (optional — uses geometric emblem if blank)"
+                          className="flex-1 rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs font-mono"
+                        />
+                        <label
+                          className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 dark:border-[#1F2A40] text-xs font-medium cursor-pointer hover:bg-slate-100 dark:hover:bg-[#151E30] shrink-0 ${
+                            busy === 'upload-logo' || isDemoMode ? 'opacity-50 pointer-events-none' : ''
+                          }`}
+                        >
+                          {busy === 'upload-logo' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                          <span>Upload Logo</span>
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            className="hidden"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              e.target.value = '';
+                              void handleUploadImage(file, 'logo');
+                            }}
+                          />
+                        </label>
+                      </div>
                     </div>
                     <div className="sm:col-span-2 grid grid-cols-3 gap-3">
                       <label className="space-y-1 text-[11px] text-slate-500">
@@ -1426,12 +1715,48 @@ export function VideoStudioPage() {
                     </div>
                   </div>
 
-                  {/* Background Image Picker (Real article photos!) */}
-                  <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-5 space-y-3">
-                    <div className="flex items-center gap-2 text-xs font-semibold">
-                      <ImageIcon className="w-4 h-4 text-[#3B82F6]" />
-                      <span>Background News Imagery</span>
+                  {/* Background News Imagery, Manual Upload & Availability Diagnostics */}
+                  <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-5 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs font-semibold">
+                        <ImageIcon className="w-4 h-4 text-[#3B82F6]" />
+                        <span>News Media Stage Imagery (35.9% Canvas) & Diagnostics</span>
+                      </div>
+                      <label
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold cursor-pointer hover:bg-blue-600 ${
+                          busy === 'upload-background' || isDemoMode ? 'opacity-50 pointer-events-none' : ''
+                        }`}
+                      >
+                        {busy === 'upload-background' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                        <span>Upload Licensed Photo</span>
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          className="hidden"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            e.target.value = '';
+                            void handleUploadImage(file, 'background');
+                          }}
+                        />
+                      </label>
                     </div>
+
+                    <div className="grid sm:grid-cols-2 gap-2.5">
+                      <input
+                        value={uploadLicense}
+                        onChange={(e) => setUploadLicense(e.target.value)}
+                        placeholder="License (e.g. CC-BY 4.0 / Owned / Reuters)"
+                        className="rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-1.5 text-xs"
+                      />
+                      <input
+                        value={uploadCredit}
+                        onChange={(e) => setUploadCredit(e.target.value)}
+                        placeholder="Source / Photographer attribution credit"
+                        className="rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-1.5 text-xs"
+                      />
+                    </div>
+
                     {availableImages.length > 0 && (
                       <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                         {availableImages.map((img) => {
@@ -1449,19 +1774,76 @@ export function VideoStudioPage() {
                                 className="w-full h-full object-cover"
                               />
                               <span className="absolute bottom-0 inset-x-0 bg-black/70 text-white text-[9px] px-1.5 py-0.5 truncate">
-                                {img.publisher}
+                                {img.publisher}{img.license ? ` · ${img.license}` : ''}
                               </span>
                             </button>
                           );
                         })}
                       </div>
                     )}
+
                     <input
                       value={design.background_image_url || ''}
                       onChange={(e) => updateDesign({ background_image_url: e.target.value })}
-                      placeholder="Optional default licensed HTTPS image URL (leave blank to use article images or template motion backdrop)"
+                      placeholder="Optional default licensed HTTPS image URL (or upload above)"
                       className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs font-mono"
                     />
+
+                    {/* Article Image Availability Diagnostics */}
+                    {articleImgStatus.length > 0 && (
+                      <div className="rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-slate-50 dark:bg-[#090D16] p-3 space-y-1.5">
+                        <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                          Article Photo Availability
+                        </p>
+                        {articleImgStatus.map((item) => (
+                          <div key={item.article_id} className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <span className="truncate max-w-[260px] text-slate-600 dark:text-slate-300">{item.title}</span>
+                            <span
+                              className={`font-mono text-[10px] px-2 py-0.5 rounded ${
+                                item.has_image
+                                  ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                  : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                              }`}
+                            >
+                              {item.has_image ? 'Available (HTTPS)' : item.status === 'insecure_url' ? 'Blocked (non-HTTPS)' : 'Missing from RSS'}
+                            </span>
+                            {item.reason && <p className="w-full text-[10px] text-slate-500">{item.reason}</p>}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Per-Scene Worker Render Image Diagnostics */}
+                    {imageDiags.length > 0 && (
+                      <div className="rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-slate-50 dark:bg-[#090D16] p-3 space-y-1.5">
+                        <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                          Last Render Photo Diagnostics
+                        </p>
+                        {imageDiags.map((d) => {
+                          const ok = d.status === 'downloaded';
+                          return (
+                            <div key={`${d.scene_id}-${d.scene_index}`} className="text-[11px] space-y-0.5 border-b last:border-b-0 border-slate-200/70 dark:border-[#1F2A40] pb-1.5 last:pb-0">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-medium">
+                                  Scene {d.scene_index + 1} · {d.origin || 'none'}
+                                </span>
+                                <span
+                                  className={`font-mono text-[10px] px-2 py-0.5 rounded ${
+                                    ok
+                                      ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                      : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                  }`}
+                                >
+                                  {d.status}{d.dimensions ? ` · ${d.dimensions}` : ''}
+                                </span>
+                              </div>
+                              {d.reason && <p className="text-[10px] text-slate-500">Fallback reason: {d.reason}</p>}
+                              {d.photo_credit && <p className="text-[10px] text-slate-500">Credit: {d.photo_credit}</p>}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -1597,20 +1979,39 @@ export function VideoStudioPage() {
                             className="w-full rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-xs leading-relaxed"
                           />
 
-                          <input
-                            value={design.scene_image_overrides?.[scene.id] || ''}
-                            onClick={(e) => e.stopPropagation()}
-                            onChange={(e) =>
-                              updateDesign({
-                                scene_image_overrides: {
-                                  ...(design.scene_image_overrides || {}),
-                                  [scene.id]: e.target.value,
-                                },
-                              })
-                            }
-                            placeholder="Optional scene image HTTPS URL override (defaults to article photo)"
-                            className="w-full rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-1.5 text-[11px] font-mono"
-                          />
+                          <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                            <input
+                              value={design.scene_image_overrides?.[scene.id] || ''}
+                              onChange={(e) =>
+                                updateDesign({
+                                  scene_image_overrides: {
+                                    ...(design.scene_image_overrides || {}),
+                                    [scene.id]: e.target.value,
+                                  },
+                                })
+                              }
+                              placeholder="Optional scene image HTTPS URL override (defaults to article photo)"
+                              className="flex-1 rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-1.5 text-[11px] font-mono"
+                            />
+                            <label
+                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#1F2A40] text-[11px] font-medium cursor-pointer hover:bg-slate-100 dark:hover:bg-[#151E30] shrink-0 ${
+                                busy === `upload-scene-${scene.id}` || isDemoMode ? 'opacity-45 pointer-events-none' : ''
+                              }`}
+                            >
+                              {busy === `upload-scene-${scene.id}` ? <Loader2 className="w-3 h-3 animate-spin" /> : <Upload className="w-3 h-3" />}
+                              <span>Upload</span>
+                              <input
+                                type="file"
+                                accept="image/png,image/jpeg,image/webp"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const file = e.target.files?.[0];
+                                  e.target.value = '';
+                                  void handleUploadImage(file, 'scene', scene.id);
+                                }}
+                              />
+                            </label>
+                          </div>
                         </div>
                       ))}
                     </div>

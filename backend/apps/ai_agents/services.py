@@ -128,6 +128,79 @@ def _detect_sensitive(text: str) -> list[str]:
     return [kw for kw in SENSITIVE_KEYWORDS if kw in lowered]
 
 
+_IMG_SRC_RE = re.compile(r'<img[^>]+src=["\']([^"\']+)["\']', re.IGNORECASE)
+_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+_BLOCKED_IMG_FRAGMENTS = ("1x1", "pixel", "spacer", "badge", "logo", "favicon", "watermark", "shutterstock.com/preview", "gettyimages.com/detail")
+
+
+def _extract_rss_image_url(entry: dict[str, Any], source_name: str) -> tuple[str, str]:
+    """
+    Extract the best editorial HTTPS image URL from a parsed RSS/Atom entry.
+    Checks media:content, media:thumbnail, enclosures/links, and inline HTML <img>.
+    Returns (image_url, image_license_note).
+    """
+    candidates: list[tuple[int, str]] = []
+
+    def _consider(raw_url: Any, width_hint: int = 0) -> None:
+        url = str(raw_url or "").strip()
+        if not url:
+            return
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or not parsed.netloc:
+            return
+        low = url.lower()
+        if any(frag in low for frag in _BLOCKED_IMG_FRAGMENTS):
+            return
+        candidates.append((int(width_hint or 0), url[:600]))
+
+    for item in entry.get("media_content") or []:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        mime = str(item.get("type") or "").lower()
+        medium = str(item.get("medium") or "").lower()
+        if medium == "image" or mime.startswith("image/") or urlparse(url).path.lower().endswith(_IMAGE_EXTS):
+            try:
+                w = int(item.get("width") or 0)
+            except (TypeError, ValueError):
+                w = 0
+            _consider(url, w)
+
+    for thumb in entry.get("media_thumbnail") or []:
+        if isinstance(thumb, dict):
+            try:
+                w = int(thumb.get("width") or 0)
+            except (TypeError, ValueError):
+                w = 0
+            _consider(thumb.get("url"), w)
+
+    for link in (entry.get("enclosures") or []) + (entry.get("links") or []):
+        if not isinstance(link, dict):
+            continue
+        ltype = str(link.get("type") or "").lower()
+        rel = str(link.get("rel") or "").lower()
+        href = str(link.get("href") or link.get("url") or "").strip()
+        if ltype.startswith("image/") or (rel == "enclosure" and urlparse(href).path.lower().endswith(_IMAGE_EXTS)):
+            _consider(href, 0)
+
+    if not candidates:
+        html_blobs = [str(entry.get("summary") or "")]
+        for block in entry.get("content") or []:
+            if isinstance(block, dict) and block.get("value"):
+                html_blobs.append(str(block["value"]))
+        for blob in html_blobs:
+            for match in _IMG_SRC_RE.findall(blob):
+                _consider(match, 0)
+            if candidates:
+                break
+
+    if not candidates:
+        return "", ""
+    # Prefer widest high-resolution image when feed supplies width metadata
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    return candidates[0][1], f"RSS feed ({source_name}) — verify editorial rights"
+
+
 # Agent 1 — News Research Agent
 def collect_news_for_source(source: NewsSource, max_age_hours: int = 36) -> dict[str, int]:
     """Fetch RSS entries safely with per-hop SSRF validation, deduplication, and age filtering."""
@@ -195,6 +268,7 @@ def collect_news_for_source(source: NewsSource, max_age_hours: int = 36) -> dict
             source_region=source.region,
             entry_tags=entry_tags,
         )
+        rss_image_url, rss_image_license = _extract_rss_image_url(entry, source.name)
         article = NewsArticle.objects.create(
             workspace=source.workspace,
             primary_source=source,
@@ -206,6 +280,8 @@ def collect_news_for_source(source: NewsSource, max_age_hours: int = 36) -> dict
             category=classification["category"],
             region=classification["region"],
             language=source.language,
+            image_url=rss_image_url,
+            image_license=rss_image_license,
             published_at=published_at,
             is_duplicate=existing_dup is not None,
             duplicate_of=existing_dup,

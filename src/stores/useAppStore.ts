@@ -290,6 +290,40 @@ export function mapApiVideoProject(raw: Record<string, unknown>): VideoProject {
           license: String(img.license || ''),
         }))
       : [],
+    articleImageStatus: Array.isArray(raw.article_image_status)
+      ? (raw.article_image_status as Record<string, unknown>[]).map((item) => ({
+          article_id: String(item.article_id || ''),
+          title: String(item.title || ''),
+          publisher: String(item.publisher || ''),
+          has_image: Boolean(item.has_image),
+          image_url: String(item.image_url || ''),
+          image_license: String(item.image_license || ''),
+          status: (item.status as 'available' | 'missing' | 'insecure_url') || 'missing',
+          reason: String(item.reason || ''),
+        }))
+      : [],
+    imageDiagnostics: (() => {
+      const report =
+        raw.ffprobe_report && typeof raw.ffprobe_report === 'object'
+          ? (raw.ffprobe_report as Record<string, unknown>)
+          : {};
+      const list = Array.isArray(raw.image_diagnostics)
+        ? raw.image_diagnostics
+        : Array.isArray(report.image_diagnostics)
+        ? report.image_diagnostics
+        : [];
+      return (list as Record<string, unknown>[]).map((d) => ({
+        scene_id: String(d.scene_id || ''),
+        scene_index: Number(d.scene_index || 0),
+        origin: String(d.origin || ''),
+        source_url: String(d.source_url || ''),
+        status: String(d.status || ''),
+        reason: String(d.reason || ''),
+        photo_credit: String(d.photo_credit || ''),
+        file_bytes: Number(d.file_bytes || 0),
+        dimensions: String(d.dimensions || ''),
+      }));
+    })(),
     voiceConfigId: raw.voice_config ? String(raw.voice_config) : undefined,
     voiceId: raw.voice_id ? String(raw.voice_id) : undefined,
     voiceName: String(raw.voice_name || 'Default Workspace Voice'),

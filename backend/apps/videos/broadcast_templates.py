@@ -7,8 +7,34 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import urlparse
 
+DEFAULT_BRAND_NAME = "ISMA NEWS"
 ALLOWED_TRANSITIONS = {"crossfade", "slide", "fade", "cut"}
 ALLOWED_SUBTITLE_POSITIONS = {"upper_safe", "middle_safe", "lower_safe"}
+
+CATEGORY_BADGES_BY_LANG: dict[str, dict[str, str]] = {
+    "breaking": {"en": "BREAKING NEWS", "ta": "முக்கிய செய்தி", "hi": "ब्रेकिंग न्यूज़"},
+    "news": {"en": "NEWS UPDATE", "ta": "செய்தி புதுப்பிப்பு", "hi": "समाचार अपडेट"},
+    "daily_recap": {"en": "DAILY RECAP", "ta": "இன்றைய முக்கிய செய்திகள்", "hi": "दैनिक समाचार सार"},
+    "general": {"en": "TOP STORY", "ta": "முதன்மைச் செய்தி", "hi": "प्रमुख खबर"},
+    "technology": {"en": "TECH UPDATE", "ta": "தொழில்நுட்பம்", "hi": "टेक अपडेट"},
+    "tech": {"en": "TECH UPDATE", "ta": "தொழில்நுட்பம்", "hi": "टेक अपडेट"},
+    "ai": {"en": "AI & TECH", "ta": "செயற்கை நுண்ணறிவு", "hi": "एआई और टेक"},
+    "science": {"en": "SCIENCE", "ta": "அறிவியல்", "hi": "विज्ञान"},
+    "business": {"en": "BUSINESS", "ta": "வணிகம்", "hi": "व्यापार"},
+    "finance": {"en": "FINANCE", "ta": "நிதிச் செய்திகள்", "hi": "वित्त समाचार"},
+    "economy": {"en": "ECONOMY", "ta": "பொருளாதாரம்", "hi": "अर्थव्यवस्था"},
+    "markets": {"en": "MARKETS", "ta": "பங்குச் சந்தை", "hi": "बाज़ार"},
+    "politics": {"en": "POLITICS", "ta": "அரசியல்", "hi": "राजनीति"},
+    "world": {"en": "WORLD NEWS", "ta": "உலகச் செய்திகள்", "hi": "विश्व समाचार"},
+    "india": {"en": "INDIA NEWS", "ta": "இந்தியச் செய்திகள்", "hi": "भारत समाचार"},
+    "national": {"en": "NATIONAL", "ta": "தேசியச் செய்திகள்", "hi": "राष्ट्रीय"},
+    "tamil_nadu": {"en": "TAMIL NADU", "ta": "தமிழ்நாடு", "hi": "तमिलनाडु"},
+    "sports": {"en": "SPORTS", "ta": "விளையாட்டு", "hi": "खेल"},
+    "entertainment": {"en": "ENTERTAINMENT", "ta": "பொழுதுபோக்கு", "hi": "मनोरंजन"},
+    "health": {"en": "HEALTH", "ta": "நலம் & மருத்துவம்", "hi": "स्वास्थ्य"},
+    "education": {"en": "EDUCATION", "ta": "கல்வி", "hi": "शिक्षा"},
+    "weather": {"en": "WEATHER", "ta": "வானிலை", "hi": "मौसम"},
+}
 
 BROADCAST_TEMPLATES: list[dict[str, Any]] = [
     {
@@ -202,11 +228,11 @@ def sanitize_design_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
                 clean[url_key] = val[:500]
 
     for int_key, lo, hi in (
-        ("headline_font_size", 52, 76),
-        ("scene_title_font_size", 44, 60),
-        ("supporting_font_size", 30, 44),
+        ("headline_font_size", 48, 76),
+        ("scene_title_font_size", 40, 60),
+        ("supporting_font_size", 28, 44),
         ("subtitle_font_size", 38, 54),
-        ("badge_font_size", 24, 32),
+        ("badge_font_size", 24, 34),
         ("subtitle_margin_v", 330, 620),
     ):
         if int_key in raw and raw.get(int_key) is not None:

@@ -1,4 +1,6 @@
 import uuid
+from pathlib import Path
+import cloudinary.uploader
 from django.conf import settings
 from django.urls import include, path
 from django.utils import timezone
@@ -9,15 +11,49 @@ from rest_framework.routers import DefaultRouter
 from rest_framework.views import APIView
 from apps.ai_agents.services import generate_video_script
 from apps.automation.models import AutomationJob
+from apps.media.models import MediaAsset
+from apps.media.urls import _configure_cloudinary
 from apps.news.models import NewsArticle, NewsSummary
+from apps.workspaces.models import BrandKit
 from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, WorkspaceScopedQuerySetMixin
 from .broadcast_templates import (
     BROADCAST_TEMPLATES,
     BROADCAST_TEMPLATE_MAP,
+    DEFAULT_BRAND_NAME,
     pick_default_template_id,
     sanitize_design_settings,
 )
 from .models import VideoProject, VideoScene, VoiceConfiguration
+
+ALLOWED_VIDEO_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+ALLOWED_VIDEO_IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp"}
+MAX_VIDEO_IMAGE_BYTES = 15 * 1024 * 1024  # 15 MB
+
+
+def _build_article_image_status(project: VideoProject) -> list[dict]:
+    items: list[dict] = []
+    for art in project.source_articles.all():
+        url = (art.image_url or "").strip()
+        if not url:
+            img_status = "missing"
+            reason = "No image URL was extracted from the RSS feed or article record."
+        elif not url.startswith("https://"):
+            img_status = "insecure_url"
+            reason = "Image URL is not HTTPS and is blocked by the worker for security."
+        else:
+            img_status = "available"
+            reason = ""
+        items.append({
+            "article_id": str(art.id),
+            "title": art.title[:120],
+            "publisher": art.publisher_name,
+            "has_image": img_status == "available",
+            "image_url": url if url.startswith("https://") else "",
+            "image_license": art.image_license or "",
+            "status": img_status,
+            "reason": reason,
+        })
+    return items
 
 DEFAULT_EDGE_VOICE_PRESETS = [
     {"name": "Neerja — English Female (Edge TTS)", "language": "en", "voice_id": "en-IN-NeerjaNeural", "gender": "female"},
@@ -250,6 +286,8 @@ class VideoProjectSerializer(serializers.ModelSerializer):
     voice_id = serializers.CharField(source="voice_config.voice_id", read_only=True, default="")
     source_article_ids = serializers.SerializerMethodField()
     available_article_images = serializers.SerializerMethodField()
+    article_image_status = serializers.SerializerMethodField()
+    image_diagnostics = serializers.SerializerMethodField()
     active_job = serializers.SerializerMethodField()
 
     class Meta:
@@ -286,6 +324,14 @@ class VideoProjectSerializer(serializers.ModelSerializer):
                     "license": art.image_license or "",
                 })
         return items
+
+    def get_article_image_status(self, obj: VideoProject) -> list[dict]:
+        return _build_article_image_status(obj)
+
+    def get_image_diagnostics(self, obj: VideoProject) -> list[dict]:
+        report = obj.ffprobe_report if isinstance(obj.ffprobe_report, dict) else {}
+        diags = report.get("image_diagnostics")
+        return diags if isinstance(diags, list) else []
 
     def get_active_job(self, obj: VideoProject) -> dict | None:
         return _serialize_job(_find_latest_render_job(obj))
@@ -602,6 +648,13 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
             else pick_default_template_id(language, video_type=video_type, category=articles[0].category)
         )
         design_settings = sanitize_design_settings(request.data.get("design_settings"))
+        if not design_settings.get("brand_name"):
+            bk = BrandKit.objects.filter(workspace=workspace).first()
+            bk_name = (bk.brand_name or "").strip() if bk else ""
+            if bk_name and bk_name.lower() not in {"my newsroom", "newspilot ai"}:
+                design_settings["brand_name"] = bk_name[:48]
+            else:
+                design_settings["brand_name"] = DEFAULT_BRAND_NAME
         if "transition_style" not in design_settings:
             design_settings["transition_style"] = "crossfade"
 
@@ -672,10 +725,121 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
             "duration_seconds": duration,
         })
 
+    @action(detail=True, methods=["post"], url_path="upload-image")
+    def upload_image(self, request, pk=None):
+        project = self.get_object()
+        upload_file = request.FILES.get("file")
+        if not upload_file:
+            return Response({"detail": "No image file provided."}, status=status.HTTP_400_BAD_REQUEST)
+        if upload_file.size > MAX_VIDEO_IMAGE_BYTES:
+            return Response(
+                {"detail": "Image exceeds maximum allowed size (15 MB)."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        ext = Path(upload_file.name).suffix.lower()
+        mime = (upload_file.content_type or "").split(";")[0].strip().lower()
+        if ext not in ALLOWED_VIDEO_IMAGE_EXTENSIONS or mime not in ALLOWED_VIDEO_IMAGE_MIMES:
+            return Response(
+                {"detail": "Only PNG, JPEG, and WebP image files are supported."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        target = str(request.data.get("target") or "background").strip().lower()
+        if target not in {"scene", "background", "logo"}:
+            return Response(
+                {"detail": "Target must be 'scene', 'background', or 'logo'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        scene = None
+        if target == "scene":
+            raw_scene_id = str(request.data.get("scene_id") or "").strip()
+            try:
+                scene_uuid = uuid.UUID(raw_scene_id)
+            except (TypeError, ValueError, AttributeError):
+                return Response({"detail": "Valid scene_id UUID is required for target='scene'."}, status=status.HTTP_400_BAD_REQUEST)
+            scene = VideoScene.objects.filter(id=scene_uuid, project=project).first()
+            if not scene:
+                return Response({"detail": "Scene not found on this video project."}, status=status.HTTP_404_NOT_FOUND)
+
+        if not _configure_cloudinary():
+            return Response(
+                {"detail": "Cloudinary credentials are not configured on the backend. Add them to backend/.env or provide a licensed HTTPS image URL instead."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        license_name = str(request.data.get("license_name") or "Manual Upload (Licensed)").strip()[:120]
+        attribution_text = str(request.data.get("attribution_text") or "").strip()[:300]
+        asset_type = "logo" if target == "logo" else "image"
+        try:
+            result = cloudinary.uploader.upload(
+                upload_file,
+                resource_type="image",
+                folder="newspilot_ai/video_images",
+            )
+        except Exception as exc:
+            return Response(
+                {"detail": f"Image upload failed: {str(exc)[:180]}"},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        secure_url = str(result.get("secure_url") or "").strip()
+        if not secure_url.startswith("https://"):
+            return Response({"detail": "Upload did not return a secure HTTPS URL."}, status=status.HTTP_502_BAD_GATEWAY)
+
+        asset = MediaAsset.objects.create(
+            workspace=project.workspace,
+            title=str(request.data.get("title") or upload_file.name).strip()[:200],
+            asset_type=asset_type,
+            url=secure_url,
+            storage_public_id=str(result.get("public_id") or ""),
+            mime_type=mime,
+            file_size_bytes=upload_file.size,
+            width=result.get("width"),
+            height=result.get("height"),
+            license_name=license_name,
+            attribution_text=attribution_text,
+            uploaded_by=request.user,
+        )
+
+        merged_design = dict(project.design_settings or {})
+        if target == "logo":
+            merged_design["brand_logo_url"] = secure_url
+        elif target == "background":
+            merged_design["background_image_url"] = secure_url
+        elif target == "scene" and scene is not None:
+            scene.media_asset = asset
+            if attribution_text and not scene.source_credit:
+                scene.source_credit = attribution_text[:180]
+                scene.save(update_fields=["media_asset", "source_credit", "updated_at"])
+            else:
+                scene.save(update_fields=["media_asset", "updated_at"])
+            overrides = dict(merged_design.get("scene_image_overrides") or {})
+            overrides[str(scene.id)] = secure_url
+            merged_design["scene_image_overrides"] = overrides
+
+        project.design_settings = merged_design
+        project.save(update_fields=["design_settings", "updated_at"])
+
+        return Response(
+            {
+                "url": secure_url,
+                "target": target,
+                "scene_id": str(scene.id) if scene else None,
+                "media_asset_id": str(asset.id),
+                "license_name": asset.license_name,
+                "attribution_text": asset.attribution_text,
+                "project": VideoProjectSerializer(project).data,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
     @action(detail=True, methods=["get"])
     def status(self, request, pk=None):
         project = self.get_object()
         latest_job = _find_latest_render_job(project)
+        report = project.ffprobe_report if isinstance(project.ffprobe_report, dict) else {}
+        diags = report.get("image_diagnostics")
         return Response({
             "id": str(project.id),
             "status": project.status,
@@ -685,6 +849,8 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
             "actual_duration_seconds": project.actual_duration_seconds,
             "subtitles_srt": project.subtitles_srt,
             "ffprobe_report": project.ffprobe_report,
+            "image_diagnostics": diags if isinstance(diags, list) else [],
+            "article_image_status": _build_article_image_status(project),
             "active_job": _serialize_job(latest_job),
             "updated_at": project.updated_at.isoformat() if project.updated_at else None,
         })
