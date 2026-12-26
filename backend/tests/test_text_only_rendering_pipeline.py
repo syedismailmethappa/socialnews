@@ -146,7 +146,7 @@ def _make_bbc_rendered_project(ws: Workspace, article: NewsArticle) -> tuple[Vid
 
 
 @pytest.mark.django_db
-@override_settings(WORKER_SHARED_SECRET=WORKER_TOKEN)
+@override_settings(WORKER_SERVICE_TOKEN=WORKER_TOKEN)
 def test_approve_text_only_clears_cached_photos_invalidates_old_mp4_and_propagates_to_worker_context():
     owner, ws = _make_workspace("Text-Only Context WS")
     article = _make_bbc_article(ws, text_only=False, language="ta")
@@ -189,8 +189,8 @@ def test_approve_text_only_clears_cached_photos_invalidates_old_mp4_and_propagat
     )
     worker_client = APIClient()
     ctx = worker_client.get(
-        f"/api/v1/automation/worker/jobs/{job.id}/context/",
-        HTTP_X_WORKER_TOKEN=WORKER_TOKEN,
+        f"/api/v1/automation/internal/jobs/{job.id}/context/",
+        HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}",
     )
     assert ctx.status_code == 200, ctx.data
     assert ctx.data["video_project"]["text_only_approved"] is True
@@ -208,7 +208,7 @@ def test_approve_text_only_clears_cached_photos_invalidates_old_mp4_and_propagat
 
 
 @pytest.mark.django_db
-@override_settings(DRY_RUN=True, ALLOW_LIVE_PUBLISHING=False, WORKER_SHARED_SECRET=WORKER_TOKEN)
+@override_settings(DRY_RUN=True, ALLOW_LIVE_PUBLISHING=False, WORKER_SERVICE_TOKEN=WORKER_TOKEN)
 def test_old_bbc_mp4_stays_blocked_after_text_only_approval_while_fresh_text_only_mp4_passes():
     owner, ws = _make_workspace("Text-Only Gate WS")
     article = _make_bbc_article(ws, text_only=True)
@@ -250,7 +250,7 @@ def test_old_bbc_mp4_stays_blocked_after_text_only_approval_while_fresh_text_onl
 
     worker_client = APIClient()
     reg = worker_client.post(
-        f"/api/v1/automation/worker/jobs/{job.id}/media/",
+        f"/api/v1/automation/internal/jobs/{job.id}/register-media/",
         {
             "title": "Energy Bill Reel (Text-Only)",
             "asset_type": "video",
@@ -260,7 +260,7 @@ def test_old_bbc_mp4_stays_blocked_after_text_only_approval_while_fresh_text_onl
             "attribution_text": "BBC News | Mode: text_only_graphic",
         },
         format="json",
-        HTTP_X_WORKER_TOKEN=WORKER_TOKEN,
+        HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}",
     )
     assert reg.status_code == 201, reg.data
     fresh_mp4 = MediaAsset.objects.get(id=reg.data["id"])
@@ -286,7 +286,7 @@ def test_old_bbc_mp4_stays_blocked_after_text_only_approval_while_fresh_text_onl
         ],
     }
     draft_resp = worker_client.post(
-        f"/api/v1/automation/worker/jobs/{job.id}/draft/",
+        f"/api/v1/automation/internal/jobs/{job.id}/create-draft/",
         {
             "title": "Energy Bill Reel",
             "post_type": "reel",
@@ -298,7 +298,7 @@ def test_old_bbc_mp4_stays_blocked_after_text_only_approval_while_fresh_text_onl
             "ffprobe_report": fresh_report,
         },
         format="json",
-        HTTP_X_WORKER_TOKEN=WORKER_TOKEN,
+        HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}",
     )
     assert draft_resp.status_code == 201, draft_resp.data
     assert draft_resp.data["draft_id"] == str(draft.id)
@@ -320,7 +320,9 @@ def test_old_bbc_mp4_stays_blocked_after_text_only_approval_while_fresh_text_onl
     assert issues_fresh == [], issues_fresh
 
 
-def test_video_worker_disables_all_downloads_and_og_lookups_for_text_only_scenes(tmp_path):
+def test_video_worker_disables_all_downloads_and_og_lookups_for_text_only_scenes(tmp_path, monkeypatch):
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
     from workers import video_worker
 
     fake_context = {
