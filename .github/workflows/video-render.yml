@@ -1,4 +1,4 @@
-name: Video Rendering Worker
+﻿name: Video Rendering Worker
 
 on:
   schedule:
@@ -46,8 +46,9 @@ jobs:
           TTS_PROVIDER: ${{ secrets.TTS_PROVIDER || 'edge_tts' }}
           GOOGLE_TTS_CREDENTIALS_JSON: ${{ secrets.GOOGLE_TTS_CREDENTIALS_JSON }}
           LICENSED_BGM_URL: ${{ secrets.LICENSED_BGM_URL }}
-          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          DRY_RUN: ${{ (secrets.ALLOW_LIVE_PUBLISHING == 'true' && ((github.event_name == 'schedule' && secrets.ENABLE_SCHEDULED_LIVE_PUBLISHING == 'true') || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false))) && 'false' || 'true' }}
         run: python workers/video_worker.py
       - name: Clean temporary render files
         if: always()
         run: rm -rf /tmp/newspilot_vid_* /tmp/newspilot_render_*
+
