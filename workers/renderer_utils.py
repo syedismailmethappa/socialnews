@@ -410,6 +410,12 @@ def _apply_broadcast_scrims(canvas: Image.Image, primary_rgb: tuple[int, int, in
 def _classify_stage_motif(category_label: str, style: str) -> str:
     """Map raw/localized category labels or template style to a crisp vector editorial motif."""
     key = (category_label or "").strip().lower()
+    if any(k in key for k in (
+        "sport", "cricket", "football", "olymp", "tennis", "odi", "t20",
+        "ipl", "bcci", "icc", "selectors", "opener", "innings", "jaiswal",
+        "srikkanth", "விளையாட்டு", "கிரிக்கெட்", "खेल",
+    )):
+        return "sports"
     if any(k in key for k in ("world", "international", "global", "உலக", "विश्व", "india", "national", "இந்திய", "भारत", "tamil_nadu", "tamil nadu", "தமிழ்நாடு")):
         return "globe"
     if any(k in key for k in ("politic", "government", "election", "parliament", "அரசியல்", "राजनीति")):
@@ -418,8 +424,6 @@ def _classify_stage_motif(category_label: str, style: str) -> str:
         return "tech"
     if any(k in key for k in ("business", "finance", "econom", "market", "stock", "bank", "வணிக", "நிதி", "பொருளாதார", "பங்கு", "व्यापार", "वित्त", "बाज़ार")):
         return "finance"
-    if any(k in key for k in ("sport", "cricket", "football", "olymp", "tennis", "விளையாட்டு", "खेल")):
-        return "sports"
     if any(k in key for k in ("entertain", "cinema", "movie", "music", "celebr", "பொழுதுபோக்கு", "मनोरंजन")):
         return "entertainment"
     if any(k in key for k in ("health", "medical", "hospital", "vaccine", "சுகாதார", "மருத்துவ", "நலம்", "स्वास्थ्य")):

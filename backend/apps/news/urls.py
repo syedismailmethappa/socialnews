@@ -5,11 +5,17 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.routers import DefaultRouter
 from apps.ai_agents.services import (
+    IMAGE_STATUS_LABELS,
     collect_news_for_source,
+    compute_article_image_status,
+    is_aggregator_article_url,
+    is_direct_publisher_feed_url,
     rank_daily_headlines,
+    resolve_article_image,
     summarize_article_with_gemini,
     verify_article,
 )
+from apps.core.security import validate_external_url
 from apps.sources.models import NewsSource
 from apps.workspaces.models import Workspace
 from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, WorkspaceScopedQuerySetMixin
@@ -38,12 +44,33 @@ class NewsArticleSerializer(serializers.ModelSerializer):
     summaries = NewsSummarySerializer(many=True, read_only=True)
     verification = NewsVerificationSerializer(read_only=True)
     corroborating_sources = NewsArticleSourceSerializer(many=True, read_only=True)
+    effective_image_status = serializers.SerializerMethodField()
+    image_status_label = serializers.SerializerMethodField()
 
     class Meta:
         model = NewsArticle
         fields = "__all__"
         read_only_fields = ("id", "content_hash", "created_at", "updated_at")
         extra_kwargs = {"workspace": {"required": False}}
+
+    def get_effective_image_status(self, obj: NewsArticle) -> str:
+        stored = (getattr(obj, "image_status", "") or "").strip()
+        if stored in IMAGE_STATUS_LABELS:
+            if (obj.image_url or "").strip().startswith("https://"):
+                return compute_article_image_status(
+                    article_url=obj.canonical_url,
+                    image_url=obj.image_url,
+                    image_license=obj.image_license,
+                )
+            return stored
+        return compute_article_image_status(
+            article_url=obj.canonical_url,
+            image_url=obj.image_url,
+            image_license=obj.image_license,
+        )
+
+    def get_image_status_label(self, obj: NewsArticle) -> str:
+        return IMAGE_STATUS_LABELS.get(self.get_effective_image_status(obj), "Manual photo required")
 
 
 class NewsArticleViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
@@ -75,13 +102,17 @@ class NewsArticleViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
     @action(detail=False, methods=["post"])
     def collect(self, request):
         workspace = self.resolve_workspace(require_write_role=True)
-        sources = NewsSource.objects.filter(workspace=workspace, enabled=True)
-        totals = {"collected": 0, "duplicates": 0, "skipped_outdated": 0, "errors": 0}
+        # Prioritize direct publisher RSS feeds before aggregator feeds (e.g. Google News)
+        sources = sorted(
+            NewsSource.objects.filter(workspace=workspace, enabled=True),
+            key=lambda s: (0 if is_direct_publisher_feed_url(s.url) else 1, s.reliability_tier, s.name.lower()),
+        )
+        totals = {"collected": 0, "duplicates": 0, "skipped_outdated": 0, "errors": 0, "images_backfilled": 0}
         for src in sources:
             try:
                 stats = collect_news_for_source(src)
                 for k, v in stats.items():
-                    totals[k] += v
+                    totals[k] = totals.get(k, 0) + v
             except Exception as exc:
                 src.last_error = str(exc)[:500]
                 src.save(update_fields=["last_error", "updated_at"])
@@ -159,6 +190,106 @@ class NewsArticleViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         article.editorial_status = NewsArticle.EditorialStatus.REJECTED
         article.save(update_fields=["editorial_status", "updated_at"])
         return Response(NewsArticleSerializer(article).data)
+
+    @action(detail=True, methods=["post"], url_path="retry-image")
+    def retry_image(self, request, pk=None):
+        """
+        Retry original publisher URL resolution and exact article image extraction for one article.
+        Optionally accepts `original_url` when an editor supplies the direct publisher article URL manually.
+        """
+        article = self.get_object()
+        manual_url = str(request.data.get("original_url") or "").strip()
+        update_fields: list[str] = []
+
+        if manual_url:
+            try:
+                validated_url = validate_external_url(manual_url, allow_http=False)[:600]
+            except Exception as exc:
+                return Response({"detail": f"Invalid original publisher URL: {exc}"}, status=status.HTTP_400_BAD_REQUEST)
+            if is_aggregator_article_url(validated_url):
+                return Response(
+                    {"detail": "Please supply the direct publisher article URL, not a Google News / aggregator wrapper link."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if validated_url != article.canonical_url:
+                conflict = NewsArticle.objects.filter(
+                    workspace_id=article.workspace_id, canonical_url=validated_url
+                ).exclude(pk=article.pk).exists()
+                if conflict:
+                    return Response(
+                        {"detail": "Another article in this workspace already uses that publisher URL."},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                if not article.aggregator_url and is_aggregator_article_url(article.canonical_url):
+                    article.aggregator_url = article.canonical_url[:600]
+                    update_fields.append("aggregator_url")
+                article.canonical_url = validated_url
+                update_fields.append("canonical_url")
+
+        existing_img = (article.image_url or "").strip()
+        force = bool(request.data.get("force", False))
+        if existing_img.startswith("https://") and not force and not manual_url:
+            article.image_status = compute_article_image_status(
+                article_url=article.canonical_url,
+                image_url=existing_img,
+                image_license=article.image_license,
+            )
+            article.image_error = ""
+            update_fields.extend(["image_status", "image_error"])
+            article.save(update_fields=list(dict.fromkeys(update_fields + ["updated_at"])))
+            return Response({
+                "status": "already_available",
+                "article": NewsArticleSerializer(article).data,
+            })
+
+        diag = resolve_article_image(
+            article_url=article.canonical_url,
+            source_name=article.publisher_name,
+            timeout=10,
+            validate_image=True,
+            license_hint=(article.image_license or "").strip(),
+            allow_publisher_resolve=True,
+        )
+        new_pub = (diag.get("resolved_publisher_url") or "").strip()[:600]
+        if new_pub and new_pub != article.canonical_url:
+            if not NewsArticle.objects.filter(
+                workspace_id=article.workspace_id, canonical_url=new_pub
+            ).exclude(pk=article.pk).exists():
+                if not article.aggregator_url and is_aggregator_article_url(article.canonical_url):
+                    article.aggregator_url = article.canonical_url[:600]
+                    update_fields.append("aggregator_url")
+                article.canonical_url = new_pub
+                update_fields.append("canonical_url")
+
+        if diag["status"] == "found" and diag["image_url"]:
+            article.image_url = diag["image_url"][:600]
+            article.image_license = diag["image_license"][:160]
+            article.image_error = ""
+            update_fields.extend(["image_url", "image_license", "image_error"])
+        else:
+            article.image_error = str(diag.get("reason") or "")[:300]
+            update_fields.append("image_error")
+
+        article.image_status = compute_article_image_status(
+            article_url=article.canonical_url,
+            image_url=article.image_url,
+            image_license=article.image_license,
+            resolve_status=diag.get("status", ""),
+            publisher_url_status=diag.get("publisher_url_status", ""),
+        )
+        update_fields.append("image_status")
+        article.save(update_fields=list(dict.fromkeys(update_fields + ["updated_at"])))
+
+        return Response({
+            "status": diag.get("status", "missing"),
+            "origin": diag.get("origin", "none"),
+            "rights_status": diag.get("rights_status", "missing"),
+            "resolved_publisher_url": article.canonical_url if article.aggregator_url else "",
+            "reason": diag.get("reason", ""),
+            "image_status": article.image_status,
+            "image_status_label": IMAGE_STATUS_LABELS.get(article.image_status, "Manual photo required"),
+            "article": NewsArticleSerializer(article).data,
+        })
 
 
 router = DefaultRouter()

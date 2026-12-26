@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { CheckCircle2, ExternalLink, Film, Layers, Search, Sparkles, ShieldCheck, XCircle } from 'lucide-react';
+import { CheckCircle2, ExternalLink, Film, ImageOff, Layers, RefreshCw, Search, Sparkles, ShieldCheck, XCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAppStore, mapApiArticle, mapApiVideoProject } from '../stores/useAppStore';
 import { extractApiError, newspilotApi } from '../services/api';
@@ -24,8 +24,30 @@ export function NewsEditorialPage() {
   const [summaryLang, setSummaryLang] = useState<LanguageCode>('en');
   const [editingTitle, setEditingTitle] = useState(false);
   const [draftTitle, setDraftTitle] = useState('');
+  const [manualPublisherUrl, setManualPublisherUrl] = useState('');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const navigate = useNavigate();
+
+  const getImageStatusInfo = (art: NewsArticle): { key: string; label: string; className: string } => {
+    const key =
+      art.imageStatus ||
+      (art.imageUrl && art.imageUrl.startsWith('https://')
+        ? /verify editorial rights|pending|unknown|unverified/i.test(art.imageLicense || '') || !art.imageLicense
+          ? 'rights_pending'
+          : 'available'
+        : /news\.google\.com|news\.yahoo\.com|msn\.com|flipboard\.com/i.test(art.url || '')
+        ? 'unresolved_publisher_url'
+        : 'manual_required');
+    const labels: Record<string, { label: string; className: string }> = {
+      available: { label: 'Exact photo available', className: 'text-emerald-600 dark:text-emerald-400' },
+      unresolved_publisher_url: { label: 'Publisher URL unresolved', className: 'text-amber-600 dark:text-amber-400' },
+      extraction_failed: { label: 'Image extraction failed', className: 'text-red-600 dark:text-red-400' },
+      rights_pending: { label: 'Image rights pending', className: 'text-amber-600 dark:text-amber-400' },
+      manual_required: { label: 'Manual photo required', className: 'text-slate-500 dark:text-slate-400' },
+    };
+    const match = labels[key] || labels.manual_required;
+    return { key, label: art.imageStatusLabel || match.label, className: match.className };
+  };
 
   const filtered = useMemo(() => {
     return articles.filter((a) => {
@@ -58,6 +80,42 @@ export function NewsEditorialPage() {
       toast.success('Headline saved.');
     } catch (err) {
       toast.error(extractApiError(err, 'Failed to save headline.').message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRetryImage = async (withOriginalUrl = false) => {
+    if (!selected || isDemoMode) {
+      toast.info('Image extraction runs on Django when signed in.');
+      return;
+    }
+    const cleanOriginalUrl = withOriginalUrl ? manualPublisherUrl.trim() : '';
+    if (withOriginalUrl && !cleanOriginalUrl.startsWith('https://')) {
+      toast.error('Enter the direct HTTPS publisher article URL.');
+      return;
+    }
+    setBusyAction('retry-image');
+    try {
+      const resp = await newspilotApi.news.retryImage(
+        selected.id,
+        cleanOriginalUrl ? { original_url: cleanOriginalUrl } : undefined
+      );
+      const data = resp.data as { article?: Record<string, unknown>; status?: string; reason?: string; image_status_label?: string };
+      if (data.article) {
+        upsertArticle(mapApiArticle(data.article));
+      } else {
+        const detail = await newspilotApi.news.detail(selected.id);
+        upsertArticle(mapApiArticle(detail.data as Record<string, unknown>));
+      }
+      setManualPublisherUrl('');
+      if (data.status === 'found' || data.status === 'already_available') {
+        toast.success(data.image_status_label || 'Exact article photo extracted.');
+      } else {
+        toast.info(data.reason || data.image_status_label || 'Could not extract article photo yet.');
+      }
+    } catch (err) {
+      toast.error(extractApiError(err, 'Failed to retry image extraction.').message);
     } finally {
       setBusyAction(null);
     }
@@ -269,6 +327,7 @@ export function NewsEditorialPage() {
                 onClick={() => {
                   setSelectedId(art.id);
                   setEditingTitle(false);
+                  setManualPublisherUrl('');
                 }}
                 className={`w-full text-left rounded-xl border p-4 transition-colors ${
                   selected?.id === art.id
@@ -299,6 +358,9 @@ export function NewsEditorialPage() {
                   </span>
                   <span className="text-slate-400 capitalize">{art.editorialStatus}</span>
                 </div>
+                <div className="mt-1.5 text-[11px] flex items-center justify-between gap-2">
+                  <span className={getImageStatusInfo(art).className}>{getImageStatusInfo(art).label}</span>
+                </div>
               </button>
             ))
           )}
@@ -308,7 +370,7 @@ export function NewsEditorialPage() {
         <div className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] overflow-hidden">
           {selected ? (
             <div>
-              {selected.imageUrl && (
+              {selected.imageUrl ? (
                 <div className="relative h-56 w-full overflow-hidden border-b border-slate-200 dark:border-[#1F2A40]">
                   <img
                     src={selected.imageUrl}
@@ -317,9 +379,55 @@ export function NewsEditorialPage() {
                     className="w-full h-full object-cover"
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent" />
-                  <p className="absolute bottom-3 left-5 text-[11px] text-slate-200">
-                    {selected.imageLicense || 'Verify source image rights'}
-                  </p>
+                  <div className="absolute bottom-3 left-5 right-5 flex items-center justify-between gap-3">
+                    <p className="text-[11px] text-slate-200 truncate">
+                      {selected.imageLicense || 'Verify source image rights'}
+                    </p>
+                    <span className={`text-[11px] font-medium shrink-0 ${getImageStatusInfo(selected).className}`}>
+                      {getImageStatusInfo(selected).label}
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div className="px-6 py-4 border-b border-slate-200 dark:border-[#1F2A40] bg-slate-50 dark:bg-[#090D16] space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs">
+                      <ImageOff className="w-4 h-4 text-amber-500 shrink-0" />
+                      <span className={`font-medium ${getImageStatusInfo(selected).className}`}>
+                        {getImageStatusInfo(selected).label}
+                      </span>
+                    </div>
+                    {!isDemoMode && (
+                      <button
+                        disabled={busyAction !== null}
+                        onClick={() => void handleRetryImage(false)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-[#151E30] disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${busyAction === 'retry-image' ? 'animate-spin' : ''}`} />
+                        <span>{busyAction === 'retry-image' ? 'Retrying…' : 'Retry image'}</span>
+                      </button>
+                    )}
+                  </div>
+                  {selected.imageError && (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">{selected.imageError}</p>
+                  )}
+                  {!isDemoMode && (
+                    <div className="flex items-center gap-2">
+                      <input
+                        value={manualPublisherUrl}
+                        onChange={(e) => setManualPublisherUrl(e.target.value)}
+                        placeholder="Optional: paste direct HTTPS publisher article URL..."
+                        className="flex-1 rounded-md border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] px-2.5 py-1.5 text-[11px] focus:outline-none focus:ring-2 focus:ring-[#3B82F6]"
+                      />
+                      <button
+                        disabled={busyAction !== null || !manualPublisherUrl.trim()}
+                        onClick={() => void handleRetryImage(true)}
+                        className="px-2.5 py-1.5 rounded-md bg-[#3B82F6] text-white text-[11px] font-medium disabled:opacity-50"
+                      >
+                        Resolve & fetch
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 

@@ -279,6 +279,8 @@ export const newspilotApi = {
     summarize: (id: string, language: 'en' | 'ta' | 'hi') => apiClient.post(`/news/${id}/summarize/`, { language }),
     approve: (id: string) => apiClient.post(`/news/${id}/approve/`),
     reject: (id: string) => apiClient.post(`/news/${id}/reject/`),
+    retryImage: (id: string, payload?: { original_url?: string; force?: boolean }) =>
+      apiClient.post(`/news/${id}/retry-image/`, payload || {}),
   },
   templates: {
     list: () => apiClient.get('/templates/'),

@@ -22,7 +22,12 @@ import feedparser
 from django.core.management.base import BaseCommand, CommandError
 from django.db.models import Q
 
-from apps.ai_agents.services import resolve_article_image
+from apps.ai_agents.services import (
+    compute_article_image_status,
+    is_aggregator_article_url,
+    resolve_article_image,
+    resolve_publisher_url,
+)
 from apps.core.security import safe_http_get
 from apps.news.models import NewsArticle
 
@@ -153,6 +158,8 @@ class Command(BaseCommand):
         feed_cache: dict[str, tuple[dict[str, dict[str, Any]], str]] = {}
         counts = {
             "processed": 0,
+            "resolved_urls": 0,
+            "unresolved_urls": 0,
             "found": 0,
             "updated": 0,
             "would_update": 0,
@@ -178,10 +185,25 @@ class Command(BaseCommand):
                 if feed_url not in feed_cache:
                     feed_cache[feed_url] = _load_feed_entry_map(feed_url, timeout=max(timeout, 12))
                 entry_map, _feed_err = feed_cache[feed_url]
-                entry = entry_map.get(_normalize_entry_url(art.canonical_url))
+                entry = entry_map.get(_normalize_entry_url(art.canonical_url)) or (
+                    entry_map.get(_normalize_entry_url(art.aggregator_url)) if getattr(art, "aggregator_url", "") else None
+                )
+
+            target_url = art.canonical_url
+            resolved_pub_url = ""
+            pub_status = "direct"
+            if is_aggregator_article_url(target_url):
+                pub_res = resolve_publisher_url(target_url, entry=entry, timeout=timeout)
+                pub_status = pub_res["status"]
+                if pub_status == "resolved" and pub_res["publisher_url"]:
+                    resolved_pub_url = pub_res["publisher_url"][:600]
+                    target_url = resolved_pub_url
+                    counts["resolved_urls"] += 1
+                else:
+                    counts["unresolved_urls"] += 1
 
             diag = resolve_article_image(
-                article_url=art.canonical_url,
+                article_url=target_url,
                 source_name=source_name,
                 entry=entry,
                 timeout=timeout,
@@ -189,41 +211,88 @@ class Command(BaseCommand):
                 upload_to_cloudinary=(upload_cloudinary and not dry_run),
                 public_id_hint=f"art_{art.id}",
                 license_hint=(art.image_license or "").strip(),
+                allow_publisher_resolve=False if is_aggregator_article_url(target_url) else True,
             )
+            if not resolved_pub_url and diag.get("resolved_publisher_url"):
+                resolved_pub_url = diag["resolved_publisher_url"][:600]
+                pub_status = "resolved"
+                counts["resolved_urls"] += 1
+
             st = diag["status"]
+            eff_img_status = compute_article_image_status(
+                article_url=resolved_pub_url or art.canonical_url,
+                image_url=diag["image_url"] if (st == "found" and diag["image_url"]) else existing_url,
+                image_license=diag["image_license"] if st == "found" else (art.image_license or ""),
+                resolve_status=st,
+                publisher_url_status=pub_status,
+            )
+
             if st == "found" and diag["image_url"]:
                 counts["found"] += 1
                 dims = f" {diag['dimensions']}" if diag["dimensions"] else ""
                 if dry_run:
                     counts["would_update"] += 1
+                    pub_note = f" [resolved={resolved_pub_url[:80]}]" if resolved_pub_url else ""
                     self.stdout.write(
                         f"  [found]      {art.id} ({diag['origin']}{dims}) -> {diag['image_url'][:100]} "
-                        f"[rights={diag['rights_status']}] (dry-run: not saved)"
+                        f"[rights={diag['rights_status']}]{pub_note} (dry-run: not saved)"
                     )
                 else:
-                    # Strictly preserve editorial_status, verification_status, and publishing history.
-                    art.image_url = diag["image_url"][:600]
-                    art.image_license = diag["image_license"][:160]
-                    art.save(update_fields=["image_url", "image_license", "updated_at"])
+                    update_fields = ["image_status", "image_error", "updated_at"]
+                    # Never overwrite an existing verified HTTPS image unless explicitly empty or non-HTTPS
+                    if not existing_url or (include_non_https and not existing_url.startswith("https://")):
+                        art.image_url = diag["image_url"][:600]
+                        art.image_license = diag["image_license"][:160]
+                        update_fields.extend(["image_url", "image_license"])
+                    if resolved_pub_url and resolved_pub_url != art.canonical_url:
+                        conflict = NewsArticle.objects.filter(
+                            workspace_id=art.workspace_id, canonical_url=resolved_pub_url
+                        ).exclude(pk=art.pk).exists()
+                        if not conflict:
+                            if not art.aggregator_url and is_aggregator_article_url(art.canonical_url):
+                                art.aggregator_url = art.canonical_url[:600]
+                                update_fields.append("aggregator_url")
+                            art.canonical_url = resolved_pub_url
+                            update_fields.append("canonical_url")
+                    art.image_status = eff_img_status
+                    art.image_error = ""
+                    art.save(update_fields=list(dict.fromkeys(update_fields)))
                     counts["updated"] += 1
                     self.stdout.write(
                         f"  [updated]    {art.id} ({diag['origin']}{dims}) -> {art.image_url[:100]} "
                         f"[rights={diag['rights_status']}]"
                     )
-            elif st == "restricted":
-                counts["restricted"] += 1
-                self.stdout.write(f"  [restricted] {art.id} | {art.title[:60]} | {diag['reason']}")
-            elif st == "failed":
-                counts["failed"] += 1
-                self.stdout.write(f"  [failed]     {art.id} | {art.title[:60]} | {diag['reason']}")
             else:
-                counts["missing"] += 1
-                self.stdout.write(f"  [missing]    {art.id} | {art.title[:60]} | {diag['reason']}")
+                if not dry_run:
+                    update_fields = ["image_status", "image_error", "updated_at"]
+                    if resolved_pub_url and resolved_pub_url != art.canonical_url:
+                        conflict = NewsArticle.objects.filter(
+                            workspace_id=art.workspace_id, canonical_url=resolved_pub_url
+                        ).exclude(pk=art.pk).exists()
+                        if not conflict:
+                            if not art.aggregator_url and is_aggregator_article_url(art.canonical_url):
+                                art.aggregator_url = art.canonical_url[:600]
+                                update_fields.append("aggregator_url")
+                            art.canonical_url = resolved_pub_url
+                            update_fields.append("canonical_url")
+                    art.image_status = eff_img_status
+                    art.image_error = str(diag.get("reason") or "")[:300]
+                    art.save(update_fields=list(dict.fromkeys(update_fields)))
+                if st == "restricted":
+                    counts["restricted"] += 1
+                    self.stdout.write(f"  [restricted] {art.id} | {art.title[:60]} | {diag['reason']}")
+                elif st == "failed":
+                    counts["failed"] += 1
+                    self.stdout.write(f"  [failed]     {art.id} | {art.title[:60]} | {diag['reason']}")
+                else:
+                    counts["missing"] += 1
+                    self.stdout.write(f"  [missing]    {art.id} | {art.title[:60]} | {diag['reason']}")
 
         update_key = "would_update" if dry_run else "updated"
         self.stdout.write(
             f"\nSummary ({mode_label}): processed={counts['processed']} "
-            f"found={counts['found']} {update_key}={counts[update_key]} "
+            f"resolved_urls={counts['resolved_urls']} unresolved_urls={counts['unresolved_urls']} "
+            f"extracted_images={counts['found']} {update_key}={counts[update_key]} "
             f"missing={counts['missing']} restricted={counts['restricted']} "
-            f"failed={counts['failed']} skipped={counts['skipped']}"
+            f"failed_downloads={counts['failed']} skipped={counts['skipped']}"
         )

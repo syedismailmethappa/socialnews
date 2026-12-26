@@ -213,6 +213,14 @@ export function mapApiArticle(raw: Record<string, unknown>): NewsArticle {
     publishedAt: raw.published_at ? String(raw.published_at) : new Date().toISOString(),
     imageUrl: raw.image_url ? String(raw.image_url) : undefined,
     imageLicense: String(raw.image_license || ''),
+    aggregatorUrl: raw.aggregator_url ? String(raw.aggregator_url) : undefined,
+    imageStatus: raw.effective_image_status
+      ? String(raw.effective_image_status)
+      : raw.image_status
+      ? String(raw.image_status)
+      : undefined,
+    imageStatusLabel: raw.image_status_label ? String(raw.image_status_label) : undefined,
+    imageError: raw.image_error ? String(raw.image_error) : undefined,
     verificationStatus: (raw.verification_status as NewsArticle['verificationStatus']) || 'unverified',
     editorialStatus: (raw.editorial_status as NewsArticle['editorialStatus']) || 'pending',
     isDuplicate: Boolean(raw.is_duplicate),

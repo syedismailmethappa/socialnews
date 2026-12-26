@@ -340,12 +340,25 @@ def _verify_public_video_url(url: str) -> None:
         raise VideoWorkerError(f"Uploaded video URL has unexpected Content-Type '{ctype}'.")
 
 
+_TAMIL_UNICODE_RE = re.compile(r"[\u0B80-\u0BFF]")
+
+
+def _has_meaningful_tamil_script(text: str, min_chars: int = 4) -> bool:
+    cleaned = str(text or "")
+    tamil_count = len(_TAMIL_UNICODE_RE.findall(cleaned))
+    if tamil_count < min_chars:
+        return False
+    latin_count = len(re.findall(r"[A-Za-z]", cleaned))
+    return tamil_count >= max(min_chars, int(latin_count * 0.25))
+
+
 def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) -> tuple[str, list[dict[str, Any]]]:
     """
     Generate structured narration script and scene instructions using Google Gemini API.
-    Strictly preserves exact NewsArticle IDs and NEVER allows Gemini to invent, generate,
-    or select image URLs.
+    Strictly preserves exact NewsArticle IDs, enforces Tamil Unicode script when language='ta',
+    and NEVER allows Gemini to invent, generate, or select image URLs.
     """
+    lang = (language or "en").strip().lower()
     article_by_id = {str(a.get("id") or ""): a for a in articles if a.get("id")}
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
@@ -376,7 +389,13 @@ def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) 
             script_parts.append(narration)
         if not scenes:
             raise VideoWorkerError("No scenes available and GEMINI_API_KEY is missing.")
-        return " ".join(script_parts), scenes
+        full_fallback = " ".join(script_parts)
+        if lang == "ta" and not _has_meaningful_tamil_script(full_fallback, min_chars=12):
+            raise VideoWorkerError(
+                "Tamil translation failed: GEMINI_API_KEY is not configured and the source article "
+                "does not have a saved Tamil summary. Refusing to silently render English narration/subtitles."
+            )
+        return full_fallback, scenes
 
     from google import genai
     from google.genai import types
@@ -393,51 +412,86 @@ def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) 
         }
         for a in articles[:8]
     ]
+    tamil_instruction = (
+        "CRITICAL LANGUAGE REQUIREMENT: Write full_script and every scene's headline, "
+        "on_screen_text, and narration_text in natural broadcast Tamil Unicode script (தமிழ்). "
+        "Do NOT output English sentences (keep only unavoidable proper nouns/source credits).\n"
+        if lang == "ta"
+        else ""
+    )
     prompt = (
         f"You are an editorial news producer. Produce a factual, concise Instagram Reel recap script "
-        f"in language code '{language}' strictly from these verified stories (do not invent facts).\n"
+        f"in language code '{lang}' strictly from these verified stories (do not invent facts).\n"
+        f"{tamil_instruction}"
         f"CRITICAL: Associate every scene with its exact article_id from the input list. "
         f"NEVER invent, generate, or return any image URLs.\n"
         f"Return JSON with keys: full_script (string), scenes (array of objects with order_index, article_id, "
         f"headline, on_screen_text, narration_text, source_credit, category).\n"
         f"Stories: {json.dumps(source_digest, ensure_ascii=False)}"
     )
-    response = client.models.generate_content(
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(response_mime_type="application/json"),
-    )
-    parsed = json.loads(response.text)
-    raw_scenes = parsed.get("scenes") or []
-    scenes: list[dict[str, Any]] = []
-    for s_idx, raw_s in enumerate(raw_scenes, start=1):
-        # Ignore any image_url Gemini might emit; resolve strictly from the matched DB article record.
-        raw_aid = str(raw_s.get("article_id") or "").strip()
-        matched = article_by_id.get(raw_aid)
-        if matched is None:
-            if len(articles) == 1:
-                matched = articles[0]
-            elif s_idx - 1 < len(articles):
-                matched = articles[s_idx - 1]
-        scenes.append(
-            {
-                "order_index": int(raw_s.get("order_index") or s_idx),
-                "source_article_id": str(matched.get("id") or "") if matched else "",
-                "headline": str(raw_s.get("headline") or (matched.get("title") if matched else "") or "")[:180],
-                "on_screen_text": str(raw_s.get("on_screen_text") or "")[:220],
-                "narration_text": str(raw_s.get("narration_text") or ""),
-                "source_credit": str(raw_s.get("source_credit") or (matched.get("publisher_name") if matched else "") or "Verified Source"),
-                "category": str((matched.get("category") if matched else "") or raw_s.get("category") or "News"),
-                "image_url": str(matched.get("image_url") or "") if matched else "",
-                "image_license": str(matched.get("image_license") or "") if matched else "",
-                "image_rights_status": str(matched.get("image_rights_status") or "") if matched else "missing",
-                "article_url": str(matched.get("canonical_url") or "") if matched else "",
-                "article_publisher": str(matched.get("publisher_name") or "") if matched else "",
-            }
+
+    def _call_and_parse(prompt_text: str) -> tuple[str, list[dict[str, Any]]]:
+        response = client.models.generate_content(
+            model=model,
+            contents=prompt_text,
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
         )
-    full_script = (parsed.get("full_script") or " ".join(s.get("narration_text", "") for s in scenes)).strip()
+        parsed = json.loads(response.text)
+        raw_scenes = parsed.get("scenes") or []
+        built_scenes: list[dict[str, Any]] = []
+        for s_idx, raw_s in enumerate(raw_scenes, start=1):
+            # Ignore any image_url Gemini might emit; resolve strictly from the matched DB article record.
+            raw_aid = str(raw_s.get("article_id") or "").strip()
+            matched = article_by_id.get(raw_aid)
+            if matched is None:
+                if len(articles) == 1:
+                    matched = articles[0]
+                elif s_idx - 1 < len(articles):
+                    matched = articles[s_idx - 1]
+            built_scenes.append(
+                {
+                    "order_index": int(raw_s.get("order_index") or s_idx),
+                    "source_article_id": str(matched.get("id") or "") if matched else "",
+                    "headline": str(raw_s.get("headline") or (matched.get("title") if matched else "") or "")[:180],
+                    "on_screen_text": str(raw_s.get("on_screen_text") or "")[:220],
+                    "narration_text": str(raw_s.get("narration_text") or ""),
+                    "source_credit": str(raw_s.get("source_credit") or (matched.get("publisher_name") if matched else "") or "Verified Source"),
+                    "category": str((matched.get("category") if matched else "") or raw_s.get("category") or "News"),
+                    "image_url": str(matched.get("image_url") or "") if matched else "",
+                    "image_license": str(matched.get("image_license") or "") if matched else "",
+                    "image_rights_status": str(matched.get("image_rights_status") or "") if matched else "missing",
+                    "article_url": str(matched.get("canonical_url") or "") if matched else "",
+                    "article_publisher": str(matched.get("publisher_name") or "") if matched else "",
+                }
+            )
+        built_full = (parsed.get("full_script") or " ".join(s.get("narration_text", "") for s in built_scenes)).strip()
+        return built_full, built_scenes
+
+    full_script, scenes = _call_and_parse(prompt)
     if not scenes or not full_script:
         raise VideoWorkerError("Gemini returned empty video scene instructions.")
+    if lang == "ta":
+        valid_ta = _has_meaningful_tamil_script(full_script, min_chars=12) and all(
+            _has_meaningful_tamil_script(s.get("narration_text", ""), min_chars=6)
+            and _has_meaningful_tamil_script(s.get("headline", ""), min_chars=4)
+            for s in scenes
+        )
+        if not valid_ta:
+            retry_prompt = (
+                "IMPORTANT: Translate ALL headlines, on_screen_text, narration_text, and full_script "
+                "into natural spoken Tamil Unicode script (தமிழ்). Do NOT leave English sentences.\n\n"
+                + prompt
+            )
+            full_script, scenes = _call_and_parse(retry_prompt)
+            valid_ta = bool(scenes and full_script) and _has_meaningful_tamil_script(full_script, min_chars=12) and all(
+                _has_meaningful_tamil_script(s.get("narration_text", ""), min_chars=6)
+                and _has_meaningful_tamil_script(s.get("headline", ""), min_chars=4)
+                for s in scenes
+            )
+            if not valid_ta:
+                raise VideoWorkerError(
+                    "Tamil translation failed: Gemini did not return Tamil Unicode script for narration and subtitles."
+                )
     return full_script, scenes
 
 
@@ -1192,7 +1246,12 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             stage_png = work_dir / f"scene_{idx:02d}_stage.png"
             badge_png = work_dir / f"scene_{idx:02d}_badge.png"
             overlay_png = work_dir / f"scene_{idx:02d}_overlay.png"
-            badge_label = str(scene.get("category") or design["default_badge"]).replace("_", " ")
+            raw_badge_cat = str(scene.get("category") or "").strip().lower()
+            if raw_badge_cat in {"", "news", "general", "world", "india", "daily_recap"}:
+                scene_title_blob = f"{scene.get('headline') or ''} {linked_art.get('title') if linked_art else ''}".lower()
+                if re.search(r"\b(cricket|odi|odis|t20|t20i|ipl|bcci|icc|selectors?|opener|innings|wicket|wickets|jaiswal|srikkanth|football|tennis)\b", scene_title_blob):
+                    raw_badge_cat = "sports"
+            badge_label = str(raw_badge_cat or design["default_badge"]).replace("_", " ")
 
             stage_path, used_real_photo, src_dims = render_media_stage_layer(
                 stage_png,

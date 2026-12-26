@@ -111,6 +111,10 @@ export interface NewsArticle {
   publishedAt: string;
   imageUrl?: string;
   imageLicense: string;
+  aggregatorUrl?: string;
+  imageStatus?: string;
+  imageStatusLabel?: string;
+  imageError?: string;
   verificationStatus: VerificationStatus;
   editorialStatus: EditorialStatus;
   isDuplicate: boolean;

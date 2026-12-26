@@ -720,16 +720,40 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                         "source_credit": s.source_credit or (matched_art.publisher_name if matched_art else articles[0].publisher_name),
                     })
             except Exception as exc:
+                built = _build_deterministic_scenes(articles, language=language, target_seconds=target_seconds)
+                if language == "ta":
+                    from apps.ai_agents.services import has_meaningful_tamil_script
+                    if not has_meaningful_tamil_script(built.get("narration_script", ""), min_chars=12):
+                        return Response(
+                            {
+                                "detail": (
+                                    f"Tamil translation failed ({str(exc)[:180]}). "
+                                    "Refusing to silently fall back to English narration and subtitles."
+                                )
+                            },
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        )
                 script_source = "editorial_deterministic"
                 script_notice = f"Gemini script generation unavailable ({str(exc)[:140]}); built factual scenes from saved article summary."
-                built = _build_deterministic_scenes(articles, language=language, target_seconds=target_seconds)
                 opening_hook = built["opening_hook"]
                 narration_script = built["narration_script"]
                 scenes_payload = built["scenes"]
         else:
+            built = _build_deterministic_scenes(articles, language=language, target_seconds=target_seconds)
+            if language == "ta":
+                from apps.ai_agents.services import has_meaningful_tamil_script
+                if not has_meaningful_tamil_script(built.get("narration_script", ""), min_chars=12):
+                    return Response(
+                        {
+                            "detail": (
+                                "Tamil translation requires GEMINI_API_KEY or a saved Tamil summary for the selected article. "
+                                "Refusing to silently fall back to English narration and subtitles."
+                            )
+                        },
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
             script_source = "editorial_deterministic"
             script_notice = "GEMINI_API_KEY is not configured; built factual scenes directly from the saved article headline, summary, and key facts."
-            built = _build_deterministic_scenes(articles, language=language, target_seconds=target_seconds)
             opening_hook = built["opening_hook"]
             narration_script = built["narration_script"]
             scenes_payload = built["scenes"]
