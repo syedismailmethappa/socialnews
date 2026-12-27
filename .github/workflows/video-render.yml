@@ -3,7 +3,8 @@
 on:
   schedule:
     # Automatically process video jobs every 15 minutes
-    - cron: "*/15 * * * *"  workflow_dispatch:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
     inputs:
       dry_run:
         description: "Render, validate, and upload Reel draft without live Instagram scheduling"
@@ -49,4 +50,5 @@ jobs:
       - name: Clean temporary render files
         if: always()
         run: rm -rf /tmp/newspilot_vid_* /tmp/newspilot_render_*
+
 
