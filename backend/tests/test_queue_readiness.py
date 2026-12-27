@@ -276,39 +276,59 @@ def test_queue_readiness_requires_both_live_publish_flags_for_scheduled_live_rea
 )
 def test_queue_readiness_detects_due_scheduled_post_without_creating_job():
     owner, ws = _make_workspace("Pub WS", with_enabled_source=False)
+    raw_token = "EAABsbCS1iHgBA999888777TESTSYSTEMUSERTOKEN123456"
     account = InstagramAccount.objects.create(
         workspace=ws,
         ig_user_id="17841400000000001",
         username="ismanews_test",
-        is_connected=True,
-        access_token_encrypted="fake-encrypted-token",
+        login_mode=InstagramAccount.LoginMode.FACEBOOK_LOGIN,
+        granted_scopes=["instagram_content_publish", "instagram_basic"],
+        can_publish=True,
+        status=InstagramAccount.Status.CONNECTED,
+        token_expires_at=None,
+    )
+    account.set_access_token(raw_token)
+    account.save(update_fields=["encrypted_access_token", "updated_at"])
+
+    asset = MediaAsset.objects.create(
+        workspace=ws,
+        title="Due Test Image",
+        asset_type=MediaAsset.AssetType.IMAGE,
+        url="https://res.cloudinary.com/demo/image/upload/v1/sample.jpg",
+        storage_provider="cloudinary",
+        mime_type="image/jpeg",
+        license_name="CC BY 4.0 - Editorial Licensed",
     )
     draft = ContentDraft.objects.create(
         workspace=ws,
         title="Due Test Post",
-        caption="Caption",
         post_type=ContentDraft.PostType.IMAGE,
+        language="ta",
+        caption="Caption",
+        hashtags=["#ISMANews"],
         status=ContentDraft.Status.APPROVED,
         approved_by=owner,
         approved_at=timezone.now() - timedelta(minutes=10),
     )
-    MediaAsset.objects.create(
-        workspace=ws,
-        draft=draft,
-        media_type=MediaAsset.MediaType.IMAGE,
-        url="https://res.cloudinary.com/demo/image/upload/v1/sample.jpg",
-    )
+    draft.media_assets.add(asset)
     ScheduledPost.objects.create(
         workspace=ws,
         draft=draft,
         instagram_account=account,
         scheduled_for=timezone.now() - timedelta(minutes=2),
+        idempotency_key=f"qr-idem-{uuid.uuid4().hex}",
         status=ContentDraft.Status.SCHEDULED,
     )
 
     jobs_before = AutomationJob.objects.count()
     report = get_queue_readiness()
+    serialized = json.dumps(report)
     assert AutomationJob.objects.count() == jobs_before
     assert report["publishing"]["due_total"] == 1
-    assert report["publishing"]["has_due_work"] in (True, False)
-    assert "fake-encrypted-token" not in json.dumps(report)
+    assert report["publishing"]["due_content_ready"] == 1
+    assert report["publishing"]["due_live_ready"] == 1
+    assert report["publishing"]["has_due_work"] is True
+    assert report["publishing"]["has_live_work"] is True
+    assert raw_token not in serialized
+    assert account.encrypted_access_token not in serialized
+
