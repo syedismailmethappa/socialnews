@@ -301,9 +301,13 @@ describe("evaluateDecisions", () => {
     const rollingNews = makeReadiness({
       news: {
         slot_key: "2026-12-27-0600_ist",
+        active_slot_key: "2026-12-27-r0400_ist",
         rolling_slot_key: "2026-12-27-r0400_ist",
         rolling_slot_ist: "2026-12-27 04:00 IST",
+        rolling_slot_date_ist: "2026-12-27",
         rolling_24_7_active: true,
+        cycle_prepare_lead_minutes: 35,
+        is_prep_window: true,
         pending_slot_workspaces: 1,
         slot_needs_trigger: true,
         has_work: true,
@@ -313,6 +317,12 @@ describe("evaluateDecisions", () => {
     assert.equal(dNews.shouldDispatch, true);
     assert.equal(dNews.target, "news");
     assert.equal(dNews.slotKey, "2026-12-27-r0400_ist");
+
+    // 5-minute sweep also triggers upcoming cycle preparation inside lead window.
+    const dSweep = evaluateDecisions("*/5 * * * *", rollingNews, env);
+    assert.equal(dSweep.length, 2);
+    assert.equal(dSweep[1].target, "news");
+    assert.equal(dSweep[1].slotKey, "2026-12-27-r0400_ist");
 
     const emptyRolling = makeReadiness({
       news: { rolling_24_7_active: true, slot_needs_trigger: false, has_work: false },

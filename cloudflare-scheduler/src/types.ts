@@ -71,6 +71,7 @@ export interface DailyReelsQueueStatus {
   cap_remaining: number;
   containers_to_prepare?: number;
   slots_needing_prep?: number;
+  upcoming_cycle_slots_needing_prep?: number;
   pending_slots?: number;
   ready_slots?: number;
   awaiting_review_slots?: number;
@@ -81,9 +82,13 @@ export interface NewsQueueStatus extends JobQueueStatus {
   slot_key: string;
   slot_label: string;
   slot_ist: string;
+  active_slot_key?: string;
   rolling_slot_key?: string;
   rolling_slot_ist?: string;
+  rolling_slot_date_ist?: string;
   rolling_24_7_active?: boolean;
+  cycle_prepare_lead_minutes?: number;
+  is_prep_window?: boolean;
   eligible_workspace_count: number;
   pending_slot_workspaces: number;
   slot_needs_trigger: boolean;

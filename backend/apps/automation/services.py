@@ -169,6 +169,81 @@ def resolve_ist_schedule_slot(when: datetime | None = None) -> dict[str, Any]:
     }
 
 
+def get_cycle_prepare_lead_minutes() -> int:
+    return max(10, min(120, int(getattr(settings, "CYCLE_PREPARE_LEAD_MINUTES", 35) or 35)))
+
+
+def resolve_rolling_cycle_slot(
+    when: datetime | None = None,
+    *,
+    interval_minutes: int = 120,
+    start_time_ist: str = "00:00",
+    lead_minutes: int = 0,
+) -> dict[str, Any]:
+    """
+    Map a UTC timestamp to the target rolling 24/7 IST collection cycle
+    (default every 120 minutes starting at 00:00 IST: all 12 cycles
+    00:00, 02:00, 04:00, 06:00, 08:00, 10:00, 12:00, 14:00, 16:00, 18:00, 20:00, 22:00 IST).
+
+    When `lead_minutes > 0` and the upcoming cycle starts within `lead_minutes`,
+    advances the target to that upcoming cycle (including across midnight IST,
+    e.g., 23:25–23:59 IST prepares next day's 00:00 IST cycle).
+    """
+    ref = when or timezone.now()
+    if not timezone.is_aware(ref):
+        ref = timezone.make_aware(ref, dt_timezone.utc)
+    now_ist = ref.astimezone(IST_TZ)
+
+    interval = max(60, min(360, int(interval_minutes or 120)))
+    lead = max(0, min(interval - 1, int(lead_minutes or 0)))
+    try:
+        sh, sm = (int(x) for x in str(start_time_ist or "00:00").strip().split(":", 1))
+        if not (0 <= sh <= 23 and 0 <= sm <= 59):
+            sh, sm = 0, 0
+    except ValueError:
+        sh, sm = 0, 0
+
+    anchor_ist = now_ist.replace(hour=sh, minute=sm, second=0, microsecond=0)
+    if anchor_ist > now_ist:
+        anchor_ist -= timedelta(days=1)
+
+    elapsed_min = int((now_ist - anchor_ist).total_seconds() // 60)
+    cycle_num = elapsed_min // interval
+    current_slot_ist = anchor_ist + timedelta(minutes=cycle_num * interval)
+    next_slot_ist = current_slot_ist + timedelta(minutes=interval)
+
+    is_prep_window = False
+    if lead > 0 and (next_slot_ist - now_ist) <= timedelta(minutes=lead):
+        target_slot_ist = next_slot_ist
+        upcoming_after_ist = target_slot_ist + timedelta(minutes=interval)
+        is_prep_window = True
+    else:
+        target_slot_ist = current_slot_ist
+        upcoming_after_ist = next_slot_ist
+
+    slot_utc = target_slot_ist.astimezone(dt_timezone.utc)
+    next_utc = upcoming_after_ist.astimezone(dt_timezone.utc)
+    slot_date_ist = target_slot_ist.strftime("%Y-%m-%d")
+    slot_label = target_slot_ist.strftime("%H%M") + "_ist"
+    next_date_ist = upcoming_after_ist.strftime("%Y-%m-%d")
+    next_label = upcoming_after_ist.strftime("%H%M") + "_ist"
+
+    return {
+        "slot_key": f"{slot_date_ist}-r{slot_label}",
+        "slot_date_ist": slot_date_ist,
+        "cycle_slot_date_ist": slot_date_ist,
+        "slot_label": slot_label,
+        "slot_hour_ist": target_slot_ist.hour,
+        "slot_utc": to_utc_iso(slot_utc),
+        "slot_ist": format_ist(slot_utc),
+        "is_prep_window": is_prep_window,
+        "lead_minutes": lead,
+        "next_slot_key": f"{next_date_ist}-r{next_label}",
+        "next_slot_utc": to_utc_iso(next_utc),
+        "next_slot_ist": format_ist(next_utc),
+    }
+
+
 def resolve_rolling_2h_slot(
     when: datetime | None = None,
     *,
@@ -179,32 +254,43 @@ def resolve_rolling_2h_slot(
     Map a UTC timestamp to the current rolling 24/7 IST collection cycle
     (default every 120 minutes starting at 00:00 IST: 00:00, 02:00, ... 22:00 IST).
     """
-    ref = when or timezone.now()
-    if not timezone.is_aware(ref):
-        ref = timezone.make_aware(ref, dt_timezone.utc)
-    now_ist = ref.astimezone(IST_TZ)
-    interval = max(60, min(360, int(interval_minutes or 120)))
-    try:
-        sh, sm = (int(x) for x in str(start_time_ist or "00:00").strip().split(":", 1))
-    except ValueError:
-        sh, sm = 0, 0
-    anchor_ist = now_ist.replace(hour=sh, minute=sm, second=0, microsecond=0)
-    if anchor_ist > now_ist:
-        anchor_ist -= timedelta(days=1)
-    elapsed_min = int((now_ist - anchor_ist).total_seconds() // 60)
-    cycle_num = (elapsed_min // interval)
-    slot_ist = anchor_ist + timedelta(minutes=cycle_num * interval)
-    slot_utc = slot_ist.astimezone(dt_timezone.utc)
-    slot_date_ist = slot_ist.strftime("%Y-%m-%d")
-    slot_label = slot_ist.strftime("%H%M") + "_ist"
-    return {
-        "slot_key": f"{slot_date_ist}-r{slot_label}",
-        "slot_date_ist": slot_date_ist,
-        "slot_label": slot_label,
-        "slot_hour_ist": slot_ist.hour,
-        "slot_utc": to_utc_iso(slot_utc),
-        "slot_ist": format_ist(slot_utc),
-    }
+    return resolve_rolling_cycle_slot(
+        when,
+        interval_minutes=interval_minutes,
+        start_time_ist=start_time_ist,
+        lead_minutes=0,
+    )
+
+
+def is_workspace_rolling_24_7(workspace: Workspace) -> bool:
+    """True only when BOTH workspace opt-in (auto_24_7_enabled) and backend ROLLING_24_7_NEWS are enabled."""
+    if not bool(getattr(settings, "ROLLING_24_7_NEWS", True)):
+        return False
+    if not bool(getattr(workspace, "auto_24_7_enabled", False)):
+        return False
+    return getattr(workspace, "schedule_mode", Workspace.ScheduleMode.ROLLING_24_7) != Workspace.ScheduleMode.FIXED_BATCHES
+
+
+def resolve_workspace_schedule_slot(
+    workspace: Workspace,
+    when: datetime | None = None,
+    *,
+    use_lead_window: bool = True,
+) -> tuple[dict[str, Any], bool]:
+    """
+    Single source of truth mapping a workspace + timestamp to its active schedule slot.
+    Returns (slot_dict, is_rolling_24_7).
+    """
+    if is_workspace_rolling_24_7(workspace):
+        lead = get_cycle_prepare_lead_minutes() if use_lead_window else 0
+        slot = resolve_rolling_cycle_slot(
+            when,
+            interval_minutes=int(getattr(workspace, "cycle_interval_minutes", 120) or 120),
+            start_time_ist=str(getattr(workspace, "cycle_start_time_ist", "00:00") or "00:00"),
+            lead_minutes=lead,
+        )
+        return slot, True
+    return resolve_ist_schedule_slot(when), False
 
 
 def _compute_effective_daily_limit(workspace: Workspace) -> int:
@@ -308,10 +394,13 @@ def trigger_scheduled_daily_pipelines(
     if not timezone.is_aware(check_now):
         check_now = timezone.make_aware(check_now, dt_timezone.utc)
     slot_ref = scheduled_for or check_now
-    if getattr(settings, "ROLLING_24_7_NEWS", False):
-        slot = resolve_rolling_2h_slot(slot_ref)
-    else:
-        slot = resolve_ist_schedule_slot(slot_ref)
+    lead_minutes = get_cycle_prepare_lead_minutes()
+    # Default response slot uses rolling slot only if ROLLING_24_7_NEWS is on; per-workspace slot resolves below.
+    default_slot = (
+        resolve_rolling_cycle_slot(slot_ref, lead_minutes=lead_minutes)
+        if bool(getattr(settings, "ROLLING_24_7_NEWS", True))
+        else resolve_ist_schedule_slot(slot_ref)
+    )
 
     env_dry_run_forced = is_dry_run_enforced(requested_dry_run) or (
         trigger_source == "schedule" and not is_scheduled_live_env_allowed()
@@ -321,7 +410,7 @@ def trigger_scheduled_daily_pipelines(
             "automation_enabled": False,
             "triggered": False,
             "dry_run": env_dry_run_forced,
-            "slot": slot,
+            "slot": default_slot,
             "created_count": 0,
             "existing_count": 0,
             "skipped_count": 0,
@@ -356,6 +445,12 @@ def trigger_scheduled_daily_pipelines(
     elif req_uuids is not None:
         qs = qs.filter(id__in=req_uuids)
 
+    from apps.instagram.client import count_published_posts_today_ist, get_max_auto_posts_daily
+    from apps.publishing.daily_reels import get_ist_date
+
+    today_ist_str = get_ist_date(check_now).isoformat()
+    max_auto_posts = get_max_auto_posts_daily()
+
     jobs_out: list[dict[str, Any]] = []
     skipped_out: list[dict[str, Any]] = []
     created_count = 0
@@ -372,12 +467,20 @@ def trigger_scheduled_daily_pipelines(
             skipped_out.append({"workspace_id": str(ws.id), "workspace_name": ws.name, "reason": "no_enabled_news_sources"})
             continue
 
+        ws_slot, is_rolling = resolve_workspace_schedule_slot(ws, slot_ref, use_lead_window=True)
+        # Skip rolling trigger only if today's cap is reached AND the target cycle is still for today
+        # (allow overnight prep window 23:25-23:59 IST to prepare tomorrow's fresh 00:00 IST cycle).
+        if is_rolling and ws_slot["slot_date_ist"] == today_ist_str:
+            if count_published_posts_today_ist(ws, now=check_now) >= max_auto_posts:
+                skipped_out.append({"workspace_id": str(ws.id), "workspace_name": ws.name, "reason": "daily_cap_reached"})
+                continue
+
         job, created, eff_dry = enqueue_daily_pipeline_for_workspace(
             ws,
             requested_dry_run=requested_dry_run,
             language=language,
             trigger_source=trigger_source,
-            schedule_slot=slot,
+            schedule_slot=ws_slot,
             now=check_now,
         )
         if created:
@@ -392,9 +495,12 @@ def trigger_scheduled_daily_pipelines(
                 "created": created,
                 "status": job.status,
                 "dry_run": eff_dry,
-                "schedule_slot": slot["slot_key"],
+                "schedule_slot": ws_slot["slot_key"],
+                "rolling_24_7": is_rolling,
             }
         )
+
+    slot = default_slot
 
     return {
         "automation_enabled": True,
@@ -519,41 +625,7 @@ def get_queue_readiness(
         workspace_uuids=req_uuids,
     )
 
-    # 3. News queue + twice-daily IST slot readiness.
-    news_jobs = _count_job_readiness(
-        [AutomationJob.JobType.COLLECT_NEWS, AutomationJob.JobType.VERIFY_AND_RANK],
-        check_now,
-        workspace_uuids=req_uuids,
-    )
-    slot = resolve_ist_schedule_slot(check_now)
-    eligible_workspace_count = 0
-    pending_slot_workspaces = 0
-    if automation_enabled:
-        ws_qs = Workspace.objects.filter(automation_paused=False).exclude(
-            automation_mode=Workspace.AutomationMode.MANUAL
-        )
-        if effective_ws_filter is not None:
-            ws_qs = ws_qs.filter(id__in=effective_ws_filter)
-        eligible_ws_ids: list[uuid.UUID] = []
-        for ws_id in ws_qs.values_list("id", flat=True):
-            if NewsSource.objects.filter(workspace_id=ws_id, enabled=True).exists():
-                eligible_ws_ids.append(ws_id)
-        eligible_workspace_count = len(eligible_ws_ids)
-        if eligible_ws_ids:
-            slot_keys = [f"daily_cycle:{ws_id}:sched:{slot['slot_key']}" for ws_id in eligible_ws_ids]
-            existing_keys = set(
-                AutomationJob.objects.filter(idempotency_key__in=slot_keys).values_list(
-                    "idempotency_key", flat=True
-                )
-            )
-            pending_slot_workspaces = sum(1 for key in slot_keys if key not in existing_keys)
-
-    slot_needs_trigger = automation_enabled and pending_slot_workspaces > 0
-    news_has_work = (
-        news_jobs["queued_ready"] > 0 or news_jobs["stale_leased"] > 0 or slot_needs_trigger
-    )
-
-    # 4. 24/7 Daily 36-post (12 Reels + 24 Images) readiness (strictly read-only).
+    # 3. Import publishing & quota helpers once (strictly read-only queries below).
     from apps.instagram.client import (
         count_published_images_today_ist,
         count_published_posts_today_ist,
@@ -565,11 +637,81 @@ def get_queue_readiness(
     from apps.publishing.daily_reels import get_ist_date
     from apps.publishing.models import ContentDraft, DailyReelSlot, ScheduledPost
 
-    lead_minutes = int(getattr(settings, "CONTAINER_PREPARE_LEAD_MINUTES", 20) or 20)
-    prep_cutoff = check_now + timedelta(minutes=lead_minutes)
+    today_ist = get_ist_date(check_now)
+    today_ist_str = today_ist.isoformat()
+    cycle_lead_minutes = get_cycle_prepare_lead_minutes()
     max_auto_reels_daily = get_max_auto_reels_daily()
     max_auto_images_daily = get_max_auto_images_daily()
     max_auto_posts_daily = get_max_auto_posts_daily()
+
+    # 4. News queue + per-workspace slot readiness:
+    #    - Uses rolling_slot_key (with CYCLE_PREPARE_LEAD_MINUTES & midnight rollover)
+    #      for workspaces with auto_24_7_enabled=True AND ROLLING_24_7_NEWS=True.
+    #    - Preserves original twice-daily IST slot_key for non-24/7 workspaces.
+    news_jobs = _count_job_readiness(
+        [AutomationJob.JobType.COLLECT_NEWS, AutomationJob.JobType.VERIFY_AND_RANK],
+        check_now,
+        workspace_uuids=req_uuids,
+    )
+    legacy_slot = resolve_ist_schedule_slot(check_now)
+    rolling_slot = resolve_rolling_cycle_slot(check_now, lead_minutes=cycle_lead_minutes)
+    eligible_workspace_count = 0
+    pending_slot_workspaces = 0
+    pending_rolling_workspaces = 0
+    pending_legacy_workspaces = 0
+    rolling_24_7_active = False
+
+    if automation_enabled:
+        ws_qs = Workspace.objects.filter(automation_paused=False).exclude(
+            automation_mode=Workspace.AutomationMode.MANUAL
+        )
+        if effective_ws_filter is not None:
+            ws_qs = ws_qs.filter(id__in=effective_ws_filter)
+
+        eligible_slots: list[tuple[Workspace, str, dict[str, Any], bool]] = []
+        for ws in ws_qs:
+            if not NewsSource.objects.filter(workspace_id=ws.id, enabled=True).exists():
+                continue
+            ws_slot, is_rolling = resolve_workspace_schedule_slot(ws, check_now, use_lead_window=True)
+            if is_rolling:
+                rolling_24_7_active = True
+                # Honor daily 36-post cap for today's IST date; allow overnight prep for tomorrow's 00:00 IST cycle.
+                if ws_slot["slot_date_ist"] == today_ist_str:
+                    if count_published_posts_today_ist(ws, now=check_now) >= max_auto_posts_daily:
+                        continue
+            idem_key = f"daily_cycle:{ws.id}:sched:{ws_slot['slot_key']}"
+            eligible_slots.append((ws, idem_key, ws_slot, is_rolling))
+
+        eligible_workspace_count = len(eligible_slots)
+        if eligible_slots:
+            slot_keys = [item[1] for item in eligible_slots]
+            existing_keys = set(
+                AutomationJob.objects.filter(idempotency_key__in=slot_keys).values_list(
+                    "idempotency_key", flat=True
+                )
+            )
+            for _, idem_key, ws_slot, is_rolling in eligible_slots:
+                if idem_key not in existing_keys:
+                    pending_slot_workspaces += 1
+                    if is_rolling:
+                        pending_rolling_workspaces += 1
+                        rolling_slot = ws_slot
+                    else:
+                        pending_legacy_workspaces += 1
+
+    slot_needs_trigger = automation_enabled and pending_slot_workspaces > 0
+    news_has_work = (
+        news_jobs["queued_ready"] > 0 or news_jobs["stale_leased"] > 0 or slot_needs_trigger
+    )
+    active_slot_key = (
+        rolling_slot["slot_key"]
+        if (rolling_24_7_active and (pending_rolling_workspaces > 0 or pending_legacy_workspaces == 0))
+        else legacy_slot["slot_key"]
+    )
+
+    # 5. 24/7 Daily 36-post (12 Reels + 24 Images) container & cycle prep readiness (strictly read-only).
+    lead_minutes = int(getattr(settings, "CONTAINER_PREPARE_LEAD_MINUTES", 20) or 20)
+    prep_cutoff = check_now + timedelta(minutes=lead_minutes)
 
     containers_qs = ScheduledPost.objects.filter(
         status=ContentDraft.Status.SCHEDULED,
@@ -599,13 +741,13 @@ def get_queue_readiness(
     )
     if effective_ws_filter is not None:
         reel_ws_qs = reel_ws_qs.filter(id__in=effective_ws_filter)
-    today_ist = get_ist_date(check_now)
-    rolling_slot = resolve_rolling_2h_slot(check_now)
     slots_needing_prep = 0
+    upcoming_cycle_slots_needing_prep = 0
     published_today_total = 0
     reels_published_today = 0
     images_published_today = 0
     cap_remaining_min = max_auto_posts_daily
+    upcoming_prep_cutoff = check_now + timedelta(minutes=cycle_lead_minutes)
     for rws in reel_ws_qs:
         pub_total = count_published_posts_today_ist(rws, now=check_now)
         reels_pub = count_published_reels_today_ist(rws, now=check_now)
@@ -614,15 +756,19 @@ def get_queue_readiness(
         reels_published_today += reels_pub
         images_published_today += imgs_pub
         cap_remaining_min = min(cap_remaining_min, max(0, max_auto_posts_daily - pub_total))
-        pending_cnt = DailyReelSlot.objects.filter(
+        pending_qs = DailyReelSlot.objects.filter(
             workspace=rws,
-            slot_date_ist=today_ist,
             status=DailyReelSlot.Status.PENDING,
             article__isnull=True,
+        )
+        slots_needing_prep += pending_qs.filter(slot_date_ist=today_ist).count()
+        upcoming_cycle_slots_needing_prep += pending_qs.filter(
+            scheduled_for__gte=check_now - timedelta(minutes=15),
+            scheduled_for__lte=upcoming_prep_cutoff,
         ).count()
-        slots_needing_prep += pending_cnt
 
-    rolling_24_7_active = reel_ws_qs.filter(auto_24_7_enabled=True).exists()
+    if not automation_enabled and bool(getattr(settings, "ROLLING_24_7_NEWS", True)):
+        rolling_24_7_active = reel_ws_qs.filter(auto_24_7_enabled=True).exists()
 
     return {
         "checked_at_utc": to_utc_iso(check_now),
@@ -662,19 +808,23 @@ def get_queue_readiness(
         },
         "news": {
             **news_jobs,
-            "slot_key": slot["slot_key"],
-            "slot_label": slot["slot_label"],
-            "slot_ist": slot["slot_ist"],
+            "slot_key": legacy_slot["slot_key"],
+            "slot_label": legacy_slot["slot_label"],
+            "slot_ist": legacy_slot["slot_ist"],
+            "active_slot_key": active_slot_key,
             "rolling_slot_key": rolling_slot["slot_key"],
             "rolling_slot_ist": rolling_slot["slot_ist"],
+            "rolling_slot_date_ist": rolling_slot["slot_date_ist"],
             "rolling_24_7_active": rolling_24_7_active,
+            "cycle_prepare_lead_minutes": cycle_lead_minutes,
+            "is_prep_window": bool(rolling_slot.get("is_prep_window", False)),
             "eligible_workspace_count": eligible_workspace_count,
             "pending_slot_workspaces": pending_slot_workspaces,
             "slot_needs_trigger": slot_needs_trigger,
             "has_work": news_has_work,
         },
         "daily_reels": {
-            "slot_date_ist": today_ist.isoformat(),
+            "slot_date_ist": today_ist_str,
             "max_auto_reels_daily": max_auto_reels_daily,
             "max_auto_images_daily": max_auto_images_daily,
             "max_auto_posts_daily": max_auto_posts_daily,
@@ -684,6 +834,7 @@ def get_queue_readiness(
             "cap_remaining": cap_remaining_min,
             "containers_to_prepare": containers_to_prepare,
             "slots_needing_prep": slots_needing_prep,
+            "upcoming_cycle_slots_needing_prep": upcoming_cycle_slots_needing_prep,
             "rolling_24_7_active": rolling_24_7_active,
         },
     }

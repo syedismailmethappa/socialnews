@@ -382,9 +382,10 @@ function buildNewsDecision(readiness: QueueReadiness, env: Env): DispatchDecisio
     readiness.news.rolling_24_7_active || readiness.daily_reels?.rolling_24_7_active
   );
   const activeSlotKey =
-    isRolling247 && readiness.news.rolling_slot_key
+    readiness.news.active_slot_key ||
+    (isRolling247 && readiness.news.rolling_slot_key
       ? readiness.news.rolling_slot_key
-      : readiness.news.slot_key;
+      : readiness.news.slot_key);
 
   if (!hasNewsJobs && !hasImageJobs && !slotNeedsTrigger) {
     return {

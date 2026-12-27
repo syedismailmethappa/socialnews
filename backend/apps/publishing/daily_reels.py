@@ -668,11 +668,11 @@ def prepare_cycle_content(
     check_now = now or timezone.now()
     if not timezone.is_aware(check_now):
         check_now = timezone.make_aware(check_now, dt_timezone.utc)
+    lead_minutes = int(getattr(settings, "CYCLE_PREPARE_LEAD_MINUTES", 35) or 35)
     target_date = slot_date_ist or get_ist_date(check_now)
     effective_dry_run = is_dry_run_enforced(dry_run)
 
     slots = ensure_daily_reel_slots(workspace, slot_date_ist=target_date, now=check_now)
-    lead_minutes = int(getattr(settings, "CYCLE_PREPARE_LEAD_MINUTES", 35) or 35)
 
     # Pick target cycle: explicit cycle_index OR earliest cycle with pending unassigned slots
     # whose start is either upcoming within lead window or currently active.
@@ -687,6 +687,21 @@ def prepare_cycle_content(
             and s.scheduled_for >= check_now - timedelta(minutes=15)
             and s.scheduled_for <= check_now + timedelta(minutes=lead_minutes + 120)
         ]
+        # Overnight midnight rollover: e.g. 23:25-23:59 IST prepares next day's 00:00 IST cycle.
+        if not upcoming_pending and slot_date_ist is None:
+            tomorrow_date = target_date + timedelta(days=1)
+            tomorrow_slots = ensure_daily_reel_slots(workspace, slot_date_ist=tomorrow_date, now=check_now)
+            tomorrow_due_prep = [
+                s
+                for s in tomorrow_slots
+                if s.status == DailyReelSlot.Status.PENDING
+                and s.article_id is None
+                and s.scheduled_for <= check_now + timedelta(minutes=lead_minutes)
+            ]
+            if tomorrow_due_prep:
+                target_date = tomorrow_date
+                slots = tomorrow_slots
+                upcoming_pending = tomorrow_due_prep
         if not upcoming_pending:
             upcoming_pending = [
                 s
