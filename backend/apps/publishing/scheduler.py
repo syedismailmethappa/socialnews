@@ -23,12 +23,18 @@ from django.utils import timezone
 from apps.automation.models import AutomationJob
 from apps.instagram.client import (
     InstagramAPIError,
+    count_published_images_today_ist,
+    count_published_posts_today_ist,
+    count_published_reels_today_ist,
+    get_max_auto_images_daily,
+    get_max_auto_posts_daily,
+    get_max_auto_reels_daily,
     is_live_publish_env_allowed,
     preflight_scheduled_publish,
     validate_public_cloudinary_url,
     validate_publish_account,
 )
-from apps.publishing.models import ContentDraft, PublishedPost, ScheduledPost
+from apps.publishing.models import ContentDraft, DailyReelSlot, PublishedPost, ScheduledPost
 from apps.workspaces.models import Workspace
 
 IST_TZ = ZoneInfo("Asia/Kolkata")
@@ -53,27 +59,93 @@ def format_ist(dt: datetime | None) -> str:
     return aware.astimezone(IST_TZ).strftime("%Y-%m-%d %H:%M:%S IST")
 
 
-def _compute_job_payload(scheduled: ScheduledPost, *, now: datetime, allow_scheduled_live: bool) -> tuple[dict[str, Any], list[str]]:
+def _check_daily_quota_blockers(scheduled: ScheduledPost, *, now: datetime) -> list[str]:
+    """Read-only daily IST quota check matching execute_scheduled_publish caps."""
+    blockers: list[str] = []
+    workspace = scheduled.workspace
+    max_total = get_max_auto_posts_daily()
+    total_today = count_published_posts_today_ist(workspace, now=now)
+    if total_today >= max_total:
+        blockers.append(
+            f"Daily publishing cap reached ({total_today}/{max_total} posts published today IST)."
+        )
+        return blockers
+    if scheduled.draft.post_type == ContentDraft.PostType.REEL:
+        max_reels = get_max_auto_reels_daily()
+        reels_today = count_published_reels_today_ist(workspace, now=now)
+        if reels_today >= max_reels:
+            blockers.append(
+                f"Daily Reel publishing cap reached ({reels_today}/{max_reels} Reels published today IST)."
+            )
+    elif scheduled.draft.post_type == ContentDraft.PostType.IMAGE:
+        max_images = get_max_auto_images_daily()
+        imgs_today = count_published_images_today_ist(workspace, now=now)
+        if imgs_today >= max_images:
+            blockers.append(
+                f"Daily image publishing cap reached ({imgs_today}/{max_images} images published today IST)."
+            )
+    return blockers
+
+
+def _can_promote_existing_dry_run_job(scheduled: ScheduledPost, existing_payload: dict[str, Any]) -> bool:
     """
-    Determine safe publish_post job payload strictly from current backend state & env gates.
+    Determine whether an existing QUEUED dry-run publish_post job is eligible to be
+    promoted to live once scheduled_for arrives.
+    NEVER promotes explicitly requested dry-run jobs.
+    """
+    if existing_payload.get("explicit_dry_run") is True:
+        return False
+    if existing_payload.get("dry_run") is False and existing_payload.get("live_publish_authorized") is True:
+        return True
+    if existing_payload.get("deferred_until_due") is True:
+        return True
+    # Safe recovery for pre-existing automated DailyReelSlot jobs created before deferred_until_due
+    # tracking existed: promote only when workspace opted into automatic + auto_approve_verified_content
+    # and the job was not explicitly flagged dry-run.
+    if (
+        existing_payload.get("explicit_dry_run") is not True
+        and scheduled.workspace.automation_mode == Workspace.AutomationMode.AUTOMATIC
+        and bool(getattr(scheduled.workspace, "auto_approve_verified_content", False))
+        and DailyReelSlot.objects.filter(scheduled_post=scheduled).exists()
+    ):
+        return True
+    return False
+
+
+def _compute_job_payload(
+    scheduled: ScheduledPost,
+    *,
+    now: datetime,
+    allow_scheduled_live: bool,
+    explicit_dry_run: bool = False,
+) -> tuple[dict[str, Any], list[str]]:
+    """
+    Determine safe publish_post job payload strictly from current backend state, env gates,
+    editorial approval, image rights, rolling 24/7 safeguards, reconciliation, and daily quotas.
     Returns (payload_dict, blockers_list).
     """
+    effective_allow_live = bool(allow_scheduled_live and not explicit_dry_run)
     preflight = preflight_scheduled_publish(
         scheduled,
-        payload_dry_run=False if allow_scheduled_live else True,
-        live_publish_authorized=allow_scheduled_live,
+        payload_dry_run=False if effective_allow_live else True,
+        live_publish_authorized=effective_allow_live,
         require_explicit_approval=False,
         check_schedule_time=True,
         now=now,
     )
     blockers = list(preflight.get("blockers") or [])
-    can_live = bool(allow_scheduled_live and preflight.get("ready_for_live_publish") and not blockers)
-    payload = {
+    if effective_allow_live:
+        blockers.extend(_check_daily_quota_blockers(scheduled, now=now))
+    can_live = bool(effective_allow_live and preflight.get("ready_for_live_publish") and not blockers)
+    payload: dict[str, Any] = {
         "scheduled_post_id": str(scheduled.id),
         "dry_run": not can_live,
         "live_publish_authorized": can_live,
         "scheduled_for": to_utc_iso(scheduled.scheduled_for),
     }
+    if explicit_dry_run:
+        payload["explicit_dry_run"] = True
+        payload["deferred_until_due"] = False
     return payload, blockers
 
 
@@ -82,14 +154,21 @@ def ensure_publish_job_for_scheduled_post(
     *,
     now: datetime | None = None,
     sync_existing: bool = True,
+    explicit_dry_run: bool = False,
 ) -> tuple[AutomationJob | None, bool, list[str]]:
     """
-    Idempotently create (or safely sync when still QUEUED) the publish_post AutomationJob
-    for a ScheduledPost using idempotency_key=f'pub:{scheduled.id}'.
+    Idempotently create (or safely sync/promote when still QUEUED) the publish_post
+    AutomationJob for a ScheduledPost using idempotency_key=f'pub:{scheduled.id}'.
 
+    Never blindly flips explicitly requested dry-run jobs to live.
     Returns (job, created, blockers).
     """
     check_now = now or timezone.now()
+    if not timezone.is_aware(check_now):
+        check_now = timezone.make_aware(check_now, dt_timezone.utc)
+    else:
+        check_now = check_now.astimezone(dt_timezone.utc)
+
     if scheduled.status != ContentDraft.Status.SCHEDULED:
         return None, False, [f"Scheduled post status is '{scheduled.status}'."]
     if PublishedPost.objects.filter(draft=scheduled.draft).exists():
@@ -105,20 +184,47 @@ def ensure_publish_job_for_scheduled_post(
     else:
         run_after = run_after.astimezone(dt_timezone.utc)
 
-    # Evaluate eligibility only when due OR keep dry_run safe until due evaluation
-    env_live = is_scheduled_live_env_allowed()
-    is_due = run_after <= check_now
-    allow_live_now = bool(env_live and is_due)
-    payload, blockers = _compute_job_payload(scheduled, now=check_now, allow_scheduled_live=allow_live_now)
-    # If scheduled in the future, do not set live_publish_authorized=true prematurely
-    if not is_due:
-        payload["dry_run"] = True
-        payload["live_publish_authorized"] = False
-
     idem_key = f"pub:{scheduled.id}"
     existing = AutomationJob.objects.filter(idempotency_key=idem_key).first()
+    existing_payload = dict(existing.payload or {}) if existing else {}
+
+    # Preserve explicitly requested dry-run jobs unconditionally.
+    if existing and existing_payload.get("explicit_dry_run") is True:
+        return existing, False, ["Explicitly requested dry-run job; automatic live promotion skipped."]
+    if existing and not explicit_dry_run and existing_payload.get("dry_run", True) is not False:
+        if not _can_promote_existing_dry_run_job(scheduled, existing_payload):
+            return existing, False, ["Existing dry-run job is not marked as deferred automated slot; refusing blind promotion."]
+
+    env_live = is_scheduled_live_env_allowed()
+    is_due = run_after <= check_now
+    allow_live_now = bool(env_live and is_due and not explicit_dry_run)
+    payload, blockers = _compute_job_payload(
+        scheduled,
+        now=check_now,
+        allow_scheduled_live=allow_live_now,
+        explicit_dry_run=explicit_dry_run,
+    )
+    # If scheduled in the future, defer live authorization until scheduled_for arrives.
+    if not is_due and not explicit_dry_run:
+        payload["dry_run"] = True
+        payload["live_publish_authorized"] = False
+        payload["deferred_until_due"] = bool(env_live)
+        payload["explicit_dry_run"] = False
+    elif not explicit_dry_run:
+        payload["deferred_until_due"] = False
+        payload["explicit_dry_run"] = False
+
     if existing:
         if sync_existing and existing.status == AutomationJob.Status.QUEUED:
+            was_dry = bool(existing_payload.get("dry_run", True)) or not bool(
+                existing_payload.get("live_publish_authorized", False)
+            )
+            now_live = payload.get("dry_run") is False and payload.get("live_publish_authorized") is True
+            if was_dry and now_live:
+                payload["promoted_to_live_at"] = to_utc_iso(check_now)
+            elif existing_payload.get("promoted_to_live_at") and now_live:
+                payload["promoted_to_live_at"] = existing_payload["promoted_to_live_at"]
+
             changed_fields: list[str] = []
             if existing.run_after != run_after:
                 existing.run_after = run_after
@@ -152,9 +258,10 @@ def ensure_publish_job_for_scheduled_post(
 
 def sync_due_scheduled_publish_jobs(*, now: datetime | None = None, limit: int = 25, only_scheduled_id: str | None = None) -> dict[str, int]:
     """
-    Materialize and refresh publish_post AutomationJobs for due ScheduledPost records.
-    Never creates or promotes live jobs unless all backend env & eligibility gates pass.
-    Never publishes before scheduled_for (UTC).
+    Materialize and safely promote publish_post AutomationJobs for due ScheduledPost records.
+    Never creates or promotes live jobs unless all backend env, eligibility, editorial approval,
+    image rights, rolling 24/7 safeguard, reconciliation, and daily quota gates pass.
+    Never publishes before scheduled_for (UTC). Never flips explicit dry-run jobs.
     """
     check_now = now or timezone.now()
     if not timezone.is_aware(check_now):
@@ -172,13 +279,34 @@ def sync_due_scheduled_publish_jobs(*, now: datetime | None = None, limit: int =
         qs = qs.filter(id=only_scheduled_id)
     due_posts = list(qs[: max(1, limit)])
 
-    stats = {"due_checked": len(due_posts), "jobs_created": 0, "jobs_live_ready": 0, "jobs_blocked": 0}
+    stats = {
+        "due_checked": len(due_posts),
+        "jobs_created": 0,
+        "jobs_promoted": 0,
+        "jobs_live_ready": 0,
+        "jobs_blocked": 0,
+    }
     for sched in due_posts:
+        prev_job = AutomationJob.objects.filter(idempotency_key=f"pub:{sched.id}").first()
+        prev_was_dry = bool(
+            prev_job
+            and (
+                (prev_job.payload or {}).get("dry_run", True) is not False
+                or (prev_job.payload or {}).get("live_publish_authorized") is not True
+            )
+        )
         job, created, blockers = ensure_publish_job_for_scheduled_post(sched, now=check_now, sync_existing=True)
         if created:
             stats["jobs_created"] += 1
-        if job and (job.payload or {}).get("live_publish_authorized") is True and (job.payload or {}).get("dry_run") is False:
+        is_live_now = bool(
+            job
+            and (job.payload or {}).get("live_publish_authorized") is True
+            and (job.payload or {}).get("dry_run") is False
+        )
+        if is_live_now:
             stats["jobs_live_ready"] += 1
+            if prev_was_dry:
+                stats["jobs_promoted"] += 1
         elif blockers:
             stats["jobs_blocked"] += 1
     return stats
@@ -275,7 +403,27 @@ def inspect_publish_queue(
             if b not in content_issues and "DRY_RUN" not in b and "ALLOW_LIVE_PUBLISHING" not in b and "live_publish_authorized" not in b:
                 content_issues.append(b)
 
+        job_payload = dict(job.payload or {}) if job else {}
+        is_explicit_dry = bool(job_payload.get("explicit_dry_run") is True)
+        is_deferred = bool(job_payload.get("deferred_until_due") is True)
+        if is_due and env_ready_for_sched_live:
+            for qb in _check_daily_quota_blockers(sched, now=check_now):
+                if qb not in content_issues:
+                    content_issues.append(qb)
+        if is_explicit_dry and "Explicitly requested dry-run job." not in content_issues:
+            content_issues.append("Explicitly requested dry-run job.")
+
         is_eligible = bool(is_due and not content_issues and sched.status == ContentDraft.Status.SCHEDULED)
+        job_is_dry = bool(job_payload.get("dry_run", True)) if job else True
+        job_is_live_auth = bool(job_payload.get("live_publish_authorized", False)) if job else False
+        needs_live_promotion = bool(
+            is_eligible
+            and env_ready_for_sched_live
+            and job is not None
+            and job.status == AutomationJob.Status.QUEUED
+            and (job_is_dry or not job_is_live_auth)
+            and _can_promote_existing_dry_run_job(sched, job_payload)
+        )
         if is_eligible:
             eligible_count += 1
         elif is_due:
@@ -298,8 +446,11 @@ def inspect_publish_queue(
                 "due": is_due,
                 "eligible_for_live": is_eligible and env_ready_for_sched_live,
                 "content_ready": is_eligible,
-                "dry_run": bool((job.payload or {}).get("dry_run", True)) if job else True,
-                "live_publish_authorized": bool((job.payload or {}).get("live_publish_authorized", False)) if job else False,
+                "dry_run": job_is_dry,
+                "live_publish_authorized": job_is_live_auth,
+                "explicit_dry_run": is_explicit_dry,
+                "deferred_until_due": is_deferred,
+                "needs_live_promotion": needs_live_promotion,
                 "reconciliation_required": bool(sched.reconciliation_required),
                 "ig_container_id": sched.ig_container_id or "",
                 "skip_reason": "; ".join(content_issues) if content_issues else ("" if env_ready_for_sched_live else "Environment live publishing gates are disabled."),

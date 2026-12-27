@@ -143,6 +143,47 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
     template = context.get("template") or {}
     articles: list[dict[str, Any]] = (context.get("articles") or [])[:10]
 
+    is_rolling_24_7 = bool(
+        workspace.get("rolling_24_7")
+        or (
+            workspace.get("auto_24_7_enabled")
+            and workspace.get("schedule_mode") != "fixed_batches"
+        )
+    )
+    slot_id_top = str(payload.get("daily_reel_slot_id") or "").strip()
+    language = str(
+        payload.get("language")
+        or ("ta" if is_rolling_24_7 else (workspace.get("preferred_languages") or ["en"])[0])
+        or ("ta" if is_rolling_24_7 else "en")
+    ).lower()
+
+    if is_rolling_24_7:
+        skip_reason = ""
+        if job_type == "render_carousel":
+            skip_reason = "Legacy carousel rendering is disabled for rolling 24/7 workspaces."
+        elif not slot_id_top:
+            skip_reason = "Legacy non-slot bulk image rendering is disabled for rolling 24/7 workspaces."
+        elif language != "ta":
+            skip_reason = f"Non-Tamil automatic image rendering ('{language}') is disabled for rolling 24/7 workspaces."
+        if skip_reason:
+            client.heartbeat(job_id, progress_percent=100, status_label="skipped_rolling_legacy")
+            client.complete(
+                job_id,
+                succeeded=True,
+                result={
+                    "job_type": job_type,
+                    "dry_run": dry_run,
+                    "skipped": True,
+                    "reason": skip_reason,
+                    "rendered_count": 0,
+                    "media_assets": [],
+                    "drafts": [],
+                    "chained_jobs": [],
+                    "warnings": [],
+                },
+            )
+            return
+
     if not articles:
         raise ImageWorkerError("No eligible approved/selected news articles found for image rendering.")
 
@@ -150,7 +191,6 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
     brand_primary = brand.get("primary_color") or "#090D16"
     brand_accent = brand.get("accent_color") or "#3B82F6"
     default_hashtags = list(brand.get("default_hashtags") or [])
-    language = str(payload.get("language") or (workspace.get("preferred_languages") or ["en"])[0] or "en").lower()
     width, height = _parse_dimensions(template.get("format") or payload.get("format") or "1080x1350")
     date_label = payload.get("date_label") or datetime.now(timezone.utc).strftime("%d %b %Y")
     warnings: list[str] = []
@@ -265,7 +305,7 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 out_png = work_dir / f"news_card_{idx:02d}.png"
                 headline = art.get("headline") or art.get("title") or "Verified News Update"
                 summary = art.get("summary") or art.get("excerpt") or ""
-                art_lang = art.get("language") or language
+                art_lang = "ta" if is_rolling_24_7 else (art.get("language") or language)
                 photo_credit = "" if (is_text_only or bg_path is None) else (art.get("image_credit") or "").strip()
                 src_label = art.get("publisher_name") or "Verified Source"
                 if photo_credit:
@@ -341,35 +381,36 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 client.heartbeat(job_id, progress_percent=pct, status_label=f"rendered_{idx}_of_{total}")
 
     chained_jobs: list[str] = []
-    if payload.get("chain_carousel") and job_type == "render_image":
-        nxt = client.enqueue_downstream_job(
-            job_id,
-            "render_carousel",
-            {
-                "language": language,
-                "date_label": date_label,
-                "dry_run": dry_run,
-                "chain_video": bool(payload.get("chain_video", False)),
-                "schedule": bool(payload.get("schedule", not dry_run)),
-            },
-            dry_run=dry_run,
-        )
-        if nxt.get("job_id"):
-            chained_jobs.append(nxt["job_id"])
-    elif payload.get("chain_video"):
-        nxt = client.enqueue_downstream_job(
-            job_id,
-            "render_video",
-            {
-                "language": language,
-                "date_label": date_label,
-                "dry_run": dry_run,
-                "schedule": bool(payload.get("schedule", not dry_run)),
-            },
-            dry_run=dry_run,
-        )
-        if nxt.get("job_id"):
-            chained_jobs.append(nxt["job_id"])
+    if not is_rolling_24_7:
+        if payload.get("chain_carousel") and job_type == "render_image":
+            nxt = client.enqueue_downstream_job(
+                job_id,
+                "render_carousel",
+                {
+                    "language": language,
+                    "date_label": date_label,
+                    "dry_run": dry_run,
+                    "chain_video": bool(payload.get("chain_video", False)),
+                    "schedule": bool(payload.get("schedule", not dry_run)),
+                },
+                dry_run=dry_run,
+            )
+            if nxt.get("job_id"):
+                chained_jobs.append(nxt["job_id"])
+        elif payload.get("chain_video"):
+            nxt = client.enqueue_downstream_job(
+                job_id,
+                "render_video",
+                {
+                    "language": language,
+                    "date_label": date_label,
+                    "dry_run": dry_run,
+                    "schedule": bool(payload.get("schedule", not dry_run)),
+                },
+                dry_run=dry_run,
+            )
+            if nxt.get("job_id"):
+                chained_jobs.append(nxt["job_id"])
 
     client.heartbeat(job_id, progress_percent=100, status_label="completed")
     client.complete(

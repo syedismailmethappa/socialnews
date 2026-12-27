@@ -21,6 +21,7 @@ import requests
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from apps.ai_agents.services import classify_image_rights
@@ -970,6 +971,90 @@ def _try_reconcile_post(
     )
 
 
+def _has_duplicate_story_in_other_post(scheduled: ScheduledPost) -> tuple[bool, str]:
+    """Check whether any article linked to scheduled.draft is already published or scheduled under another draft."""
+    draft = scheduled.draft
+    articles = list(draft.articles.all())
+    if not articles:
+        return False, ""
+    article_ids = [a.id for a in articles]
+    hashes = [a.content_hash for a in articles if a.content_hash]
+
+    dup_filter = Q(draft__articles__id__in=article_ids)
+    if hashes:
+        dup_filter |= Q(draft__articles__content_hash__in=hashes)
+
+    pub_dup = (
+        PublishedPost.objects.filter(workspace_id=scheduled.workspace_id, draft__isnull=False)
+        .exclude(draft_id=draft.id)
+        .filter(dup_filter)
+        .exists()
+    )
+    if pub_dup:
+        return True, "Duplicate story blocked: this article has already been published in another post."
+
+    sched_dup = (
+        ScheduledPost.objects.filter(
+            workspace_id=scheduled.workspace_id,
+            status__in=[ContentDraft.Status.SCHEDULED, ContentDraft.Status.PROCESSING],
+        )
+        .exclude(id=scheduled.id)
+        .exclude(draft_id=draft.id)
+        .filter(dup_filter)
+        .exists()
+    )
+    if sched_dup:
+        return True, "Duplicate story blocked: this article is already scheduled in another post."
+    return False, ""
+
+
+def check_rolling_24_7_publish_safeguard(scheduled: ScheduledPost) -> tuple[bool, str]:
+    """
+    Preflight safeguard for rolling 24/7 workspaces (auto_24_7_enabled=True and schedule_mode != fixed_batches):
+    - Designated DailyReelSlot posts: must be Tamil ('ta'), REEL or IMAGE matching slot.post_type,
+      and must not duplicate a story already scheduled/published in another draft.
+    - Non-slot posts: preserved when explicitly created/approved by a human editor; blocked when
+      originating automatically from the legacy pipeline (no slot link and no human approval).
+    """
+    workspace = scheduled.workspace
+    if not bool(getattr(workspace, "auto_24_7_enabled", False)):
+        return True, ""
+    if getattr(workspace, "schedule_mode", Workspace.ScheduleMode.ROLLING_24_7) == Workspace.ScheduleMode.FIXED_BATCHES:
+        return True, ""
+
+    draft = scheduled.draft
+    slot = DailyReelSlot.objects.filter(scheduled_post=scheduled).first()
+    if slot is not None:
+        if draft.post_type not in {ContentDraft.PostType.REEL, ContentDraft.PostType.IMAGE}:
+            return False, (
+                f"Rolling 24/7 slot publishing only permits REEL or IMAGE posts (got '{draft.post_type}')."
+            )
+        if draft.post_type != slot.post_type:
+            return False, (
+                f"Draft post_type '{draft.post_type}' does not match cycle slot post_type '{slot.post_type}'."
+            )
+        draft_lang = str(getattr(draft, "language", "") or "").strip().lower()
+        if draft_lang != "ta":
+            return False, (
+                f"Rolling 24/7 automatic cycle publishing is Tamil-only (got language='{draft_lang or 'unknown'}')."
+            )
+        has_dup, dup_reason = _has_duplicate_story_in_other_post(scheduled)
+        if has_dup:
+            return False, dup_reason
+        return True, ""
+
+    # Non-slot post: preserve manually created and intentionally approved/scheduled posts.
+    is_human_approved = draft.approved_by_id is not None and draft.approved_at is not None
+    if is_human_approved:
+        return True, ""
+
+    return False, (
+        "Automatic non-slot publishing from the legacy pipeline is blocked while rolling 24/7 mode "
+        "(auto_24_7_enabled=True) is active. Only the 3 designated Tamil cycle slots (1 Reel + 2 Images) "
+        "or explicitly approved manual posts may be published."
+    )
+
+
 def preflight_scheduled_publish(
     scheduled: ScheduledPost,
     *,
@@ -1032,6 +1117,10 @@ def preflight_scheduled_publish(
         is_explicitly_approved=is_explicitly_approved,
     )
     blockers.extend(media_issues)
+
+    rolling_ok, rolling_reason = check_rolling_24_7_publish_safeguard(scheduled)
+    if not rolling_ok:
+        blockers.append(rolling_reason)
 
     return {
         "scheduled_post_id": str(scheduled.id),
@@ -1202,6 +1291,9 @@ def prepare_ig_container_for_scheduled_post(
         return {"prepared": False, "reason": "Container pre-creation is enabled for Reels only."}
     if PublishedPost.objects.filter(draft=draft).exists():
         return {"prepared": False, "reason": "Draft already published."}
+    rolling_ok, rolling_reason = check_rolling_24_7_publish_safeguard(scheduled)
+    if not rolling_ok:
+        return {"prepared": False, "reason": rolling_reason}
 
     account_issues = validate_publish_account(account, workspace, now=check_now)
     if account_issues:
@@ -1335,6 +1427,15 @@ def execute_scheduled_publish(
     existing = PublishedPost.objects.filter(draft=draft).first()
     if existing:
         return existing
+
+    # Block automatic non-slot / legacy / non-Tamil / duplicate-story publishing in rolling 24/7 mode.
+    rolling_ok, rolling_reason = check_rolling_24_7_publish_safeguard(scheduled)
+    if not rolling_ok:
+        raise InstagramAPIError(
+            rolling_reason,
+            recoverable=False,
+            error_class="rolling_legacy_blocked",
+        )
 
     # Enforce hard daily IST caps: 12 Reels, 24 Images, 36 total automated posts.
     if enforce_daily_reel_cap:

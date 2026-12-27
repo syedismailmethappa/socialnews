@@ -34,7 +34,7 @@ from apps.news.rights import (
     get_article_effective_rights_status,
     record_invalidated_media_asset,
 )
-from apps.publishing.models import ContentDraft, ScheduledPost
+from apps.publishing.models import ContentDraft, DailyReelSlot, PublishedPost, ScheduledPost
 from apps.publishing.scheduler import (
     format_ist,
     inspect_publish_queue,
@@ -57,6 +57,7 @@ from .services import (
     claim_next_job,
     enqueue_daily_pipeline_for_workspace,
     get_queue_readiness,
+    is_workspace_rolling_24_7,
     trigger_scheduled_daily_pipelines,
     validate_workflow_dag,
 )
@@ -314,6 +315,8 @@ class WorkerClaimJobView(APIView):
                     "scheduled_for": to_utc_iso(sched_obj.scheduled_for),
                     "scheduled_for_ist": format_ist(sched_obj.scheduled_for),
                 }
+        ws = job.workspace
+        rolling_24_7 = is_workspace_rolling_24_7(ws)
         return Response({
             "job": {
                 "id": str(job.id),
@@ -321,6 +324,9 @@ class WorkerClaimJobView(APIView):
                 "job_type": job.job_type,
                 "payload": payload_out,
                 "attempts": job.attempts,
+                "rolling_24_7": rolling_24_7,
+                "workspace_auto_24_7_enabled": bool(getattr(ws, "auto_24_7_enabled", False)),
+                "workspace_schedule_mode": str(getattr(ws, "schedule_mode", Workspace.ScheduleMode.ROLLING_24_7)),
                 **scheduled_meta,
             }
         })
@@ -383,7 +389,11 @@ class WorkerJobContextView(APIView):
             return Response({"detail": "Job not found."}, status=status.HTTP_404_NOT_FOUND)
         ws = job.workspace
         payload = job.payload or {}
-        language = str(payload.get("language") or (ws.preferred_languages or ["en"])[0] or "en").lower()
+        rolling_24_7 = is_workspace_rolling_24_7(ws)
+        default_lang = "ta" if rolling_24_7 else str((ws.preferred_languages or ["en"])[0] or "en")
+        language = str(payload.get("language") or default_lang or "en").lower()
+        if rolling_24_7 and not payload.get("target_draft_id"):
+            language = "ta"
 
         brand = BrandKit.objects.filter(workspace=ws).first()
         brand_data = (
@@ -706,6 +716,9 @@ class WorkerJobContextView(APIView):
                     "name": ws.name,
                     "automation_mode": ws.automation_mode,
                     "automation_paused": ws.automation_paused,
+                    "auto_24_7_enabled": bool(getattr(ws, "auto_24_7_enabled", False)),
+                    "schedule_mode": str(getattr(ws, "schedule_mode", Workspace.ScheduleMode.ROLLING_24_7)),
+                    "rolling_24_7": rolling_24_7,
                     "preferred_languages": ws.preferred_languages,
                     "daily_news_limit": ws.daily_news_limit,
                 },
@@ -868,6 +881,67 @@ class WorkerCreateDraftView(APIView):
                     "Automatic publishing blocked: one or more linked articles have unresolved photos or pending image rights."
                 )
 
+        rolling_mode = (
+            bool(getattr(ws, "auto_24_7_enabled", False))
+            and getattr(ws, "schedule_mode", Workspace.ScheduleMode.ROLLING_24_7) != Workspace.ScheduleMode.FIXED_BATCHES
+        )
+        slot_id_from_job = str(
+            request.data.get("daily_reel_slot_id")
+            or (job.payload or {}).get("daily_reel_slot_id")
+            or ""
+        ).strip()
+        slot_uuid = _parse_uuid(slot_id_from_job)
+        valid_slot = DailyReelSlot.objects.filter(id=slot_uuid, workspace=ws).first() if slot_uuid else None
+        is_slot_linked = valid_slot is not None
+        default_draft_lang = "ta" if rolling_mode else "en"
+        target_draft_uuid = _parse_uuid(
+            request.data.get("target_draft_id") or (job.payload or {}).get("target_draft_id")
+        )
+        incoming_post_type = str(
+            request.data.get("post_type")
+            or (valid_slot.post_type if valid_slot else ContentDraft.PostType.IMAGE)
+        ).strip().lower()
+        incoming_language = str(request.data.get("language") or default_draft_lang).strip().lower()[:8] or default_draft_lang
+
+        if rolling_mode and want_schedule and not auto_publish_blocked_reason:
+            if not is_slot_linked:
+                auto_publish_blocked_reason = (
+                    "Automatic non-slot scheduling is disabled while rolling 24/7 mode (auto_24_7_enabled=True) is active. "
+                    "Route automatic content exclusively through designated daily cycle slots."
+                )
+            elif incoming_post_type not in {ContentDraft.PostType.REEL, ContentDraft.PostType.IMAGE}:
+                auto_publish_blocked_reason = (
+                    f"Rolling 24/7 automatic publishing only allows REEL or IMAGE posts (got '{incoming_post_type}')."
+                )
+            elif incoming_post_type != valid_slot.post_type:
+                auto_publish_blocked_reason = (
+                    f"Draft post_type '{incoming_post_type}' does not match slot post_type '{valid_slot.post_type}'."
+                )
+            elif incoming_language != "ta":
+                auto_publish_blocked_reason = (
+                    f"Rolling 24/7 automatic cycle publishing is Tamil-only (got language='{incoming_language}')."
+                )
+            elif articles:
+                art_ids = [a.id for a in articles]
+                art_hashes = [a.content_hash for a in articles if a.content_hash]
+                dup_q = Q(draft__articles__id__in=art_ids)
+                if art_hashes:
+                    dup_q |= Q(draft__articles__content_hash__in=art_hashes)
+                pub_qs = PublishedPost.objects.filter(workspace=ws, draft__isnull=False)
+                sched_qs = ScheduledPost.objects.filter(
+                    workspace=ws,
+                    status__in=[ContentDraft.Status.SCHEDULED, ContentDraft.Status.PROCESSING],
+                )
+                if target_draft_uuid:
+                    pub_qs = pub_qs.exclude(draft_id=target_draft_uuid)
+                    sched_qs = sched_qs.exclude(draft_id=target_draft_uuid)
+                if valid_slot.scheduled_post_id:
+                    sched_qs = sched_qs.exclude(id=valid_slot.scheduled_post_id)
+                if pub_qs.filter(dup_q).exists() or sched_qs.filter(dup_q).exists():
+                    auto_publish_blocked_reason = (
+                        "Duplicate story blocked: this article is already scheduled or published in another post."
+                    )
+
         auto_eligible = (
             want_schedule
             and not ws.automation_paused
@@ -882,9 +956,6 @@ class WorkerCreateDraftView(APIView):
             else (ContentDraft.Status.SCHEDULED if auto_eligible else ContentDraft.Status.AWAITING_REVIEW)
         )
         # Attach fresh MP4 directly to the target non-published draft (explicit ID or draft holding the replaced render)
-        target_draft_uuid = _parse_uuid(
-            request.data.get("target_draft_id") or (job.payload or {}).get("target_draft_id")
-        )
         prev_media_uuid = _parse_uuid(vp_ds.get("previous_output_media_id"))
         draft = None
         if target_draft_uuid:
@@ -904,7 +975,7 @@ class WorkerCreateDraftView(APIView):
         if draft is not None:
             draft.title = str(request.data.get("title") or draft.title or "Generated News Draft")[:200]
             draft.post_type = str(request.data.get("post_type") or draft.post_type or ContentDraft.PostType.IMAGE)
-            draft.language = str(request.data.get("language") or draft.language or "en")[:8]
+            draft.language = str(request.data.get("language") or draft.language or default_draft_lang)[:8]
             if request.data.get("caption"):
                 draft.caption = str(request.data["caption"])
             if request.data.get("hashtags"):
@@ -917,7 +988,7 @@ class WorkerCreateDraftView(APIView):
                 workspace=ws,
                 title=str(request.data.get("title") or "Generated News Draft")[:200],
                 post_type=str(request.data.get("post_type") or ContentDraft.PostType.IMAGE),
-                language=str(request.data.get("language") or "en")[:8],
+                language=str(request.data.get("language") or default_draft_lang)[:8],
                 caption=str(request.data.get("caption") or ""),
                 hashtags=list(request.data.get("hashtags") or [])[:15],
                 source_attribution=str(request.data.get("source_attribution") or "")[:255],
@@ -945,14 +1016,8 @@ class WorkerCreateDraftView(APIView):
                 vp_for_links.refresh_from_db()
                 clear_video_rerender_flag(vp_for_links)
 
-        slot_id_from_job = str(
-            request.data.get("daily_reel_slot_id")
-            or (job.payload or {}).get("daily_reel_slot_id")
-            or ""
-        ).strip()
-        is_slot_linked = bool(slot_id_from_job)
         scheduled_id = None
-        if auto_eligible and not is_slot_linked:
+        if auto_eligible and not is_slot_linked and not rolling_mode:
             ig_account = InstagramAccount.objects.filter(
                 workspace=ws, status=InstagramAccount.Status.CONNECTED, can_publish=True
             ).first()
@@ -1005,7 +1070,7 @@ class WorkerCreateDraftView(APIView):
             synced_slot = sync_slot_after_render(
                 vp_for_links,
                 draft,
-                slot_id=slot_id_from_job or None,
+                slot_id=str(valid_slot.id) if valid_slot else None,
                 rendered_unauthorized_photo=rendered_unauthorized_photo,
                 dry_run=dry_run,
             )
@@ -1041,8 +1106,65 @@ class WorkerEnqueueNextView(APIView):
         raw_dry_run = request.data.get("dry_run", payload.get("dry_run", True))
         dry_run = is_dry_run_enforced(raw_dry_run if isinstance(raw_dry_run, bool) else None)
         payload["dry_run"] = dry_run
+        rolling_mode = (
+            bool(getattr(parent.workspace, "auto_24_7_enabled", False))
+            and getattr(parent.workspace, "schedule_mode", Workspace.ScheduleMode.ROLLING_24_7)
+            != Workspace.ScheduleMode.FIXED_BATCHES
+        )
+        if rolling_mode:
+            if job_type == AutomationJob.JobType.RENDER_CAROUSEL:
+                return Response(
+                    {
+                        "job_id": None,
+                        "created": False,
+                        "skipped": True,
+                        "job_type": job_type,
+                        "dry_run": dry_run,
+                        "reason": "Legacy carousel auto-generation is disabled in rolling 24/7 mode.",
+                    }
+                )
+            if job_type == AutomationJob.JobType.VERIFY_AND_RANK:
+                payload["language"] = "ta"
+                payload["rolling_24_7"] = True
+                payload["chain_legacy_media"] = False
+            elif job_type in {AutomationJob.JobType.RENDER_IMAGE, AutomationJob.JobType.RENDER_VIDEO}:
+                has_manual_target = bool(_parse_uuid(payload.get("target_draft_id")))
+                slot_uuid = _parse_uuid(payload.get("daily_reel_slot_id"))
+                has_valid_slot = bool(
+                    slot_uuid and DailyReelSlot.objects.filter(id=slot_uuid, workspace=parent.workspace).exists()
+                )
+                if not has_manual_target:
+                    if not has_valid_slot:
+                        return Response(
+                            {
+                                "job_id": None,
+                                "created": False,
+                                "skipped": True,
+                                "job_type": job_type,
+                                "dry_run": dry_run,
+                                "reason": "Legacy non-slot media auto-generation is disabled in rolling 24/7 mode.",
+                            }
+                        )
+                    req_lang = str(payload.get("language") or "ta").strip().lower()
+                    if req_lang != "ta":
+                        return Response(
+                            {
+                                "job_id": None,
+                                "created": False,
+                                "skipped": True,
+                                "job_type": job_type,
+                                "dry_run": dry_run,
+                                "reason": f"Rolling 24/7 automatic media generation is Tamil-only (got language='{req_lang}').",
+                            }
+                        )
+                    payload["language"] = "ta"
+                payload["rolling_24_7"] = True
+                payload["chain_carousel"] = False
+                payload["chain_video"] = False
         if job_type == AutomationJob.JobType.PUBLISH_POST and dry_run:
             payload["live_publish_authorized"] = False
+            payload["explicit_dry_run"] = True
+            payload["deferred_until_due"] = False
         idem_key = hashlib.sha256(f"chain:{parent.id}:{job_type}".encode("utf-8")).hexdigest()[:64]
         nxt, created = AutomationJob.objects.get_or_create(
             idempotency_key=idem_key,
@@ -1195,6 +1317,7 @@ class WorkerExecuteJobView(APIView):
                     "expired_token",
                     "not_due",
                     "media_validation",
+                    "rolling_legacy_blocked",
                 }
                 http_status = status.HTTP_409_CONFLICT if exc.error_class in conflict_classes else status.HTTP_502_BAD_GATEWAY
                 return Response(
@@ -1275,7 +1398,15 @@ class WorkerCompleteJobView(APIView):
             no_retry = bool(result_dict.get("no_retry")) or (
                 job.job_type == AutomationJob.JobType.PUBLISH_POST
                 and result_dict.get("error_class")
-                in {"reconciliation_required", "auth_gate", "expired_token", "container_error", "dry_run", "target_mismatch"}
+                in {
+                    "reconciliation_required",
+                    "auth_gate",
+                    "expired_token",
+                    "container_error",
+                    "dry_run",
+                    "target_mismatch",
+                    "rolling_legacy_blocked",
+                }
             )
             job.status = (
                 AutomationJob.Status.FAILED
@@ -1338,7 +1469,10 @@ class WorkerPrepareDailyReelsView(APIView):
         total_prepared = 0
         summaries = []
         for ws in ws_qs:
-            if getattr(ws, "schedule_mode", Workspace.ScheduleMode.ROLLING_24_7) == Workspace.ScheduleMode.ROLLING_24_7 and batch not in {DailyReelSlot.Batch.MORNING, DailyReelSlot.Batch.EVENING}:
+            if is_workspace_rolling_24_7(ws) or (
+                getattr(ws, "schedule_mode", Workspace.ScheduleMode.ROLLING_24_7) == Workspace.ScheduleMode.ROLLING_24_7
+                and bool(getattr(ws, "auto_24_7_enabled", False))
+            ):
                 res = prepare_cycle_content(ws, cycle_index=cycle_idx, dry_run=requested_dry_run)
             else:
                 res = prepare_daily_batch_reels(ws, batch=batch, dry_run=requested_dry_run)

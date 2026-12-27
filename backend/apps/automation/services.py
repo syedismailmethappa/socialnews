@@ -321,7 +321,11 @@ def enqueue_daily_pipeline_for_workspace(
     if not timezone.is_aware(run_now):
         run_now = timezone.make_aware(run_now, dt_timezone.utc)
 
-    lang = str(language or (workspace.preferred_languages or ["en"])[0] or "en").strip().lower()[:8] or "en"
+    rolling_24_7 = is_workspace_rolling_24_7(workspace)
+    if rolling_24_7:
+        lang = "ta"
+    else:
+        lang = str(language or (workspace.preferred_languages or ["en"])[0] or "en").strip().lower()[:8] or "en"
     is_scheduled = trigger_source == "schedule"
 
     # Never allow request/job payloads to override backend dry-run restrictions.
@@ -344,6 +348,8 @@ def enqueue_daily_pipeline_for_workspace(
 
     payload: dict[str, Any] = {
         "chain_pipeline": True,
+        "rolling_24_7": rolling_24_7,
+        "chain_legacy_media": not rolling_24_7,
         "dry_run": effective_dry_run,
         "language": lang,
         "limit": effective_limit,
@@ -603,6 +609,7 @@ def get_queue_readiness(
     pub_counts = pub_report.get("counts") or {}
     pub_items = pub_report.get("items") or []
     due_live_ready = sum(1 for item in pub_items if item.get("due") and item.get("eligible_for_live"))
+    jobs_needing_live_promotion = sum(1 for item in pub_items if item.get("needs_live_promotion"))
     due_content_ready = int(pub_counts.get("content_ready") or 0)
     pub_jobs = _count_job_readiness(
         [AutomationJob.JobType.PUBLISH_POST],
@@ -788,6 +795,7 @@ def get_queue_readiness(
             "due_total": int(pub_counts.get("due") or 0),
             "due_content_ready": due_content_ready,
             "due_live_ready": due_live_ready,
+            "jobs_needing_live_promotion": jobs_needing_live_promotion,
             "blocked": int(pub_counts.get("blocked") or 0),
             "future": int(pub_counts.get("future") or 0),
             "queued_ready": pub_jobs["queued_ready"],

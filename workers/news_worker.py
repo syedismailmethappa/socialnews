@@ -79,6 +79,14 @@ def main() -> None:
             chained_jobs: list[str] = []
 
             if succeeded and payload.get("chain_pipeline"):
+                is_rolling_24_7 = bool(
+                    job.get("rolling_24_7")
+                    or payload.get("rolling_24_7")
+                    or (
+                        job.get("workspace_auto_24_7_enabled")
+                        and job.get("workspace_schedule_mode") != "fixed_batches"
+                    )
+                )
                 if job["job_type"] == "collect_news":
                     nxt = client.enqueue_downstream_job(
                         job_id,
@@ -86,7 +94,8 @@ def main() -> None:
                         {
                             "dry_run": dry_run,
                             "chain_pipeline": True,
-                            "language": payload.get("language", "en"),
+                            "rolling_24_7": is_rolling_24_7,
+                            "language": "ta" if is_rolling_24_7 else payload.get("language", "en"),
                             "limit": payload.get("limit"),
                             "schedule": schedule,
                         },
@@ -110,21 +119,26 @@ def main() -> None:
                                 chained_jobs.append(f"daily_reels:{prep_res.get('total_prepared')}")
                         except Exception as prep_exc:
                             print(f"Daily Reel batch prep skipped: {sanitize_error(prep_exc, client.token)}")
-                        nxt = client.enqueue_downstream_job(
-                            job_id,
-                            "render_image",
-                            {
-                                "dry_run": dry_run,
-                                "chain_carousel": True,
-                                "chain_video": True,
-                                "language": payload.get("language", "en"),
-                                "limit": payload.get("limit"),
-                                "schedule": schedule,
-                            },
-                            dry_run=dry_run,
-                        )
-                        if nxt.get("job_id"):
-                            chained_jobs.append(nxt["job_id"])
+                        # Rolling 24/7 workspaces route exclusively through the 3 designated Tamil cycle slots
+                        # (1 Reel + 2 Images). Never enqueue legacy bulk image, carousel, or English video chains.
+                        if not is_rolling_24_7 and payload.get("chain_legacy_media", True):
+                            nxt = client.enqueue_downstream_job(
+                                job_id,
+                                "render_image",
+                                {
+                                    "dry_run": dry_run,
+                                    "chain_carousel": True,
+                                    "chain_video": True,
+                                    "language": payload.get("language", "en"),
+                                    "limit": payload.get("limit"),
+                                    "schedule": schedule,
+                                },
+                                dry_run=dry_run,
+                            )
+                            if nxt.get("job_id"):
+                                chained_jobs.append(nxt["job_id"])
+                        else:
+                            print("Rolling 24/7 mode active: skipping legacy bulk image/carousel/video chain.")
 
             result = dict(outcome.get("result") or {})
             result["dry_run"] = dry_run

@@ -1028,13 +1028,51 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
     existing_scenes = context.get("scenes") or []
     articles = context.get("articles") or []
 
+    is_rolling_24_7 = bool(
+        workspace.get("rolling_24_7")
+        or (
+            workspace.get("auto_24_7_enabled")
+            and workspace.get("schedule_mode") != "fixed_batches"
+        )
+    )
     language = str(
         video_project.get("language")
         or payload.get("language")
         or voice_cfg.get("language")
-        or (workspace.get("preferred_languages") or ["en"])[0]
-        or "en"
+        or ("ta" if is_rolling_24_7 else (workspace.get("preferred_languages") or ["en"])[0])
+        or ("ta" if is_rolling_24_7 else "en")
     ).lower()
+    if is_rolling_24_7:
+        has_slot = bool(str(payload.get("daily_reel_slot_id") or "").strip())
+        has_manual_target = bool(str(payload.get("target_draft_id") or "").strip())
+        if not has_slot and not has_manual_target:
+            skip_reason = "Legacy non-slot automatic video rendering is disabled for rolling 24/7 workspaces."
+            client.heartbeat(job_id, progress_percent=100, status_label="skipped_rolling_legacy")
+            client.complete(
+                job_id,
+                succeeded=True,
+                result={
+                    "job_type": "render_video",
+                    "dry_run": dry_run,
+                    "skipped": True,
+                    "reason": skip_reason,
+                },
+            )
+            return
+        if has_slot and not has_manual_target and language != "ta":
+            skip_reason = f"Non-Tamil automatic Reel rendering ('{language}') is disabled for rolling 24/7 workspaces."
+            client.heartbeat(job_id, progress_percent=100, status_label="skipped_rolling_legacy")
+            client.complete(
+                job_id,
+                succeeded=True,
+                result={
+                    "job_type": "render_video",
+                    "dry_run": dry_run,
+                    "skipped": True,
+                    "reason": skip_reason,
+                },
+            )
+            return
 
     broadcast_tpl = context.get("broadcast_template") or video_project.get("broadcast_template") or {}
     design = resolve_effective_design(

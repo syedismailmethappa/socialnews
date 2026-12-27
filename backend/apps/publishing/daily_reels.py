@@ -54,7 +54,7 @@ from apps.media.models import MediaAsset
 from apps.news.models import DailyNewsSelection, NewsArticle, NewsSummary
 from apps.news.rights import check_article_rights_for_publishing, get_article_effective_rights_status
 from apps.news.wikimedia import discover_and_apply_licensed_image
-from apps.publishing.models import ContentDraft, DailyReelSlot, ScheduledPost
+from apps.publishing.models import ContentDraft, DailyReelSlot, PublishedPost, ScheduledPost
 from apps.publishing.scheduler import (
     IST_TZ,
     ensure_publish_job_for_scheduled_post,
@@ -424,6 +424,7 @@ def select_batch_articles(
     batch_cap = max(1, min(int(limit or 5), 10))
 
     recent_cutoff_date = target_date - timedelta(days=max(1, lookback_days))
+    recent_cutoff_utc, _ = ist_day_bounds_utc(recent_cutoff_date)
     used_article_ids = set(
         DailyReelSlot.objects.filter(
             workspace=workspace,
@@ -432,6 +433,21 @@ def select_batch_articles(
         )
         .exclude(status=DailyReelSlot.Status.SKIPPED)
         .values_list("article_id", flat=True)
+    )
+    # Also exclude stories already scheduled or published by legacy/manual pipelines.
+    used_article_ids.update(
+        ScheduledPost.objects.filter(
+            workspace=workspace,
+            status__in=[ContentDraft.Status.SCHEDULED, ContentDraft.Status.PROCESSING],
+            draft__articles__isnull=False,
+        ).values_list("draft__articles__id", flat=True)
+    )
+    used_article_ids.update(
+        PublishedPost.objects.filter(
+            workspace=workspace,
+            published_at__gte=recent_cutoff_utc,
+            draft__articles__isnull=False,
+        ).values_list("draft__articles__id", flat=True)
     )
     used_hashes: set[str] = set()
     used_urls: set[str] = set()
@@ -898,7 +914,14 @@ def prepare_daily_batch_reels(
     - In `fixed_batches` mode, preserves the legacy morning/evening 5-Reel batch preparation.
     """
     mode = getattr(workspace, "schedule_mode", Workspace.ScheduleMode.ROLLING_24_7)
-    if mode == Workspace.ScheduleMode.ROLLING_24_7 and batch not in {DailyReelSlot.Batch.MORNING, DailyReelSlot.Batch.EVENING}:
+    is_rolling_ws = (
+        bool(getattr(workspace, "auto_24_7_enabled", False))
+        and mode != Workspace.ScheduleMode.FIXED_BATCHES
+    )
+    if is_rolling_ws or (
+        mode == Workspace.ScheduleMode.ROLLING_24_7
+        and batch not in {DailyReelSlot.Batch.MORNING, DailyReelSlot.Batch.EVENING}
+    ):
         return prepare_cycle_content(workspace, slot_date_ist=slot_date_ist, dry_run=dry_run, now=now)
 
     check_now = now or timezone.now()
@@ -1142,7 +1165,12 @@ def sync_slot_after_render(
         )
         slot.skip_or_error_reason = ""
         slot.save(update_fields=["draft", "scheduled_post", "status", "skip_or_error_reason", "updated_at"])
-        ensure_publish_job_for_scheduled_post(scheduled, now=check_now, sync_existing=True)
+        ensure_publish_job_for_scheduled_post(
+            scheduled,
+            now=check_now,
+            sync_existing=True,
+            explicit_dry_run=False,
+        )
     return slot
 
 
@@ -1186,6 +1214,7 @@ def execute_due_scheduled_publishes(
         "max_auto_images_daily": get_max_auto_images_daily(),
         "max_auto_posts_daily": get_max_auto_posts_daily(),
         "containers_prepared": 0,
+        "jobs_promoted": 0,
         "published_count": 0,
         "skipped_count": 0,
         "skipped_stale_cycles": 0,
@@ -1290,6 +1319,14 @@ def execute_due_scheduled_publishes(
                 sched.status = ContentDraft.Status.CANCELLED
                 sched.last_error = sl.skip_or_error_reason
                 sched.save(update_fields=["status", "last_error", "updated_at"])
+                AutomationJob.objects.filter(
+                    idempotency_key=f"pub:{sched.id}",
+                    status=AutomationJob.Status.QUEUED,
+                ).update(
+                    status=AutomationJob.Status.CANCELLED,
+                    last_error=sl.skip_or_error_reason[:1000],
+                    updated_at=check_now,
+                )
                 report["skipped_count"] += 1
                 report["skipped_stale_cycles"] += 1
                 report["results"].append(
@@ -1304,6 +1341,51 @@ def execute_due_scheduled_publishes(
         eligible_to_publish.append(sched)
 
     for sched in eligible_to_publish[:run_limit]:
+        pub_job = AutomationJob.objects.filter(idempotency_key=f"pub:{sched.id}").first()
+        if pub_job and pub_job.status == AutomationJob.Status.QUEUED:
+            job_payload = dict(pub_job.payload or {})
+            if job_payload.get("explicit_dry_run") is True:
+                report["skipped_count"] += 1
+                report["results"].append(
+                    {
+                        "scheduled_post_id": str(sched.id),
+                        "job_id": str(pub_job.id),
+                        "action": "skipped_explicit_dry_run",
+                        "error_class": "dry_run",
+                        "reason": "Explicitly requested dry-run job; automatic live execution skipped.",
+                        "retryable": False,
+                    }
+                )
+                continue
+            if job_payload.get("dry_run", True) is not False or job_payload.get("live_publish_authorized") is not True:
+                promoted_job, _, promo_blockers = ensure_publish_job_for_scheduled_post(
+                    sched,
+                    now=check_now,
+                    sync_existing=True,
+                )
+                pub_job = promoted_job or pub_job
+                promoted_payload = dict(pub_job.payload or {}) if pub_job else {}
+                if (
+                    promoted_payload.get("dry_run") is False
+                    and promoted_payload.get("live_publish_authorized") is True
+                ):
+                    report["jobs_promoted"] += 1
+                else:
+                    reason = "; ".join(promo_blockers) or "Job is not eligible for live promotion."
+                    report["skipped_count"] += 1
+                    report["results"].append(
+                        {
+                            "scheduled_post_id": str(sched.id),
+                            "job_id": str(pub_job.id) if pub_job else None,
+                            "action": "skipped_not_live_eligible",
+                            "error_class": "auth_gate",
+                            "reason": reason,
+                            "retryable": False,
+                        }
+                    )
+                    continue
+
+        reused_container_id = sched.ig_container_id or ""
         try:
             published = execute_scheduled_publish(
                 sched,
@@ -1315,21 +1397,30 @@ def execute_due_scheduled_publishes(
                 enforce_daily_reel_cap=True,
                 now=check_now,
             )
-            sched.refresh_from_db(fields=["actual_published_at", "publish_delay_seconds"])
+            sched.refresh_from_db(fields=["actual_published_at", "publish_delay_seconds", "ig_container_id"])
+            res_payload = {
+                "scheduled_post_id": str(sched.id),
+                "action": "published",
+                "ig_media_id": published.ig_media_id,
+                "ig_container_id": published.ig_container_id or sched.ig_container_id or "",
+                "reused_container": bool(reused_container_id and reused_container_id == (published.ig_container_id or sched.ig_container_id)),
+                "permalink": published.permalink,
+                "scheduled_for": to_utc_iso(sched.scheduled_for),
+                "actual_published_at": to_utc_iso(sched.actual_published_at or published.published_at),
+                "publish_delay_seconds": sched.publish_delay_seconds,
+                "reconciled": published.reconciled_at is not None,
+                "retryable": False,
+            }
+            if pub_job and pub_job.status in {AutomationJob.Status.QUEUED, AutomationJob.Status.LEASED}:
+                pub_job.status = AutomationJob.Status.COMPLETED
+                pub_job.worker_id = worker_id
+                pub_job.attempts = max(int(pub_job.attempts or 0), 1)
+                pub_job.last_error = ""
+                pub_job.result = res_payload
+                pub_job.save(update_fields=["status", "worker_id", "attempts", "last_error", "result", "updated_at"])
+                res_payload["job_id"] = str(pub_job.id)
             report["published_count"] += 1
-            report["results"].append(
-                {
-                    "scheduled_post_id": str(sched.id),
-                    "action": "published",
-                    "ig_media_id": published.ig_media_id,
-                    "permalink": published.permalink,
-                    "scheduled_for": to_utc_iso(sched.scheduled_for),
-                    "actual_published_at": to_utc_iso(sched.actual_published_at or published.published_at),
-                    "publish_delay_seconds": sched.publish_delay_seconds,
-                    "reconciled": published.reconciled_at is not None,
-                    "retryable": False,
-                }
-            )
+            report["results"].append(res_payload)
         except InstagramAPIError as exc:
             err_cls = exc.error_class or "publish_error"
             clean_err = sanitize_meta_error(exc)
@@ -1346,6 +1437,7 @@ def execute_due_scheduled_publishes(
                 "already_published",
                 "dry_run",
                 "auth_gate",
+                "rolling_legacy_blocked",
             }:
                 report["skipped_count"] += 1
                 action = f"skipped_{err_cls}"
