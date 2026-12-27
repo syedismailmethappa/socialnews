@@ -53,11 +53,16 @@ from apps.workspaces.models import Workspace, WorkspaceMember
 WORKER_TOKEN = "test-worker-token-live-promo-secret"
 
 
-def _make_response(status_code: int, payload: dict | None = None) -> requests.Response:
+def _make_response(
+    status_code: int,
+    payload: dict | None = None,
+    *,
+    content_type: str = "application/json",
+) -> requests.Response:
     resp = requests.Response()
     resp.status_code = status_code
-    resp.headers["Content-Type"] = "application/json"
-    resp._content = json.dumps(payload or {}).encode("utf-8")
+    resp.headers["Content-Type"] = content_type
+    resp._content = json.dumps(payload or {}).encode("utf-8") if content_type == "application/json" else b""
     return resp
 
 
@@ -221,6 +226,7 @@ def _make_media_draft_for_slot(
     language: str = "ta",
     post_type: str | None = None,
     approved_by: User | None = None,
+    status: str = ContentDraft.Status.DRAFT,
 ) -> ContentDraft:
     effective_type = post_type or slot.post_type
     is_reel = effective_type == ContentDraft.PostType.REEL
@@ -245,7 +251,7 @@ def _make_media_draft_for_slot(
         caption="சரிபார்க்கப்பட்ட தமிழ் செய்தி #IsmaNEWS",
         hashtags=["#IsmaNEWS", "#TamilNews"],
         source_attribution="Verified Wire",
-        status=ContentDraft.Status.DRAFT,
+        status=status,
         approved_by=approved_by,
         approved_at=timezone_now_fallback(slot.scheduled_for) if approved_by else None,
     )
@@ -373,11 +379,14 @@ def test_e2e_rolling_collection_render_container_due_live_promotion_publishes_on
 
     container_now = sched.scheduled_for - timedelta(minutes=10)
     with patch("apps.instagram.client.validate_external_url", side_effect=lambda u, allow_http=False: u), \
-         patch("apps.instagram.client.requests.head", return_value=_make_response(200)), \
+         patch("apps.instagram.client.requests.head", return_value=_make_response(200, content_type="video/mp4")), \
          patch("apps.instagram.client.requests.request", side_effect=_fake_graph_request):
         prep_container_res = execute_due_scheduled_publishes(now=container_now, prepare_containers=True)
 
-    assert prep_container_res["containers_prepared"] == 1
+    assert prep_container_res["containers_prepared"] == 1, (
+        f"Expected 1 prepared container, got {prep_container_res['containers_prepared']}; "
+        f"results={prep_container_res.get('results')} reason={prep_container_res.get('reason')}"
+    )
     assert prep_container_res["published_count"] == 0
     sched.refresh_from_db()
     reel_slot.refresh_from_db()
@@ -390,8 +399,10 @@ def test_e2e_rolling_collection_render_container_due_live_promotion_publishes_on
     due_now = sched.scheduled_for + timedelta(seconds=30)
     with patch("apps.instagram.client.validate_external_url", side_effect=lambda u, allow_http=False: u):
         readiness = get_queue_readiness(now=due_now)
-    assert readiness["publishing"]["due_live_ready"] == 1
-    assert readiness["publishing"]["jobs_needing_live_promotion"] == 1
+    assert readiness["publishing"]["due_live_ready"] == 1, f"Unexpected readiness={readiness.get('publishing')}"
+    assert readiness["publishing"]["jobs_needing_live_promotion"] == 1, (
+        f"Unexpected readiness={readiness.get('publishing')}"
+    )
     pub_job.refresh_from_db()
     assert pub_job.payload["dry_run"] is True
     assert pub_job.status == AutomationJob.Status.QUEUED
@@ -399,7 +410,7 @@ def test_e2e_rolling_collection_render_container_due_live_promotion_publishes_on
     # 6. Execute due publish: promotes SAME pub:<sched.id> job, REUSES container_e2e_1, publishes ONCE.
     graph_calls.clear()
     with patch("apps.instagram.client.validate_external_url", side_effect=lambda u, allow_http=False: u), \
-         patch("apps.instagram.client.requests.head", return_value=_make_response(200)), \
+         patch("apps.instagram.client.requests.head", return_value=_make_response(200, content_type="video/mp4")), \
          patch("apps.instagram.client.requests.request", side_effect=_fake_graph_request):
         live_res = execute_due_scheduled_publishes(now=due_now, prepare_containers=False)
         # Re-run to verify idempotency (zero duplicate publishes or jobs)
@@ -458,7 +469,12 @@ def test_explicit_dry_run_preserved_prefix_slot_recovers_and_english_legacy_bloc
     # Case A: Pre-fix stuck automated DailyReelSlot job (no deferred_until_due / no explicit_dry_run)
     img_slot_1.article = art1
     img_slot_1.save(update_fields=["article", "updated_at"])
-    draft1 = _make_media_draft_for_slot(ws, img_slot_1, language="ta")
+    draft1 = _make_media_draft_for_slot(
+        ws,
+        img_slot_1,
+        language="ta",
+        status=ContentDraft.Status.SCHEDULED,
+    )
     sched1 = ScheduledPost.objects.create(
         workspace=ws,
         draft=draft1,
@@ -488,7 +504,12 @@ def test_explicit_dry_run_preserved_prefix_slot_recovers_and_english_legacy_bloc
     # Case B: Explicitly requested dry-run job MUST NOT promote or publish live.
     img_slot_2.article = art2
     img_slot_2.save(update_fields=["article", "updated_at"])
-    draft2 = _make_media_draft_for_slot(ws, img_slot_2, language="ta")
+    draft2 = _make_media_draft_for_slot(
+        ws,
+        img_slot_2,
+        language="ta",
+        status=ContentDraft.Status.SCHEDULED,
+    )
     sched2 = ScheduledPost.objects.create(
         workspace=ws,
         draft=draft2,
@@ -585,11 +606,15 @@ def test_explicit_dry_run_preserved_prefix_slot_recovers_and_english_legacy_bloc
     with patch("apps.instagram.client.validate_external_url", side_effect=lambda u, allow_http=False: u):
         q_report = inspect_publish_queue(now=due_now)
         by_id = {item["scheduled_post_id"]: item for item in q_report["items"]}
-        assert by_id[str(sched1.id)]["needs_live_promotion"] is True
-        assert by_id[str(sched2.id)]["needs_live_promotion"] is False
-        assert by_id[str(sched2.id)]["explicit_dry_run"] is True
-        assert by_id[str(ambig_sched.id)]["needs_live_promotion"] is False
-        assert by_id[str(en_sched.id)]["eligible_for_live"] is False
+        item1 = by_id[str(sched1.id)]
+        item2 = by_id[str(sched2.id)]
+        item_ambig = by_id[str(ambig_sched.id)]
+        item_en = by_id[str(en_sched.id)]
+        assert item1["needs_live_promotion"] is True, f"sched1 unexpected queue item={item1}"
+        assert item2["needs_live_promotion"] is False, f"sched2 unexpected queue item={item2}"
+        assert item2["explicit_dry_run"] is True, f"sched2 unexpected queue item={item2}"
+        assert item_ambig["needs_live_promotion"] is False, f"ambig_sched unexpected queue item={item_ambig}"
+        assert item_en["eligible_for_live"] is False, f"en_sched unexpected queue item={item_en}"
 
         stats = sync_due_scheduled_publish_jobs(now=due_now)
 
@@ -635,7 +660,7 @@ def test_explicit_dry_run_preserved_prefix_slot_recovers_and_english_legacy_bloc
             post_type=ContentDraft.PostType.IMAGE,
             ig_media_id=f"ig_q_{uuid.uuid4().hex[:12]}",
             permalink=f"https://instagram.com/p/{uuid.uuid4().hex[:8]}/",
-            published_at=due_now - timedelta(minutes=10 + i),
+            published_at=due_now - timedelta(seconds=10 + i),
         )
 
     prefix_job.payload = {

@@ -1258,6 +1258,16 @@ def execute_due_scheduled_publishes(
                             "container_status": prep_res.get("container_status", ""),
                         }
                     )
+                else:
+                    report["results"].append(
+                        {
+                            "scheduled_post_id": str(sched.id),
+                            "action": "container_prep_skipped",
+                            "reason": sanitize_meta_error(
+                                prep_res.get("reason") or "Container pre-creation skipped."
+                            ),
+                        }
+                    )
             except Exception as exc:
                 report["results"].append(
                     {

@@ -885,13 +885,26 @@ class WorkerCreateDraftView(APIView):
             bool(getattr(ws, "auto_24_7_enabled", False))
             and getattr(ws, "schedule_mode", Workspace.ScheduleMode.ROLLING_24_7) != Workspace.ScheduleMode.FIXED_BATCHES
         )
-        slot_id_from_job = str(
-            request.data.get("daily_reel_slot_id")
-            or (job.payload or {}).get("daily_reel_slot_id")
-            or ""
-        ).strip()
-        slot_uuid = _parse_uuid(slot_id_from_job)
-        valid_slot = DailyReelSlot.objects.filter(id=slot_uuid, workspace=ws).first() if slot_uuid else None
+        has_explicit_slot_key = "daily_reel_slot_id" in request.data
+        raw_req_slot_id = str(request.data.get("daily_reel_slot_id") or "").strip() if has_explicit_slot_key else ""
+        raw_job_slot_id = str((job.payload or {}).get("daily_reel_slot_id") or "").strip()
+
+        valid_slot = None
+        if has_explicit_slot_key:
+            slot_uuid = _parse_uuid(raw_req_slot_id)
+            valid_slot = DailyReelSlot.objects.filter(id=slot_uuid, workspace=ws).first() if slot_uuid else None
+        elif raw_job_slot_id:
+            slot_uuid = _parse_uuid(raw_job_slot_id)
+            if slot_uuid:
+                candidate_slot = DailyReelSlot.objects.filter(id=slot_uuid, workspace=ws).first()
+                if candidate_slot is not None:
+                    # In rolling 24/7 mode, never let an unlinked request inherit a slot from
+                    # job.payload (which would bypass the non-slot safeguard and overwrite the slot).
+                    # Allow fallback only for legacy video worker calls linked to the slot's VideoProject.
+                    if not rolling_mode or (
+                        vp_for_links is not None and candidate_slot.video_project_id == vp_for_links.id
+                    ):
+                        valid_slot = candidate_slot
         is_slot_linked = valid_slot is not None
         default_draft_lang = "ta" if rolling_mode else "en"
         target_draft_uuid = _parse_uuid(
@@ -903,21 +916,32 @@ class WorkerCreateDraftView(APIView):
         ).strip().lower()
         incoming_language = str(request.data.get("language") or default_draft_lang).strip().lower()[:8] or default_draft_lang
 
+        rolling_validation_blocked = False
         if rolling_mode and want_schedule and not auto_publish_blocked_reason:
             if not is_slot_linked:
-                auto_publish_blocked_reason = (
-                    "Automatic non-slot scheduling is disabled while rolling 24/7 mode (auto_24_7_enabled=True) is active. "
-                    "Route automatic content exclusively through designated daily cycle slots."
-                )
+                rolling_validation_blocked = True
+                if has_explicit_slot_key and raw_req_slot_id:
+                    auto_publish_blocked_reason = (
+                        f"Automatic scheduling blocked: daily_reel_slot_id '{raw_req_slot_id}' does not match "
+                        "an existing cycle slot in this workspace."
+                    )
+                else:
+                    auto_publish_blocked_reason = (
+                        "Automatic non-slot scheduling is disabled while rolling 24/7 mode (auto_24_7_enabled=True) is active. "
+                        "Route automatic content exclusively through designated daily cycle slots."
+                    )
             elif incoming_post_type not in {ContentDraft.PostType.REEL, ContentDraft.PostType.IMAGE}:
+                rolling_validation_blocked = True
                 auto_publish_blocked_reason = (
                     f"Rolling 24/7 automatic publishing only allows REEL or IMAGE posts (got '{incoming_post_type}')."
                 )
             elif incoming_post_type != valid_slot.post_type:
+                rolling_validation_blocked = True
                 auto_publish_blocked_reason = (
                     f"Draft post_type '{incoming_post_type}' does not match slot post_type '{valid_slot.post_type}'."
                 )
             elif incoming_language != "ta":
+                rolling_validation_blocked = True
                 auto_publish_blocked_reason = (
                     f"Rolling 24/7 automatic cycle publishing is Tamil-only (got language='{incoming_language}')."
                 )
@@ -938,6 +962,7 @@ class WorkerCreateDraftView(APIView):
                 if valid_slot.scheduled_post_id:
                     sched_qs = sched_qs.exclude(id=valid_slot.scheduled_post_id)
                 if pub_qs.filter(dup_q).exists() or sched_qs.filter(dup_q).exists():
+                    rolling_validation_blocked = True
                     auto_publish_blocked_reason = (
                         "Duplicate story blocked: this article is already scheduled or published in another post."
                     )
@@ -1064,7 +1089,7 @@ class WorkerCreateDraftView(APIView):
                 draft.status = ContentDraft.Status.AWAITING_REVIEW
                 draft.save(update_fields=["status", "updated_at"])
 
-        if vp_for_links or is_slot_linked:
+        if (vp_for_links or is_slot_linked) and not rolling_validation_blocked:
             from apps.publishing.daily_reels import sync_slot_after_render
 
             synced_slot = sync_slot_after_render(

@@ -1567,25 +1567,26 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             + f"\n\nNarrated in {language.upper()} · {design['closing_cta_text']} — {brand_name}"
         )
         default_tags = [t if str(t).startswith("#") else f"#{t}" for t in (brand.get("default_hashtags") or [])][:15]
-        draft_res = client.create_draft_and_schedule(
-            job_id,
-            {
-                "title": video_project.get("title") or f"Daily News Recap Reel — {date_label}",
-                "post_type": "reel",
-                "language": language,
-                "caption": reel_caption,
-                "hashtags": default_tags,
-                "source_attribution": sources_summary[:250],
-                "article_ids": [a["id"] for a in articles if a.get("id")],
-                "media_asset_ids": [media_rec["id"]],
-                "dry_run": dry_run,
-                "schedule": bool(payload.get("schedule", False)) and not dry_run,
-                "target_draft_id": str(payload.get("target_draft_id") or "") or None,
-                "subtitles_srt": srt_text,
-                "actual_duration_seconds": ffprobe_report["duration"],
-                "ffprobe_report": ffprobe_report,
-            },
-        )
+        draft_payload: dict[str, Any] = {
+            "title": video_project.get("title") or f"Daily News Recap Reel — {date_label}",
+            "post_type": "reel",
+            "language": language,
+            "caption": reel_caption,
+            "hashtags": default_tags,
+            "source_attribution": sources_summary[:250],
+            "article_ids": [a["id"] for a in articles if a.get("id")],
+            "media_asset_ids": [media_rec["id"]],
+            "dry_run": dry_run,
+            "schedule": bool(payload.get("schedule", False)) and not dry_run,
+            "target_draft_id": str(payload.get("target_draft_id") or "") or None,
+            "subtitles_srt": srt_text,
+            "actual_duration_seconds": ffprobe_report["duration"],
+            "ffprobe_report": ffprobe_report,
+        }
+        slot_id_val = str(payload.get("daily_reel_slot_id") or "").strip()
+        if slot_id_val:
+            draft_payload["daily_reel_slot_id"] = slot_id_val
+        draft_res = client.create_draft_and_schedule(job_id, draft_payload)
 
     client.heartbeat(job_id, progress_percent=100, status_label="completed")
     client.complete(

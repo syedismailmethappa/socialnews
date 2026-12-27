@@ -568,6 +568,8 @@ def test_worker_endpoints_block_legacy_carousel_nonslot_english_and_duplicate_st
 
     bad_payloads = [
         {"title": "Legacy Non-Slot", "post_type": "image", "language": "ta", "schedule": True, "dry_run": False, "media_asset_ids": [str(asset.id)]},
+        {"title": "Legacy Empty Slot", "post_type": "image", "language": "ta", "daily_reel_slot_id": "", "schedule": True, "dry_run": False, "media_asset_ids": [str(asset.id)]},
+        {"title": "Legacy Unknown Slot", "post_type": "image", "language": "ta", "daily_reel_slot_id": str(uuid.uuid4()), "schedule": True, "dry_run": False, "media_asset_ids": [str(asset.id)]},
         {"title": "Slot Carousel", "post_type": "carousel", "language": "ta", "daily_reel_slot_id": str(img_slot.id), "schedule": True, "dry_run": False, "media_asset_ids": [str(asset.id)]},
         {"title": "Slot English", "post_type": "image", "language": "en", "daily_reel_slot_id": str(img_slot.id), "schedule": True, "dry_run": False, "media_asset_ids": [str(asset.id)]},
         {"title": "Slot Dup Story", "post_type": "image", "language": "ta", "daily_reel_slot_id": str(img_slot.id), "article_ids": [str(art_shared.id)], "schedule": True, "dry_run": False, "media_asset_ids": [str(asset.id)]},
@@ -579,10 +581,13 @@ def test_worker_endpoints_block_legacy_carousel_nonslot_english_and_duplicate_st
             format="json",
             **auth,
         )
-        assert resp.status_code == 201
-        assert resp.data["scheduled_post_id"] is None
-        assert resp.data["status"] == ContentDraft.Status.AWAITING_REVIEW
-        assert resp.data["auto_publish_blocked_reason"]
+        assert resp.status_code == 201, f"{body['title']}: status={resp.status_code} data={resp.data}"
+        assert resp.data["scheduled_post_id"] is None, f"{body['title']}: data={resp.data}"
+        assert resp.data["status"] == ContentDraft.Status.AWAITING_REVIEW, f"{body['title']}: data={resp.data}"
+        assert resp.data["auto_publish_blocked_reason"], f"{body['title']}: empty blocker reason, data={resp.data}"
+    img_slot.refresh_from_db()
+    assert img_slot.scheduled_post_id is None
+    assert img_slot.draft_id is None
 
     # Confirm WorkerJobContextView defaults to Tamil and includes rolling_24_7 flag.
     ctx_resp = api.get(f"/api/v1/automation/internal/jobs/{parent.id}/context/", **auth)
