@@ -22,7 +22,8 @@ from __future__ import annotations
 import hashlib
 import uuid
 from datetime import date, datetime, timedelta, timezone as dt_timezone
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+from urllib.parse import urlsplit
 
 import pytest
 from django.test import override_settings
@@ -31,7 +32,12 @@ from rest_framework.test import APIClient
 
 from apps.accounts.models import User
 from apps.automation.models import AutomationJob
-from apps.instagram.client import InstagramAPIError, execute_scheduled_publish
+from apps.instagram.client import (
+    InstagramAPIError,
+    InstagramGraphClient,
+    count_published_reels_today_ist,
+    execute_scheduled_publish,
+)
 from apps.instagram.models import InstagramAccount
 from apps.media.models import MediaAsset
 from apps.news.models import NewsArticle
@@ -56,6 +62,8 @@ WORKER_TOKEN = "test-worker-token-daily-10-reels-secret"
 
 def _make_workspace_and_users(
     *,
+    schedule_mode: str = Workspace.ScheduleMode.FIXED_BATCHES,
+    auto_24_7_enabled: bool = False,
     automation_mode: str = Workspace.AutomationMode.AUTOMATIC,
     automation_paused: bool = False,
     auto_approve_verified_content: bool = False,
@@ -69,9 +77,14 @@ def _make_workspace_and_users(
         email=f"reel-editor-{uuid.uuid4().hex[:8]}@example.com",
         password="StrongPassword!123",
     )
+    is_rolling = schedule_mode == Workspace.ScheduleMode.ROLLING_24_7
     ws = Workspace.objects.create(
         name="IsmaNEWS Daily Test",
         owner=owner,
+        schedule_mode=schedule_mode,
+        auto_24_7_enabled=auto_24_7_enabled,
+        daily_reel_target=12 if is_rolling else 10,
+        daily_image_target=24 if is_rolling else 0,
         automation_mode=automation_mode,
         automation_paused=automation_paused,
         preferred_languages=["ta"],
@@ -370,13 +383,32 @@ def test_evaluate_slot_auto_approval_and_sync_after_render_guardrails():
     ALLOW_LIVE_PUBLISHING=True,
     ENABLE_SCHEDULED_LIVE_PUBLISHING=True,
     MAX_AUTO_REELS_DAILY=10,
+    MAX_AUTO_IMAGES_DAILY=24,
+    MAX_AUTO_POSTS_DAILY=36,
 )
 def test_execute_scheduled_publish_enforces_not_early_daily_cap_and_records_delay():
-    owner, _, ws, src = _make_workspace_and_users(auto_approve_verified_content=True)
+    def _mock_http_resp(status_code: int, json_body: dict | None = None, headers: dict | None = None) -> MagicMock:
+        resp = MagicMock()
+        resp.status_code = status_code
+        resp.headers = headers or {"Content-Type": "video/mp4", "Content-Length": "2048000"}
+        resp.is_redirect = False
+        resp.content = b"{}" if json_body is not None else b""
+        resp.text = str(json_body) if json_body is not None else ""
+        resp.json.return_value = json_body if json_body is not None else {}
+        resp.close.return_value = None
+        return resp
+
+    owner, _, ws, src = _make_workspace_and_users(
+        schedule_mode=Workspace.ScheduleMode.FIXED_BATCHES,
+        auto_24_7_enabled=False,
+        auto_approve_verified_content=True,
+    )
     account = _make_ig_account(ws)
     target_date = date(2026, 12, 27)
     slot = ensure_daily_reel_slots(ws, slot_date_ist=target_date)[0]
+    assert slot.slot_time_ist == "07:30"
     slot_utc = slot.scheduled_for
+    assert slot_utc == resolve_slot_utc(target_date, "07:30")
 
     art = _make_article(ws, src, 1)
     draft = _make_ready_reel_draft(ws, owner, art, status=ContentDraft.Status.SCHEDULED)
@@ -394,48 +426,105 @@ def test_execute_scheduled_publish_enforces_not_early_daily_cap_and_records_dela
     slot.status = DailyReelSlot.Status.READY
     slot.save(update_fields=["article", "draft", "scheduled_post", "status", "updated_at"])
 
-    # 1. Calling 1 minute before slot_utc MUST be rejected with error_class='not_due'
-    with pytest.raises(InstagramAPIError) as early_exc:
-        execute_scheduled_publish(
-            sched,
-            dry_run=False,
-            live_publish_authorized=True,
-            require_explicit_approval=False,
-            check_schedule_time=True,
-            enforce_daily_reel_cap=True,
-            now=slot_utc - timedelta(seconds=60),
-        )
+    # 1. Calling 1 minute before slot_utc MUST be rejected with error_class='not_due' (zero external calls)
+    with (
+        patch(
+            "apps.instagram.client.requests.request",
+            side_effect=AssertionError("Real Graph API call must not execute when not_due"),
+        ),
+        patch(
+            "apps.instagram.client.requests.head",
+            side_effect=AssertionError("Real HEAD request must not execute when not_due"),
+        ),
+    ):
+        with pytest.raises(InstagramAPIError) as early_exc:
+            execute_scheduled_publish(
+                sched,
+                dry_run=False,
+                live_publish_authorized=True,
+                require_explicit_approval=False,
+                check_schedule_time=True,
+                enforce_daily_reel_cap=True,
+                now=slot_utc - timedelta(seconds=60),
+            )
     assert early_exc.value.error_class == "not_due"
 
-    # 2. Hard cap of 10 automated Reels per IST day MUST block the 11th
+    # 2. Hard cap of 10 automated Reels on 2026-12-27 IST MUST block the 11th Reel
     for i in range(10):
+        prior_art = _make_article(ws, src, 100 + i, published_at=slot_utc - timedelta(hours=2))
+        prior_draft = _make_ready_reel_draft(ws, owner, prior_art, status=ContentDraft.Status.PUBLISHED)
         PublishedPost.objects.create(
             workspace=ws,
-            draft=None,
+            draft=prior_draft,
             instagram_account=account,
             post_type=ContentDraft.PostType.REEL,
             ig_media_id=f"17990000000{i}",
             ig_container_id=f"c_cap_{i}",
             permalink=f"https://instagram.com/reel/cap{i}/",
-            published_at=slot_utc - timedelta(minutes=10 + i),
+            published_at=slot_utc - timedelta(minutes=10 + i),  # 07:11..07:20 IST on 2026-12-27
         )
-    with pytest.raises(InstagramAPIError) as cap_exc:
-        execute_scheduled_publish(
-            sched,
-            dry_run=False,
-            live_publish_authorized=True,
-            require_explicit_approval=False,
-            check_schedule_time=True,
-            enforce_daily_reel_cap=True,
-            now=slot_utc + timedelta(seconds=12),
-        )
+    assert count_published_reels_today_ist(ws, now=slot_utc + timedelta(seconds=12)) == 10
+
+    with (
+        patch.object(
+            InstagramGraphClient,
+            "get_content_publishing_limit",
+            return_value={
+                "quota_usage": 10,
+                "quota_total": 50,
+                "quota_remaining": 40,
+                "quota_duration_seconds": 86400,
+                "source": "instagram_graph_api",
+            },
+        ),
+        patch("apps.instagram.client.validate_external_url", side_effect=lambda u, allow_http=False: u),
+        patch(
+            "apps.instagram.client.requests.head",
+            side_effect=AssertionError("Real HEAD request must not execute when daily_cap_reached"),
+        ),
+        patch(
+            "apps.instagram.client.requests.request",
+            side_effect=AssertionError("Real Graph API call must not execute when daily_cap_reached"),
+        ),
+    ):
+        with pytest.raises(InstagramAPIError) as cap_exc:
+            execute_scheduled_publish(
+                sched,
+                dry_run=False,
+                live_publish_authorized=True,
+                require_explicit_approval=False,
+                check_schedule_time=True,
+                enforce_daily_reel_cap=True,
+                now=slot_utc + timedelta(seconds=12),
+            )
     assert cap_exc.value.error_class == "daily_cap_reached"
 
-    # 3. Clean up capped rows and verify delay recording + DailyReelSlot sync
+    # 3. Clean up capped rows and verify delay recording + DailyReelSlot sync with method-aware mocks
     PublishedPost.objects.filter(workspace=ws).delete()
     publish_time = slot_utc + timedelta(seconds=18)
+    graph_calls: list[tuple[str, str]] = []
+
+    def _fake_graph_request(method: str, url: str, **kwargs):
+        path = urlsplit(url).path.rstrip("/")
+        m = method.upper()
+        graph_calls.append((m, path))
+        if m == "GET" and path.endswith(f"/{account.ig_user_id}/content_publishing_limit"):
+            return _mock_http_resp(200, {"data": [{"quota_usage": 0, "config": {"quota_total": 50, "quota_duration": 86400}}]})
+        if m == "POST" and path.endswith(f"/{account.ig_user_id}/media"):
+            return _mock_http_resp(200, {"id": "c_ok_1"})
+        if m == "GET" and path.endswith("/c_ok_1"):
+            return _mock_http_resp(200, {"status_code": "FINISHED"})
+        if m == "POST" and path.endswith(f"/{account.ig_user_id}/media_publish"):
+            return _mock_http_resp(200, {"id": "17999999999"})
+        if m == "GET" and path.endswith("/17999999999"):
+            return _mock_http_resp(200, {"permalink": "https://instagram.com/reel/ok/"})
+        raise AssertionError(f"Unexpected Graph API request in test: {m} {url}")
+
     with (
-        patch("apps.instagram.client.publish_reel_with_polling", return_value=("17999999999", "https://instagram.com/reel/ok/", "c_ok_1", False)),
+        patch("apps.instagram.client.validate_external_url", side_effect=lambda u, allow_http=False: u),
+        patch("apps.instagram.client.requests.head", return_value=_mock_http_resp(200)),
+        patch("apps.instagram.client.requests.request", side_effect=_fake_graph_request),
+        patch("apps.instagram.client.timezone.now", return_value=publish_time),
     ):
         pub = execute_scheduled_publish(
             sched,
@@ -447,6 +536,8 @@ def test_execute_scheduled_publish_enforces_not_early_daily_cap_and_records_dela
             now=publish_time,
         )
     assert pub.ig_media_id == "17999999999"
+    assert sum(1 for m, p in graph_calls if m == "GET" and p.endswith("/content_publishing_limit")) == 1
+    assert sum(1 for m, p in graph_calls if m == "POST" and p.endswith("/media_publish")) == 1
     sched.refresh_from_db()
     slot.refresh_from_db()
     assert sched.actual_published_at is not None
@@ -463,30 +554,109 @@ def test_execute_scheduled_publish_enforces_not_early_daily_cap_and_records_dela
     ENABLE_SCHEDULED_LIVE_PUBLISHING=False,
 )
 def test_internal_daily_reel_endpoints_enforce_auth_and_live_gates():
+    owner, _, ws, src = _make_workspace_and_users(
+        schedule_mode=Workspace.ScheduleMode.FIXED_BATCHES,
+        auto_24_7_enabled=False,
+        auto_approve_verified_content=True,
+    )
+    account = _make_ig_account(ws)
+    art = _make_article(ws, src, 1)
+    draft = _make_ready_reel_draft(ws, owner, art, status=ContentDraft.Status.SCHEDULED)
+    sched = ScheduledPost.objects.create(
+        workspace=ws,
+        draft=draft,
+        instagram_account=account,
+        scheduled_for=timezone.now() - timedelta(minutes=5),
+        idempotency_key=f"gate-sched-{uuid.uuid4().hex}",
+        status=ContentDraft.Status.SCHEDULED,
+    )
+
     client = APIClient()
 
-    # Unauthorized requests blocked
+    # 1. Unauthorized requests blocked
     assert client.post("/api/v1/automation/internal/execute-due-publish/", {}, format="json").status_code in (401, 403)
     assert client.post("/api/v1/automation/internal/prepare-daily-reels/", {}, format="json").status_code in (401, 403)
 
-    # Missing live authorization returns 409
-    r_gate = client.post(
-        "/api/v1/automation/internal/execute-due-publish/",
-        {"dry_run": True, "live_publish_authorized": False},
-        format="json",
-        HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}",
-    )
-    assert r_gate.status_code == 409
+    with (
+        patch(
+            "apps.instagram.client.requests.request",
+            side_effect=AssertionError("Real Graph API call must not execute in gate tests"),
+        ),
+        patch(
+            "apps.instagram.client.requests.head",
+            side_effect=AssertionError("Real HEAD request must not execute in gate tests"),
+        ),
+    ):
+        # 2. Authenticated dry-run while server env gates are disabled returns 200 non-mutating
+        r_dry = client.post(
+            "/api/v1/automation/internal/execute-due-publish/",
+            {"dry_run": True, "live_publish_authorized": False},
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}",
+        )
+        assert r_dry.status_code == 200
+        assert r_dry.data["scheduled_live_ready"] is False
+        assert r_dry.data["published_count"] == 0
+        assert r_dry.data["containers_prepared"] == 0
+        assert PublishedPost.objects.count() == 0
+        sched.refresh_from_db()
+        assert sched.status == ContentDraft.Status.SCHEDULED
 
-    # Even with body flags true, server DRY_RUN=True blocks live execution
-    res_dry = execute_due_scheduled_publishes(now=timezone.now())
-    assert res_dry["scheduled_live_ready"] is False
-    assert res_dry["published_count"] == 0
+        # 3. Even with body live flags true, server DRY_RUN=True blocks live execution
+        r_env_block = client.post(
+            "/api/v1/automation/internal/execute-due-publish/",
+            {"dry_run": False, "live_publish_authorized": True},
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}",
+        )
+        assert r_env_block.status_code == 200
+        assert r_env_block.data["scheduled_live_ready"] is False
+        assert r_env_block.data["published_count"] == 0
+        assert PublishedPost.objects.count() == 0
+
+        res_dry = execute_due_scheduled_publishes(now=timezone.now())
+        assert res_dry["scheduled_live_ready"] is False
+        assert res_dry["published_count"] == 0
+
+        # 4. When server env gates ARE enabled, missing dry_run=false or live_publish_authorized=true returns 409
+        with override_settings(
+            DRY_RUN=False,
+            ALLOW_LIVE_PUBLISHING=True,
+            ENABLE_SCHEDULED_LIVE_PUBLISHING=True,
+        ):
+            r_unauth_live = client.post(
+                "/api/v1/automation/internal/execute-due-publish/",
+                {"dry_run": True, "live_publish_authorized": False},
+                format="json",
+                HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}",
+            )
+            assert r_unauth_live.status_code == 409
+            assert r_unauth_live.data["error_class"] == "auth_gate"
+            assert PublishedPost.objects.count() == 0
+
+            r_missing_auth = client.post(
+                "/api/v1/automation/internal/execute-due-publish/",
+                {"dry_run": False, "live_publish_authorized": False},
+                format="json",
+                HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}",
+            )
+            assert r_missing_auth.status_code == 409
+            assert r_missing_auth.data["error_class"] == "auth_gate"
+            assert PublishedPost.objects.count() == 0
 
 
 @pytest.mark.django_db
+@override_settings(
+    MAX_AUTO_REELS_DAILY=10,
+    MAX_AUTO_IMAGES_DAILY=1,
+    MAX_AUTO_POSTS_DAILY=10,
+    MAX_VIDEOS_DAILY=10,
+)
 def test_set_daily_reel_policy_requires_owner_and_confirmation_and_dashboard_metrics():
-    owner, editor, ws, src = _make_workspace_and_users()
+    owner, editor, ws, src = _make_workspace_and_users(
+        schedule_mode=Workspace.ScheduleMode.FIXED_BATCHES,
+        auto_24_7_enabled=False,
+    )
     client = APIClient()
 
     # Editor cannot mutate daily reel policy
@@ -517,10 +687,12 @@ def test_set_daily_reel_policy_requires_owner_and_confirmation_and_dashboard_met
     assert ws.auto_reel_pipeline_enabled is False
     assert ws.auto_approve_verified_content is False
 
-    # Owner with confirmed=True succeeds and updates slots
+    # Owner with confirmed=True succeeds and updates slots in legacy fixed_batches mode
     r_ok = client.post(
         f"/api/v1/workspaces/{ws.id}/set_daily_reel_policy/",
         {
+            "schedule_mode": Workspace.ScheduleMode.FIXED_BATCHES,
+            "auto_24_7_enabled": False,
             "morning_reel_slots": ["07:30", "08:30", "09:30", "11:30", "13:30"],
             "evening_reel_slots": ["19:30", "20:15", "21:00", "21:45", "22:30"],
             "auto_reel_pipeline_enabled": True,
@@ -532,15 +704,21 @@ def test_set_daily_reel_policy_requires_owner_and_confirmation_and_dashboard_met
     )
     assert r_ok.status_code == 200, r_ok.data
     ws.refresh_from_db()
+    assert ws.schedule_mode == Workspace.ScheduleMode.FIXED_BATCHES
+    assert ws.auto_24_7_enabled is False
     assert ws.auto_reel_pipeline_enabled is True
     assert ws.auto_approve_verified_content is True
 
-    # Dashboard metrics reflect slots accurately
+    # Dashboard metrics reflect all 10 legacy Reel slots accurately
     target_date = date(2026, 12, 27)
     check_now = datetime(2026, 12, 27, 1, 0, 0, tzinfo=dt_timezone.utc)
     ensure_daily_reel_slots(ws, slot_date_ist=target_date, now=check_now)
     _make_article(ws, src, 1, published_at=check_now - timedelta(minutes=30))
-    dash = get_daily_reel_dashboard(ws, slot_date_ist=target_date, now=check_now)
+    with patch(
+        "apps.instagram.client.requests.request",
+        side_effect=AssertionError("Real Graph API call must not execute in unit tests"),
+    ):
+        dash = get_daily_reel_dashboard(ws, slot_date_ist=target_date, now=check_now, include_live_ig_quota=False)
     assert dash["daily_target"] == 10
     assert dash["daily_cap_max"] == 10
     assert dash["remaining_slots"] == 10

@@ -22,6 +22,7 @@ import uuid
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlsplit
 
 import pytest
 from django.test import override_settings
@@ -239,15 +240,31 @@ def test_overdue_post_promotes_and_publishes_once_without_duplicates():
     assert job.payload["dry_run"] is False
     assert job.payload["live_publish_authorized"] is True
 
-    responses = [
-        _make_response(200, {"id": "container_auto_1"}),
-        _make_response(200, {"status_code": "FINISHED"}),
-        _make_response(200, {"id": "ig_media_auto_1"}),
-        _make_response(200, {"permalink": "https://www.instagram.com/reel/AUTO1/"}),
-    ]
+    ig_user_id = fx["account"].ig_user_id
+    graph_calls: list[tuple[str, str]] = []
+
+    def _fake_graph_request(method: str, url: str, **kwargs):
+        path = urlsplit(url).path.rstrip("/")
+        m = method.upper()
+        graph_calls.append((m, path))
+        if m == "GET" and path.endswith(f"/{ig_user_id}/content_publishing_limit"):
+            return _make_response(
+                200,
+                {"data": [{"quota_usage": 2, "config": {"quota_total": 50, "quota_duration": 86400}}]},
+            )
+        if m == "POST" and path.endswith(f"/{ig_user_id}/media"):
+            return _make_response(200, {"id": "container_auto_1"})
+        if m == "GET" and path.endswith("/container_auto_1"):
+            return _make_response(200, {"status_code": "FINISHED"})
+        if m == "POST" and path.endswith(f"/{ig_user_id}/media_publish"):
+            return _make_response(200, {"id": "ig_media_auto_1"})
+        if m == "GET" and path.endswith("/ig_media_auto_1"):
+            return _make_response(200, {"permalink": "https://www.instagram.com/reel/AUTO1/"})
+        raise AssertionError(f"Unexpected Graph API request in test: {m} {url}")
+
     with patch("apps.instagram.client.validate_external_url", side_effect=lambda u, allow_http=False: u), \
          patch("apps.instagram.client.requests.head", return_value=_make_response(200)), \
-         patch("apps.instagram.client.requests.request", side_effect=responses):
+         patch("apps.instagram.client.requests.request", side_effect=_fake_graph_request):
         pub1 = execute_scheduled_publish(
             sched,
             worker_id="w-live-1",
@@ -267,6 +284,12 @@ def test_overdue_post_promotes_and_publishes_once_without_duplicates():
     assert pub1.id == pub2.id
     assert pub1.permalink == "https://www.instagram.com/reel/AUTO1/"
     assert PublishedPost.objects.filter(draft=fx["draft"]).count() == 1
+    assert AutomationJob.objects.filter(idempotency_key=f"pub:{sched.id}").count() == 1
+    assert sum(1 for m, p in graph_calls if m == "GET" and p.endswith(f"/{ig_user_id}/content_publishing_limit")) == 1
+    assert sum(1 for m, p in graph_calls if m == "POST" and p.endswith(f"/{ig_user_id}/media")) == 1
+    assert sum(1 for m, p in graph_calls if m == "GET" and p.endswith("/container_auto_1")) == 1
+    assert sum(1 for m, p in graph_calls if m == "POST" and p.endswith(f"/{ig_user_id}/media_publish")) == 1
+    assert sum(1 for m, p in graph_calls if m == "GET" and p.endswith("/ig_media_auto_1")) == 1
     assert "IST" in format_ist(sched.scheduled_for)
 
 
