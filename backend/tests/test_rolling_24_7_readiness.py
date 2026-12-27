@@ -17,6 +17,7 @@ from django.test import override_settings
 from rest_framework.test import APIClient
 
 from apps.accounts.models import User
+from apps.ai_agents.services import VideoScriptSceneSchema, VideoScriptSchema
 from apps.automation.models import AutomationJob
 from apps.automation.services import (
     get_queue_readiness,
@@ -29,7 +30,7 @@ from apps.automation.services import (
 )
 from apps.instagram.models import InstagramAccount
 from apps.media.models import MediaAsset
-from apps.news.models import NewsArticle
+from apps.news.models import NewsArticle, NewsSummary
 from apps.publishing.daily_reels import ensure_daily_reel_slots, prepare_cycle_content
 from apps.publishing.models import ContentDraft, DailyReelSlot, PublishedPost, ScheduledPost
 from apps.sources.models import NewsSource
@@ -118,6 +119,77 @@ def _seed_published_posts_today(ws: Workspace, owner: User, count: int, when_utc
             permalink=f"https://instagram.com/p/{uuid.uuid4().hex[:8]}/",
             published_at=when_utc - timedelta(minutes=i + 1),
         )
+
+
+def _make_tamil_summary(article: NewsArticle) -> NewsSummary:
+    summary, _ = NewsSummary.objects.get_or_create(
+        article=article,
+        language="ta",
+        defaults={
+            "headline": f"தமிழ் தலைப்பு: {article.title}"[:200],
+            "summary": article.excerpt or "சரிபார்க்கப்பட்ட தமிழ் செய்தி சுருக்கம்.",
+            "instagram_description": "சரிபார்க்கப்பட்ட செய்தி சுருக்கம்.",
+            "key_facts": ["முக்கிய தகவல் ஒன்று", "முக்கிய தகவல் இரண்டு"],
+            "caption": "தமிழ் செய்தி சுருக்கம் #IsmaNEWS",
+            "hashtags": ["#IsmaNEWS", "#TamilNews"],
+            "source_urls": [article.canonical_url],
+            "requires_review": False,
+            "ai_model": "mock-gemini",
+        },
+    )
+    return summary
+
+
+def _make_tamil_video_script(
+    workspace: Workspace,
+    articles: list[NewsArticle],
+    language: str = "ta",
+    target_seconds: int = 35,
+) -> VideoScriptSchema:
+    article = articles[0]
+    return VideoScriptSchema(
+        opening_hook="முக்கிய தமிழ் செய்தி",
+        narration_script="இன்றைய சரிபார்க்கப்பட்ட முக்கிய தமிழ் செய்தியின் முழு சுருக்கம்.",
+        closing_message="மேலும் செய்திகளுக்கு IsmaNEWS ஐ பின்தொடரவும்.",
+        scenes=[
+            VideoScriptSceneSchema(
+                article_id=str(article.id),
+                headline="தமிழ் முக்கிய செய்தி",
+                on_screen_text="முக்கிய தகவல்",
+                narration_text="சரிபார்க்கப்பட்ட முதன்மை செய்தி விவரம்.",
+                visual_instruction="Original Tamil Nadu category graphic background",
+                duration_seconds=7.0,
+                source_credit=article.publisher_name or "Verified Wire",
+            ),
+            VideoScriptSceneSchema(
+                article_id=str(article.id),
+                headline="முக்கிய அம்சங்கள்",
+                on_screen_text="செய்தி சுருக்கம்",
+                narration_text="சம்பந்தப்பட்ட அதிகாரப்பூர்வ தகவல்கள் வெளியிடப்பட்டுள்ளன.",
+                visual_instruction="Headline card with Tamil subtitles",
+                duration_seconds=7.0,
+                source_credit=article.publisher_name or "Verified Wire",
+            ),
+            VideoScriptSceneSchema(
+                article_id=str(article.id),
+                headline="பின்னணி விவரம்",
+                on_screen_text="முழு அறிக்கை",
+                narration_text="இந்த விவகாரத்தின் முக்கிய பின்னணி இங்கே.",
+                visual_instruction="Branded lower-third graphic panel",
+                duration_seconds=7.0,
+                source_credit=article.publisher_name or "Verified Wire",
+            ),
+            VideoScriptSceneSchema(
+                article_id=str(article.id),
+                headline="IsmaNEWS சுருக்கம்",
+                on_screen_text="IsmaNEWS",
+                narration_text="நம்பகமான தமிழ் செய்திகளுக்கு இணைந்திருங்கள்.",
+                visual_instruction="ISMA TAMIL NEWS outro card",
+                duration_seconds=7.0,
+                source_credit="IsmaNEWS",
+            ),
+        ],
+    )
 
 
 def test_all_12_two_hour_ist_cycles_cover_full_24h_day():
@@ -214,11 +286,30 @@ def test_queue_readiness_and_trigger_share_rolling_cycle_key_and_dedupe():
     assert by_ws[str(legacy_ws.id)]["schedule_slot"] == "2026-12-27-0600_ist"
     assert by_ws[str(legacy_ws.id)]["rolling_24_7"] is False
 
-    # Readiness is now clear (zero duplicate dispatch)
+    # Immediately after enqueueing: slot trigger clears, while has_work stays True
+    # because the 2 newly queued collect_news jobs still need worker processing.
     after = get_queue_readiness(now=prep_time)
     assert after["news"]["pending_slot_workspaces"] == 0
     assert after["news"]["slot_needs_trigger"] is False
-    assert after["news"]["has_work"] is False
+    assert after["news"]["queued_ready"] == 2
+    assert after["news"]["has_work"] is True
+
+    # Duplicate prevention: invoking trigger again creates zero additional collection jobs.
+    jobs_before_retry = AutomationJob.objects.count()
+    retrigger_res = trigger_scheduled_daily_pipelines(requested_dry_run=True, trigger_source="schedule", now=prep_time)
+    assert retrigger_res["created_count"] == 0
+    assert retrigger_res["existing_count"] == 2
+    assert AutomationJob.objects.count() == jobs_before_retry
+
+    # Once queued collection jobs complete, news.has_work clears completely.
+    AutomationJob.objects.filter(
+        job_type=AutomationJob.JobType.COLLECT_NEWS,
+    ).update(status=AutomationJob.Status.COMPLETED)
+    after_completed = get_queue_readiness(now=prep_time)
+    assert after_completed["news"]["queued_ready"] == 0
+    assert after_completed["news"]["pending_slot_workspaces"] == 0
+    assert after_completed["news"]["slot_needs_trigger"] is False
+    assert after_completed["news"]["has_work"] is False
 
     # Delayed run at 12:40 IST (07:10 UTC) still maps to 12:00 IST -> idempotent, zero duplicate job
     delayed_time = datetime(2026, 12, 27, 7, 10, 0, tzinfo=dt_timezone.utc)
@@ -226,6 +317,7 @@ def test_queue_readiness_and_trigger_share_rolling_cycle_key_and_dedupe():
     assert after_delayed["news"]["rolling_slot_key"] == "2026-12-27-r1200_ist"
     assert after_delayed["news"]["pending_slot_workspaces"] == 0
     assert after_delayed["news"]["slot_needs_trigger"] is False
+    assert after_delayed["news"]["has_work"] is False
 
     # Next prep window at 13:30 IST (08:00 UTC) -> ONLY rolling_ws triggers for 14:00 IST; legacy_ws stays done!
     next_prep = datetime(2026, 12, 27, 8, 0, 0, tzinfo=dt_timezone.utc)
@@ -234,6 +326,7 @@ def test_queue_readiness_and_trigger_share_rolling_cycle_key_and_dedupe():
     assert r_next["news"]["active_slot_key"] == "2026-12-27-r1400_ist"
     assert r_next["news"]["pending_slot_workspaces"] == 1
     assert r_next["news"]["slot_needs_trigger"] is True
+    assert r_next["news"]["has_work"] is True
 
 
 @pytest.mark.django_db
@@ -374,10 +467,21 @@ def test_prepare_cycle_content_rolls_across_midnight_and_leaves_manual_posts_unt
             rank_score=float(90 - i),
         )
 
-    with patch("apps.publishing.daily_reels._discover_wikimedia_if_needed"), patch(
+    with patch(
+        "apps.publishing.daily_reels._discover_wikimedia_if_needed",
+    ) as mock_wiki, patch(
+        "apps.publishing.daily_reels.discover_and_apply_licensed_image",
+        side_effect=AssertionError("Wikimedia network call must not execute in unit tests"),
+    ), patch(
+        "apps.ai_agents.services.summarize_article_with_gemini",
+        side_effect=AssertionError("Real Gemini summary API must not execute in unit tests"),
+    ), patch(
         "apps.publishing.daily_reels._ensure_tamil_summary",
-        side_effect=lambda a: (a.title, a.excerpt),
-    ):
+        side_effect=_make_tamil_summary,
+    ), patch(
+        "apps.ai_agents.services.generate_video_script",
+        side_effect=_make_tamil_video_script,
+    ) as mock_script:
         res = prepare_cycle_content(ws, dry_run=True, now=check_now)
 
     assert res["slot_date_ist"] == "2026-12-27"
@@ -385,6 +489,22 @@ def test_prepare_cycle_content_rolls_across_midnight_and_leaves_manual_posts_unt
     assert res["prepared_count"] == 3
     assert res["reels_prepared"] == 1
     assert res["images_prepared"] == 2
+    assert mock_wiki.call_count == 3
+    assert mock_script.call_count == 1
+
+    reel_slot = DailyReelSlot.objects.select_related("video_project", "article").get(
+        workspace=ws,
+        slot_date_ist=date(2026, 12, 27),
+        cycle_index=1,
+        post_type=ContentDraft.PostType.REEL,
+    )
+    assert reel_slot.video_project is not None
+    assert reel_slot.video_project.aspect_ratio == "9:16"
+    assert reel_slot.video_project.language == "ta"
+    assert reel_slot.video_project.title.startswith("தமிழ் தலைப்பு:")
+    assert reel_slot.video_project.design_settings["text_only_approved"] is True
+    assert reel_slot.video_project.scenes.count() == 4
+    assert all(3.0 <= sc.duration_seconds <= 15.0 for sc in reel_slot.video_project.scenes.all())
 
     # Verify queue-readiness endpoint returns new fields read-only
     client = APIClient()

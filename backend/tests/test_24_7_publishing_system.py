@@ -34,12 +34,13 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from apps.accounts.models import User
+from apps.ai_agents.services import VideoScriptSceneSchema, VideoScriptSchema
 from apps.automation.models import AutomationJob
 from apps.automation.services import resolve_rolling_2h_slot
 from apps.instagram.client import InstagramAPIError, InstagramGraphClient, execute_scheduled_publish
 from apps.instagram.models import InstagramAccount
 from apps.media.models import MediaAsset
-from apps.news.models import NewsArticle
+from apps.news.models import NewsArticle, NewsSummary
 from apps.publishing.daily_reels import (
     compute_rolling_cycle_specs,
     ensure_daily_reel_slots,
@@ -299,9 +300,55 @@ def test_prepare_cycle_content_creates_one_reel_and_two_images_with_distinct_sto
     for i in range(5):
         _make_article(ws, src, i + 1, published_at=check_now - timedelta(minutes=20 + i))
 
+    def _fake_summary(article: NewsArticle) -> NewsSummary:
+        summary, _ = NewsSummary.objects.get_or_create(
+            article=article,
+            language="ta",
+            defaults={
+                "headline": f"தமிழ் தலைப்பு: {article.title}"[:200],
+                "summary": article.excerpt or "சரிபார்க்கப்பட்ட தமிழ் செய்தி சுருக்கம்.",
+                "instagram_description": "சரிபார்க்கப்பட்ட செய்தி சுருக்கம்.",
+                "key_facts": ["முக்கிய தகவல்"],
+                "caption": "தமிழ் செய்தி #IsmaNEWS",
+                "hashtags": ["#IsmaNEWS", "#TamilNews"],
+                "source_urls": [article.canonical_url],
+                "requires_review": False,
+                "ai_model": "mock-gemini",
+            },
+        )
+        return summary
+
+    def _fake_script(workspace, articles, language="ta", target_seconds=35) -> VideoScriptSchema:
+        art = articles[0]
+        return VideoScriptSchema(
+            opening_hook="முக்கிய தமிழ் செய்தி",
+            narration_script="இன்றைய முக்கிய தமிழ் செய்தி சுருக்கம்.",
+            closing_message="IsmaNEWS ஐ பின்தொடரவும்.",
+            scenes=[
+                VideoScriptSceneSchema(
+                    article_id=str(art.id),
+                    headline="தமிழ் முக்கிய செய்தி",
+                    on_screen_text="முக்கிய தகவல்",
+                    narration_text="சரிபார்க்கப்பட்ட செய்தி விவரம்.",
+                    visual_instruction="Original category graphic",
+                    duration_seconds=7.0,
+                    source_credit=art.publisher_name or "Verified Wire",
+                ),
+            ],
+        )
+
     with patch("apps.publishing.daily_reels._discover_wikimedia_if_needed"), patch(
+        "apps.publishing.daily_reels.discover_and_apply_licensed_image",
+        side_effect=AssertionError("Wikimedia network call must not execute in unit tests"),
+    ), patch(
+        "apps.ai_agents.services.summarize_article_with_gemini",
+        side_effect=AssertionError("Real Gemini API must not execute in unit tests"),
+    ), patch(
         "apps.publishing.daily_reels._ensure_tamil_summary",
-        side_effect=lambda a: (a.title, a.excerpt),
+        side_effect=_fake_summary,
+    ), patch(
+        "apps.ai_agents.services.generate_video_script",
+        side_effect=_fake_script,
     ):
         result = prepare_cycle_content(ws, slot_date_ist=target_date, cycle_index=1, dry_run=True, now=check_now)
 
