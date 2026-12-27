@@ -388,9 +388,21 @@ def test_sync_slot_after_render_links_image_slot_and_schedules_exact_time():
     img_slot.save(update_fields=["article", "status", "updated_at"])
 
     draft = _make_draft(ws, owner, article, post_type=ContentDraft.PostType.IMAGE, status=ContentDraft.Status.AWAITING_REVIEW)
-    synced = sync_slot_after_render(draft=draft, slot_id=str(img_slot.id))
+    with patch.object(
+        InstagramGraphClient,
+        "_request",
+        side_effect=AssertionError("Real Instagram API call must not execute in unit tests"),
+    ):
+        # Image-slot renders pass video_project=None (matching backend/apps/automation/urls.py).
+        synced = sync_slot_after_render(
+            None,
+            draft,
+            slot_id=str(img_slot.id),
+            dry_run=False,
+        )
 
     assert synced is not None
+    assert synced.video_project_id is None
     assert synced.status == DailyReelSlot.Status.READY
     assert synced.scheduled_post_id is not None
     assert synced.scheduled_post.scheduled_for == img_slot.scheduled_for
@@ -405,6 +417,7 @@ def test_sync_slot_after_render_links_image_slot_and_schedules_exact_time():
     MAX_AUTO_REELS_DAILY=12,
     MAX_AUTO_IMAGES_DAILY=24,
     MAX_AUTO_POSTS_DAILY=36,
+    MAX_PUBLISH_PER_RUN=3,
 )
 def test_execute_due_scheduled_publishes_prevents_missed_cycle_burst_and_preserves_manual():
     owner, _, ws, src = _make_workspace_and_users(auto_approve_verified_content=True, auto_24_7_enabled=True, max_missed_cycles_per_tick=1)
@@ -426,8 +439,12 @@ def test_execute_due_scheduled_publishes_prevents_missed_cycle_burst_and_preserv
     manual_draft = _make_draft(ws, owner, manual_article, post_type=ContentDraft.PostType.IMAGE, status=ContentDraft.Status.SCHEDULED)
 
     old_sched = ScheduledPost.objects.create(
-        workspace=ws, draft=old_draft, instagram_account=acc,
-        scheduled_for=old_slot.scheduled_for, status=ContentDraft.Status.SCHEDULED,
+        workspace=ws,
+        draft=old_draft,
+        instagram_account=acc,
+        scheduled_for=old_slot.scheduled_for,
+        status=ContentDraft.Status.SCHEDULED,
+        idempotency_key=f"old_sched_{uuid.uuid4().hex[:12]}",
     )
     old_slot.article = old_article
     old_slot.draft = old_draft
@@ -436,8 +453,12 @@ def test_execute_due_scheduled_publishes_prevents_missed_cycle_burst_and_preserv
     old_slot.save()
 
     new_sched = ScheduledPost.objects.create(
-        workspace=ws, draft=new_draft, instagram_account=acc,
-        scheduled_for=new_slot.scheduled_for, status=ContentDraft.Status.SCHEDULED,
+        workspace=ws,
+        draft=new_draft,
+        instagram_account=acc,
+        scheduled_for=new_slot.scheduled_for,
+        status=ContentDraft.Status.SCHEDULED,
+        idempotency_key=f"new_sched_{uuid.uuid4().hex[:12]}",
     )
     new_slot.article = new_article
     new_slot.draft = new_draft
@@ -447,8 +468,12 @@ def test_execute_due_scheduled_publishes_prevents_missed_cycle_burst_and_preserv
 
     # Manual post NOT linked to any DailyReelSlot -> must never be skipped by cycle burst cap!
     manual_sched = ScheduledPost.objects.create(
-        workspace=ws, draft=manual_draft, instagram_account=acc,
-        scheduled_for=old_slot.scheduled_for, status=ContentDraft.Status.SCHEDULED,
+        workspace=ws,
+        draft=manual_draft,
+        instagram_account=acc,
+        scheduled_for=old_slot.scheduled_for,
+        status=ContentDraft.Status.SCHEDULED,
+        idempotency_key=f"manual_sched_{uuid.uuid4().hex[:12]}",
     )
 
     published_ids = []
@@ -464,12 +489,24 @@ def test_execute_due_scheduled_publishes_prevents_missed_cycle_burst_and_preserv
             published_at=now_utc,
         )
 
-    with patch("apps.publishing.daily_reels.execute_scheduled_publish", side_effect=_fake_publish):
-        execute_due_scheduled_publishes(now=now_utc, dry_run=False, live_publish_authorized=True)
+    with patch(
+        "apps.publishing.daily_reels.execute_scheduled_publish",
+        side_effect=_fake_publish,
+    ), patch(
+        "apps.publishing.daily_reels.prepare_ig_container_for_scheduled_post",
+        side_effect=AssertionError("Container prep network call must not execute in unit tests"),
+    ), patch.object(
+        InstagramGraphClient,
+        "_request",
+        side_effect=AssertionError("Real Instagram API call must not execute in unit tests"),
+    ):
+        execute_due_scheduled_publishes(now=now_utc, prepare_containers=False, max_publish=3)
 
     old_slot.refresh_from_db()
+    old_sched.refresh_from_db()
     new_slot.refresh_from_db()
     assert old_slot.status == DailyReelSlot.Status.SKIPPED
+    assert old_sched.status == ContentDraft.Status.CANCELLED
     assert "stale missed cycle" in old_slot.skip_or_error_reason.lower()
     assert str(old_sched.id) not in published_ids
     assert str(new_sched.id) in published_ids
@@ -511,12 +548,17 @@ def test_ig_content_publishing_limit_and_quota_exhausted_safeguard():
         instagram_account=acc,
         scheduled_for=timezone.now() - timedelta(minutes=1),
         status=ContentDraft.Status.SCHEDULED,
+        idempotency_key=f"quota_sched_{uuid.uuid4().hex[:12]}",
     )
 
     with patch.object(
         InstagramGraphClient,
         "get_content_publishing_limit",
         return_value={"quota_usage": 50, "quota_total": 50, "quota_remaining": 0, "quota_duration_seconds": 86400, "source": "instagram_graph_api"},
+    ), patch.object(
+        InstagramGraphClient,
+        "_request",
+        side_effect=AssertionError("Real Instagram API call must not execute in unit tests"),
     ):
         with pytest.raises(InstagramAPIError) as exc_info:
             execute_scheduled_publish(
@@ -529,6 +571,13 @@ def test_ig_content_publishing_limit_and_quota_exhausted_safeguard():
 
 
 @pytest.mark.django_db
+@override_settings(
+    MAX_VIDEOS_DAILY=12,
+    MAX_IMAGES_DAILY=24,
+    MAX_AUTO_REELS_DAILY=12,
+    MAX_AUTO_IMAGES_DAILY=24,
+    MAX_AUTO_POSTS_DAILY=36,
+)
 def test_set_daily_reel_policy_protects_auto_24_7_enabled_and_dashboard_metrics():
     owner, editor, ws, src = _make_workspace_and_users()
     owner_client = APIClient()
@@ -582,10 +631,16 @@ def test_set_daily_reel_policy_protects_auto_24_7_enabled_and_dashboard_metrics(
 
     target_date = date(2026, 12, 27)
     ensure_daily_reel_slots(ws, slot_date_ist=target_date)
-    dash = get_daily_reel_dashboard(ws, slot_date_ist=target_date, include_live_ig_quota=False)
+    with patch.object(
+        InstagramGraphClient,
+        "_request",
+        side_effect=AssertionError("Real Instagram API call must not execute in unit tests"),
+    ):
+        dash = get_daily_reel_dashboard(ws, slot_date_ist=target_date, include_live_ig_quota=False)
     assert dash["daily_reel_target"] == 12
     assert dash["daily_image_target"] == 24
     assert dash["daily_total_target"] == 36
+    assert dash["daily_cap_max"] == 36
     assert len(dash["slots"]) == 36
     assert dash["pending_slots"] == 36
     assert dash["quota"]["max_videos_daily"] == 12

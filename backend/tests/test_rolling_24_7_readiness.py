@@ -440,6 +440,7 @@ def test_prepare_cycle_content_rolls_across_midnight_and_leaves_manual_posts_unt
         instagram_account=acc,
         scheduled_for=datetime(2026, 12, 27, 4, 0, 0, tzinfo=dt_timezone.utc),
         status=ContentDraft.Status.SCHEDULED,
+        idempotency_key=f"manual_sched_{uuid.uuid4().hex[:12]}",
     )
 
     # Mark all Dec 26 slots as completed/skipped so only tomorrow's 00:00 IST cycle is pending
