@@ -1,6 +1,6 @@
 import axios, { AxiosError, type InternalAxiosRequestConfig } from 'axios';
 
-const API_ORIGIN = (import.meta.env.VITE_API_ORIGIN || '').trim().replace(/\/$/, '');
+const API_ORIGIN = (import.meta.env?.VITE_API_ORIGIN || '').trim().replace(/\/$/, '');
 
 // Short-lived access token held strictly in JS memory (never localStorage / sessionStorage)
 let inMemoryAccessToken: string | null = null;

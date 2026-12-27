@@ -6,12 +6,24 @@ from .permissions import CanEditWorkspace, IsWorkspaceMember, WorkspaceScopedQue
 from .serializers import BrandKitSerializer, WorkspaceMemberSerializer, WorkspaceSerializer
 
 
+def _apply_no_store(response: Response) -> Response:
+    response["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    response["Pragma"] = "no-cache"
+    return response
+
+
 class WorkspaceViewSet(viewsets.ModelViewSet):
     serializer_class = WorkspaceSerializer
     permission_classes = [permissions.IsAuthenticated, CanEditWorkspace]
 
     def get_queryset(self):
         return Workspace.objects.filter(members__user=self.request.user).distinct()
+
+    def list(self, request, *args, **kwargs):
+        return _apply_no_store(super().list(request, *args, **kwargs))
+
+    def retrieve(self, request, *args, **kwargs):
+        return _apply_no_store(super().retrieve(request, *args, **kwargs))
 
     def perform_create(self, serializer):
         ws = serializer.save(
@@ -47,7 +59,7 @@ class WorkspaceViewSet(viewsets.ModelViewSet):
             return Response({"detail": "Invalid automation mode."}, status=status.HTTP_400_BAD_REQUEST)
         workspace.automation_mode = mode
         workspace.save(update_fields=["automation_mode", "updated_at"])
-        return Response(WorkspaceSerializer(workspace).data)
+        return _apply_no_store(Response(WorkspaceSerializer(workspace, context={"request": request}).data))
 
     @action(detail=True, methods=["post"])
     def set_licensed_image_policy(self, request, pk=None):
@@ -103,7 +115,7 @@ class WorkspaceViewSet(viewsets.ModelViewSet):
                     "auto_approve_verified_cc_images": workspace.auto_approve_verified_cc_images,
                 },
             )
-        return Response(WorkspaceSerializer(workspace, context={"request": request}).data)
+        return _apply_no_store(Response(WorkspaceSerializer(workspace, context={"request": request}).data))
 
     @action(detail=True, methods=["post"])
     def set_daily_reel_policy(self, request, pk=None):
@@ -267,7 +279,7 @@ class WorkspaceViewSet(viewsets.ModelViewSet):
                     "max_missed_cycles_per_tick": workspace.max_missed_cycles_per_tick,
                 },
             )
-        return Response(WorkspaceSerializer(workspace, context={"request": request}).data)
+        return _apply_no_store(Response(WorkspaceSerializer(workspace, context={"request": request}).data))
 
 
 class WorkspaceMemberViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):

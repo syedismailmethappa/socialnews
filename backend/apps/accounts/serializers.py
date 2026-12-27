@@ -10,8 +10,9 @@ User = get_user_model()
 
 
 def serialize_user_workspaces(user) -> list[dict]:
-    """Return workspaces the user belongs to along with membership role."""
+    """Return full workspace payloads (matching WorkspaceSerializer) along with membership role."""
     from apps.workspaces.models import WorkspaceMember
+    from apps.workspaces.serializers import WorkspaceSerializer
 
     memberships = (
         WorkspaceMember.objects.select_related("workspace", "workspace__brand_kit")
@@ -20,22 +21,9 @@ def serialize_user_workspaces(user) -> list[dict]:
     )
     items = []
     for member in memberships:
-        ws = member.workspace
-        items.append(
-            {
-                "id": str(ws.id),
-                "name": ws.name,
-                "owner": str(ws.owner_id),
-                "timezone": ws.timezone,
-                "automation_mode": ws.automation_mode,
-                "automation_paused": ws.automation_paused,
-                "daily_news_limit": ws.daily_news_limit,
-                "default_region": ws.default_region,
-                "role": member.role,
-                "preferred_languages": ws.preferred_languages,
-                "preferred_categories": ws.preferred_categories,
-            }
-        )
+        data = dict(WorkspaceSerializer(member.workspace).data)
+        data["role"] = member.role
+        items.append(data)
     return items
 
 

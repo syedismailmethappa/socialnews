@@ -116,7 +116,17 @@ function mapApiUser(raw: Record<string, unknown>): AuthUser {
   };
 }
 
-function mapApiWorkspace(raw: Record<string, unknown>): Workspace {
+export function hasCompleteWorkspacePolicyFields(raw: Record<string, unknown> | undefined): boolean {
+  if (!raw || typeof raw !== 'object') return false;
+  return (
+    'auto_24_7_enabled' in raw &&
+    'auto_approve_verified_content' in raw &&
+    'auto_reel_pipeline_enabled' in raw &&
+    'auto_approve_verified_cc_images' in raw
+  );
+}
+
+export function mapApiWorkspace(raw: Record<string, unknown>): Workspace {
   return {
     id: String(raw.id || ''),
     name: String(raw.name || 'Newsroom'),
@@ -755,6 +765,7 @@ interface AppState {
   enterDemoMode: () => void;
   exitDemoMode: () => void;
   loadUserWorkspaces: () => Promise<void>;
+  syncWorkspaceFromApi: (raw: Record<string, unknown>) => Workspace;
   createWorkspace: (name: string) => Promise<ActionResult>;
   updateWorkspace: (id: string, patch: Record<string, unknown>) => Promise<ActionResult<Workspace>>;
   updateUserProfile: (payload: { full_name?: string; profile?: Record<string, unknown> }) => Promise<ActionResult<AuthUser>>;
@@ -817,6 +828,8 @@ interface AppState {
 
 let initPromise: Promise<void> | null = null;
 let hydrateSeq = 0;
+let workspaceFetchSeq = 0;
+let workspaceMutationVersion = 0;
 
 function pickActiveWorkspaceId(workspaces: Workspace[], preferredId?: string): string {
   if (preferredId && workspaces.some((w) => w.id === preferredId)) {
@@ -830,6 +843,8 @@ function pickActiveWorkspaceId(workspaces: Workspace[], preferredId?: string): s
 }
 
 function unauthenticatedReset() {
+  workspaceFetchSeq += 1;
+  workspaceMutationVersion += 1;
   setApiAccessToken(null);
   setApiWorkspaceId(null);
   setApiDemoMode(false);
@@ -1073,6 +1088,7 @@ export const useAppStore = create<AppState>((set, get) => {
           return;
         }
         try {
+          const baseMutationVersion = workspaceMutationVersion;
           const access = await refreshAccessToken();
           if (!access) {
             set(unauthenticatedReset());
@@ -1084,12 +1100,28 @@ export const useAppStore = create<AppState>((set, get) => {
           let rawWorkspaces = Array.isArray(profileResp.data?.workspaces)
             ? (profileResp.data.workspaces as Record<string, unknown>[])
             : [];
-          if (rawWorkspaces.length === 0) {
+          if (
+            rawWorkspaces.length === 0 ||
+            rawWorkspaces.some((ws) => !hasCompleteWorkspacePolicyFields(ws))
+          ) {
             const wsResp = await newspilotApi.workspaces.list();
-            rawWorkspaces = unwrapList<Record<string, unknown>>(wsResp.data);
+            const fetchedRows = unwrapList<Record<string, unknown>>(wsResp.data);
+            if (fetchedRows.length > 0) {
+              rawWorkspaces = fetchedRows;
+            }
+          }
+          // Never let an older initializeAuth response clobber a newer workspace policy update.
+          if (workspaceMutationVersion !== baseMutationVersion) {
+            set({
+              authStatus: 'authenticated',
+              user,
+              isDemoMode: false,
+              theme: user.profile.theme || 'dark',
+            });
+            return;
           }
           const workspaces = rawWorkspaces.map(mapApiWorkspace);
-          const activeWsId = pickActiveWorkspaceId(workspaces);
+          const activeWsId = pickActiveWorkspaceId(workspaces, get().activeWorkspaceId);
           setApiWorkspaceId(activeWsId || null);
           saveLastWorkspaceId(activeWsId);
           applyThemeClass(user.profile.theme || 'dark');
@@ -1254,8 +1286,14 @@ export const useAppStore = create<AppState>((set, get) => {
 
     loadUserWorkspaces: async () => {
       if (get().authStatus !== 'authenticated') return;
+      const reqSeq = ++workspaceFetchSeq;
+      const baselineMutationVersion = workspaceMutationVersion;
       try {
         const resp = await newspilotApi.workspaces.list();
+        // Discard stale or superseded list responses so older reads cannot override newer saves.
+        if (reqSeq !== workspaceFetchSeq || workspaceMutationVersion !== baselineMutationVersion) {
+          return;
+        }
         const rows = unwrapList<Record<string, unknown>>(resp.data);
         const workspaces = rows.map(mapApiWorkspace);
         const nextActive = pickActiveWorkspaceId(workspaces, get().activeWorkspaceId);
@@ -1265,6 +1303,20 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch {
         // Handled globally by interceptor on 401
       }
+    },
+
+    syncWorkspaceFromApi: (raw) => {
+      const updated = mapApiWorkspace(raw);
+      workspaceMutationVersion += 1;
+      set((state) => {
+        const exists = state.workspaces.some((w) => w.id === updated.id);
+        return {
+          workspaces: exists
+            ? state.workspaces.map((w) => (w.id === updated.id ? updated : w))
+            : [...state.workspaces, updated],
+        };
+      });
+      return updated;
     },
 
     createWorkspace: async (name) => {
@@ -1281,6 +1333,7 @@ export const useAppStore = create<AppState>((set, get) => {
           automation_mode: 'approval',
         });
         const ws = mapApiWorkspace(resp.data as Record<string, unknown>);
+        workspaceMutationVersion += 1;
         setApiWorkspaceId(ws.id);
         saveLastWorkspaceId(ws.id);
         set((state) => ({
@@ -1297,10 +1350,7 @@ export const useAppStore = create<AppState>((set, get) => {
     updateWorkspace: async (id, patch) => {
       try {
         const resp = await newspilotApi.workspaces.update(id, patch);
-        const updated = mapApiWorkspace(resp.data as Record<string, unknown>);
-        set((state) => ({
-          workspaces: state.workspaces.map((w) => (w.id === id ? updated : w)),
-        }));
+        const updated = get().syncWorkspaceFromApi(resp.data as Record<string, unknown>);
         return { ok: true, data: updated };
       } catch (err) {
         return { ok: false, error: extractApiError(err, 'Failed to save workspace settings.') };

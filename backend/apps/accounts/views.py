@@ -224,7 +224,10 @@ class ProfileView(generics.RetrieveUpdateDestroyAPIView):
         user = self.get_object()
         data = UserSerializer(user).data
         data["workspaces"] = serialize_user_workspaces(user)
-        return Response(data, status=status.HTTP_200_OK)
+        response = Response(data, status=status.HTTP_200_OK)
+        response["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response["Pragma"] = "no-cache"
+        return response
 
     def update(self, request, *args, **kwargs):
         partial = kwargs.pop("partial", False)
@@ -234,7 +237,10 @@ class ProfileView(generics.RetrieveUpdateDestroyAPIView):
         self.perform_update(serializer)
         data = UserSerializer(instance).data
         data["workspaces"] = serialize_user_workspaces(instance)
-        return Response(data, status=status.HTTP_200_OK)
+        response = Response(data, status=status.HTTP_200_OK)
+        response["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response["Pragma"] = "no-cache"
+        return response
 
 
 

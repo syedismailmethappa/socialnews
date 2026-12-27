@@ -21,6 +21,8 @@ export function SettingsPage() {
     createWorkspace,
     updateWorkspace,
     updateUserProfile,
+    loadUserWorkspaces,
+    syncWorkspaceFromApi,
   } = useAppStore();
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0];
   const [confirmAutoOpen, setConfirmAutoOpen] = useState(false);
@@ -64,6 +66,12 @@ export function SettingsPage() {
   }, [user]);
 
   useEffect(() => {
+    if (authStatus === 'authenticated') {
+      void loadUserWorkspaces();
+    }
+  }, [authStatus, loadUserWorkspaces]);
+
+  useEffect(() => {
     setWsName(activeWorkspace?.name || '');
     setWsTimezone(activeWorkspace?.timezone || 'Asia/Kolkata');
     setWsRegion(activeWorkspace?.region || 'India');
@@ -91,15 +99,20 @@ export function SettingsPage() {
     if (authStatus === 'authenticated') {
       setUpdatingMode(true);
       try {
-        await newspilotApi.workspaces.setAutomationMode(activeWorkspace.id, mode, confirmed);
+        const resp = await newspilotApi.workspaces.setAutomationMode(activeWorkspace.id, mode, confirmed);
+        if (resp.data && typeof resp.data === 'object' && 'id' in (resp.data as Record<string, unknown>)) {
+          syncWorkspaceFromApi(resp.data as Record<string, unknown>);
+        }
+        await loadUserWorkspaces();
       } catch (err) {
         toast.error(extractApiError(err, 'Failed to update automation mode.').message);
-        setUpdatingMode(false);
         return;
+      } finally {
+        setUpdatingMode(false);
       }
-      setUpdatingMode(false);
+    } else {
+      setAutomationMode(mode);
     }
-    setAutomationMode(mode);
     toast.success(
       mode === 'automatic'
         ? 'Fully automatic mode confirmed for this workspace.'
@@ -123,25 +136,30 @@ export function SettingsPage() {
     if (authStatus === 'authenticated') {
       setUpdatingImagePolicy(true);
       try {
-        await newspilotApi.workspaces.setLicensedImagePolicy(activeWorkspace.id, {
+        const resp = await newspilotApi.workspaces.setLicensedImagePolicy(activeWorkspace.id, {
           ...patch,
           confirmed,
         });
+        if (resp.data && typeof resp.data === 'object' && 'id' in (resp.data as Record<string, unknown>)) {
+          syncWorkspaceFromApi(resp.data as Record<string, unknown>);
+        }
+        await loadUserWorkspaces();
       } catch (err) {
         toast.error(extractApiError(err, 'Failed to update licensed image policy.').message);
-        setUpdatingImagePolicy(false);
         return;
+      } finally {
+        setUpdatingImagePolicy(false);
       }
-      setUpdatingImagePolicy(false);
+    } else {
+      setLicensedImagePolicy({
+        ...(patch.auto_discover_licensed_images !== undefined
+          ? { autoDiscoverLicensedImages: patch.auto_discover_licensed_images }
+          : {}),
+        ...(patch.auto_approve_verified_cc_images !== undefined
+          ? { autoApproveVerifiedCcImages: patch.auto_approve_verified_cc_images }
+          : {}),
+      });
     }
-    setLicensedImagePolicy({
-      ...(patch.auto_discover_licensed_images !== undefined
-        ? { autoDiscoverLicensedImages: patch.auto_discover_licensed_images }
-        : {}),
-      ...(patch.auto_approve_verified_cc_images !== undefined
-        ? { autoApproveVerifiedCcImages: patch.auto_approve_verified_cc_images }
-        : {}),
-    });
     toast.success('Licensed image policy updated.');
   };
 
@@ -166,45 +184,50 @@ export function SettingsPage() {
     if (authStatus === 'authenticated') {
       setUpdatingReelPolicy(true);
       try {
-        await newspilotApi.workspaces.setDailyReelPolicy(activeWorkspace.id, {
+        const resp = await newspilotApi.workspaces.setDailyReelPolicy(activeWorkspace.id, {
           ...patch,
           confirmed,
         });
+        if (resp.data && typeof resp.data === 'object' && 'id' in (resp.data as Record<string, unknown>)) {
+          syncWorkspaceFromApi(resp.data as Record<string, unknown>);
+        }
+        await loadUserWorkspaces();
       } catch (err) {
         toast.error(extractApiError(err, 'Failed to update 24/7 publishing schedule.').message);
-        setUpdatingReelPolicy(false);
         return;
+      } finally {
+        setUpdatingReelPolicy(false);
       }
-      setUpdatingReelPolicy(false);
+    } else {
+      setDailyReelPolicy({
+        ...(patch.schedule_mode ? { scheduleMode: patch.schedule_mode } : {}),
+        ...(patch.cycle_interval_minutes !== undefined
+          ? { cycleIntervalMinutes: patch.cycle_interval_minutes }
+          : {}),
+        ...(patch.cycle_start_time_ist ? { cycleStartTimeIst: patch.cycle_start_time_ist } : {}),
+        ...(patch.image_post_offset_1_minutes !== undefined
+          ? { imagePostOffset1Minutes: patch.image_post_offset_1_minutes }
+          : {}),
+        ...(patch.image_post_offset_2_minutes !== undefined
+          ? { imagePostOffset2Minutes: patch.image_post_offset_2_minutes }
+          : {}),
+        ...(patch.max_missed_cycles_per_tick !== undefined
+          ? { maxMissedCyclesPerTick: patch.max_missed_cycles_per_tick }
+          : {}),
+        ...(patch.morning_reel_slots ? { morningReelSlots: patch.morning_reel_slots } : {}),
+        ...(patch.evening_reel_slots ? { eveningReelSlots: patch.evening_reel_slots } : {}),
+        ...(patch.auto_reel_pipeline_enabled !== undefined
+          ? { autoReelPipelineEnabled: patch.auto_reel_pipeline_enabled }
+          : {}),
+        ...(patch.auto_24_7_enabled !== undefined ? { auto247Enabled: patch.auto_24_7_enabled } : {}),
+        ...(patch.auto_approve_verified_content !== undefined
+          ? { autoApproveVerifiedContent: patch.auto_approve_verified_content }
+          : {}),
+        ...(patch.auto_prepare_ig_containers !== undefined
+          ? { autoPrepareIgContainers: patch.auto_prepare_ig_containers }
+          : {}),
+      });
     }
-    setDailyReelPolicy({
-      ...(patch.schedule_mode ? { scheduleMode: patch.schedule_mode } : {}),
-      ...(patch.cycle_interval_minutes !== undefined
-        ? { cycleIntervalMinutes: patch.cycle_interval_minutes }
-        : {}),
-      ...(patch.cycle_start_time_ist ? { cycleStartTimeIst: patch.cycle_start_time_ist } : {}),
-      ...(patch.image_post_offset_1_minutes !== undefined
-        ? { imagePostOffset1Minutes: patch.image_post_offset_1_minutes }
-        : {}),
-      ...(patch.image_post_offset_2_minutes !== undefined
-        ? { imagePostOffset2Minutes: patch.image_post_offset_2_minutes }
-        : {}),
-      ...(patch.max_missed_cycles_per_tick !== undefined
-        ? { maxMissedCyclesPerTick: patch.max_missed_cycles_per_tick }
-        : {}),
-      ...(patch.morning_reel_slots ? { morningReelSlots: patch.morning_reel_slots } : {}),
-      ...(patch.evening_reel_slots ? { eveningReelSlots: patch.evening_reel_slots } : {}),
-      ...(patch.auto_reel_pipeline_enabled !== undefined
-        ? { autoReelPipelineEnabled: patch.auto_reel_pipeline_enabled }
-        : {}),
-      ...(patch.auto_24_7_enabled !== undefined ? { auto247Enabled: patch.auto_24_7_enabled } : {}),
-      ...(patch.auto_approve_verified_content !== undefined
-        ? { autoApproveVerifiedContent: patch.auto_approve_verified_content }
-        : {}),
-      ...(patch.auto_prepare_ig_containers !== undefined
-        ? { autoPrepareIgContainers: patch.auto_prepare_ig_containers }
-        : {}),
-    });
     toast.success('24/7 publishing schedule updated.');
   };
 
@@ -733,6 +756,8 @@ export function SettingsPage() {
               </div>
               <input
                 type="checkbox"
+                name="auto_24_7_enabled"
+                data-testid="toggle-auto-24-7-enabled"
                 disabled={updatingReelPolicy}
                 checked={Boolean(activeWorkspace.auto247Enabled)}
                 onChange={(e) => {
@@ -777,6 +802,8 @@ export function SettingsPage() {
               </div>
               <input
                 type="checkbox"
+                name="auto_approve_verified_content"
+                data-testid="toggle-auto-approve-verified-content"
                 disabled={updatingReelPolicy}
                 checked={Boolean(activeWorkspace.autoApproveVerifiedContent)}
                 onChange={(e) => {
