@@ -9,12 +9,12 @@
   // Independent scheduler Worker for IsmaNEWS. Does NOT modify the frontend "socialnews" Worker.
   "triggers": {
     "crons": [
-      // Check due publishing jobs every 5 minutes
+      // Check due publishing & IG container pre-creation every minute
+      "* * * * *",
+      // Check pending video/image render jobs (and missed rolling news/cycle prep) every 5 minutes
       "*/5 * * * *",
-      // Check pending video render jobs (and missed daily news/image work) every 15 minutes
-      "*/15 * * * *",
-      // Twice-daily news collection: 00:30 UTC (06:00 AM IST) and 12:30 UTC (06:00 PM IST)
-      "30 0,12 * * *"
+      // Rolling 24/7 news collection every 2 hours on exact IST even hours (00:00, 02:00, ... 22:00 IST)
+      "30 */2 * * *"
     ]
   },
   // Strongly consistent atomic reservation & cooldown lock (works on Cloudflare Free & Paid plans).

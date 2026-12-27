@@ -1,0 +1,1571 @@
+"""
+24/7 Daily News Publishing Orchestration Service (12 Reels + 24 Image Posts = 36/IST Day).
+
+Design invariants:
+- Rolling 24/7 default schedule in Asia/Kolkata (IST):
+    12 cycles/day every 120 minutes starting at 00:00 IST:
+      00:00, 02:00, 04:00, 06:00, 08:00, 10:00, 12:00, 14:00, 16:00, 18:00, 20:00, 22:00 IST
+    Each cycle creates 3 distinct slots:
+      - 1 Tamil Reel (1080x1920, 9:16) at cycle start
+      - 1 Tamil branded Image post at cycle start + image_post_offset_1_minutes (default 5 min)
+      - 1 Tamil branded Image post at cycle start + image_post_offset_2_minutes (default 10 min)
+- All timings, intervals, and offsets are editable per workspace in Settings.
+- Legacy fixed_batches mode (10 daily Reel slots) remains fully supported.
+- Hard daily IST caps: MAX_AUTO_REELS_DAILY (<=12), MAX_AUTO_IMAGES_DAILY (<=24),
+  MAX_AUTO_POSTS_DAILY (<=36), plus live Instagram Graph API quota checks.
+- Never publishes before the configured scheduled slot time.
+- Never publishes multiple missed batches at once (default max_missed_cycles_per_tick=1).
+- Respects MAX_VIDEOS_DAILY, MAX_IMAGES_DAILY, DRY_RUN, ALLOW_LIVE_PUBLISHING,
+  ENABLE_SCHEDULED_LIVE_PUBLISHING, editorial safety checks, sensitive-story review,
+  and image-rights/text-only approval.
+- Auto-approval runs ONLY when the workspace Owner/Admin explicitly enabled
+  `auto_approve_verified_content=True` AND `automation_mode=automatic`.
+"""
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+from datetime import date, datetime, time, timedelta, timezone as dt_timezone
+from typing import Any
+
+from django.conf import settings
+from django.db import IntegrityError, transaction
+from django.db.models import Avg
+from django.utils import timezone
+
+from apps.automation.models import AutomationJob
+from apps.instagram.client import (
+    InstagramAPIError,
+    InstagramGraphClient,
+    count_published_images_today_ist,
+    count_published_posts_today_ist,
+    count_published_reels_today_ist,
+    execute_scheduled_publish,
+    get_max_auto_images_daily,
+    get_max_auto_posts_daily,
+    get_max_auto_reels_daily,
+    is_dry_run_enforced,
+    prepare_ig_container_for_scheduled_post,
+    sanitize_meta_error,
+)
+from apps.instagram.models import InstagramAccount
+from apps.media.models import MediaAsset
+from apps.news.models import DailyNewsSelection, NewsArticle, NewsSummary
+from apps.news.rights import check_article_rights_for_publishing, get_article_effective_rights_status
+from apps.news.wikimedia import discover_and_apply_licensed_image
+from apps.publishing.models import ContentDraft, DailyReelSlot, ScheduledPost
+from apps.publishing.scheduler import (
+    IST_TZ,
+    ensure_publish_job_for_scheduled_post,
+    format_ist,
+    is_scheduled_live_env_allowed,
+    to_utc_iso,
+)
+from apps.videos.broadcast_templates import pick_default_template_id
+from apps.videos.models import VideoProject, VideoScene, VoiceConfiguration
+from apps.workspaces.models import (
+    Workspace,
+    default_evening_reel_slots,
+    default_morning_reel_slots,
+)
+
+logger = logging.getLogger(__name__)
+
+_TIME_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+_ELIGIBLE_VERIFICATION_STATUSES = {
+    NewsArticle.VerificationStatus.APPROVED,
+    NewsArticle.VerificationStatus.MULTIPLE_SOURCES,
+    NewsArticle.VerificationStatus.SINGLE_SOURCE,
+}
+
+_BLOCKED_VERIFICATION_STATUSES = {
+    NewsArticle.VerificationStatus.UNVERIFIED,
+    NewsArticle.VerificationStatus.CONFLICTING,
+    NewsArticle.VerificationStatus.NEEDS_REVIEW,
+}
+
+_ALLOWED_INTERVAL_MINUTES = {60, 120, 180, 240, 360}
+
+
+def get_ist_date(when: datetime | None = None) -> date:
+    ref = when or timezone.now()
+    if not timezone.is_aware(ref):
+        ref = timezone.make_aware(ref, dt_timezone.utc)
+    return ref.astimezone(IST_TZ).date()
+
+
+def ist_day_bounds_utc(slot_date_ist: date) -> tuple[datetime, datetime]:
+    start_ist = datetime.combine(slot_date_ist, time(0, 0, 0), tzinfo=IST_TZ)
+    end_ist = start_ist + timedelta(days=1)
+    return start_ist.astimezone(dt_timezone.utc), end_ist.astimezone(dt_timezone.utc)
+
+
+def resolve_slot_utc(slot_date_ist: date, slot_time_ist: str) -> datetime:
+    hh_str, mm_str = slot_time_ist.split(":", 1)
+    dt_ist = datetime(
+        slot_date_ist.year,
+        slot_date_ist.month,
+        slot_date_ist.day,
+        int(hh_str),
+        int(mm_str),
+        0,
+        tzinfo=IST_TZ,
+    )
+    return dt_ist.astimezone(dt_timezone.utc)
+
+
+def validate_reel_slot_times(
+    morning_slots: Any,
+    evening_slots: Any,
+) -> tuple[list[str], list[str]]:
+    """Validate and normalize editable morning (<=5) and evening (<=5) IST HH:MM slot lists."""
+    if not isinstance(morning_slots, list) or not isinstance(evening_slots, list):
+        raise ValueError("morning_reel_slots and evening_reel_slots must be lists of HH:MM strings.")
+
+    def _clean_group(raw_list: list[Any], label: str) -> list[str]:
+        cleaned: list[str] = []
+        for entry in raw_list:
+            val = str(entry or "").strip()
+            if not _TIME_HHMM_RE.match(val):
+                raise ValueError(f"Invalid {label} slot time '{val}'. Expected 24-hour HH:MM IST format.")
+            cleaned.append(val)
+        if len(cleaned) > 5:
+            raise ValueError(f"Maximum 5 {label} slots are allowed in fixed batch mode.")
+        if len(set(cleaned)) != len(cleaned):
+            raise ValueError(f"Duplicate times found in {label}_reel_slots.")
+        cleaned.sort()
+        return cleaned
+
+    m_clean = _clean_group(morning_slots, "morning")
+    e_clean = _clean_group(evening_slots, "evening")
+    if set(m_clean) & set(e_clean):
+        raise ValueError("Morning and evening slot times must not overlap.")
+    if len(m_clean) + len(e_clean) == 0:
+        raise ValueError("Configure at least one publishing time slot.")
+    if len(m_clean) + len(e_clean) > 10:
+        raise ValueError("Maximum 10 fixed batch Reel slots are allowed.")
+    return m_clean, e_clean
+
+
+def validate_rolling_schedule_config(
+    *,
+    cycle_interval_minutes: Any,
+    cycle_start_time_ist: Any,
+    image_post_offset_1_minutes: Any,
+    image_post_offset_2_minutes: Any,
+    max_missed_cycles_per_tick: Any = 1,
+) -> dict[str, Any]:
+    """Validate editable 24/7 rolling schedule parameters."""
+    try:
+        interval = int(cycle_interval_minutes)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("cycle_interval_minutes must be an integer (60, 120, 180, 240, or 360).") from exc
+    if interval not in _ALLOWED_INTERVAL_MINUTES:
+        raise ValueError("cycle_interval_minutes must be one of: 60, 120, 180, 240, 360.")
+
+    start_str = str(cycle_start_time_ist or "00:00").strip()
+    if not _TIME_HHMM_RE.match(start_str):
+        raise ValueError("cycle_start_time_ist must be in 24-hour HH:MM IST format (e.g. '00:00').")
+
+    try:
+        off1 = int(image_post_offset_1_minutes)
+        off2 = int(image_post_offset_2_minutes)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Image post offsets must be whole minutes.") from exc
+    if off1 < 0 or off2 < 0:
+        raise ValueError("Image post offsets cannot be negative.")
+    if off1 >= interval or off2 >= interval:
+        raise ValueError("Image post offsets must be smaller than cycle_interval_minutes.")
+    if off1 == off2:
+        raise ValueError("Image post 1 and Image post 2 offsets must be distinct.")
+
+    try:
+        max_missed = int(max_missed_cycles_per_tick)
+    except (TypeError, ValueError):
+        max_missed = 1
+    max_missed = max(1, min(2, max_missed))
+
+    return {
+        "cycle_interval_minutes": interval,
+        "cycle_start_time_ist": start_str,
+        "image_post_offset_1_minutes": off1,
+        "image_post_offset_2_minutes": off2,
+        "max_missed_cycles_per_tick": max_missed,
+    }
+
+
+def get_workspace_slot_lists(workspace: Workspace) -> tuple[list[str], list[str]]:
+    raw_m = getattr(workspace, "morning_reel_slots", None)
+    raw_e = getattr(workspace, "evening_reel_slots", None)
+    m_list = raw_m if isinstance(raw_m, list) and raw_m else default_morning_reel_slots()
+    e_list = raw_e if isinstance(raw_e, list) and raw_e else default_evening_reel_slots()
+    try:
+        return validate_reel_slot_times(list(m_list), list(e_list))
+    except ValueError:
+        return default_morning_reel_slots(), default_evening_reel_slots()
+
+
+def resolve_reel_batch(when: datetime | None = None) -> str:
+    ref = when or timezone.now()
+    if not timezone.is_aware(ref):
+        ref = timezone.make_aware(ref, dt_timezone.utc)
+    now_ist = ref.astimezone(IST_TZ)
+    return DailyReelSlot.Batch.EVENING if now_ist.hour >= 15 else DailyReelSlot.Batch.MORNING
+
+
+def compute_rolling_cycle_specs(workspace: Workspace, slot_date_ist: date) -> list[dict[str, Any]]:
+    """
+    Build all rolling 24/7 IST->UTC slot specs for `slot_date_ist`.
+    With default interval=120, start=00:00, offsets=5 & 10:
+      Produces 12 cycles x 3 posts = 36 slots (12 Reels + 24 Image posts).
+    Enforces hard caps of 12 Reels and 24 Image posts per IST day.
+    """
+    interval = int(getattr(workspace, "cycle_interval_minutes", 120) or 120)
+    if interval not in _ALLOWED_INTERVAL_MINUTES:
+        interval = 120
+    start_str = str(getattr(workspace, "cycle_start_time_ist", "00:00") or "00:00").strip()
+    if not _TIME_HHMM_RE.match(start_str):
+        start_str = "00:00"
+    off1 = int(getattr(workspace, "image_post_offset_1_minutes", 5) if getattr(workspace, "image_post_offset_1_minutes", None) is not None else 5)
+    off2 = int(getattr(workspace, "image_post_offset_2_minutes", 10) if getattr(workspace, "image_post_offset_2_minutes", None) is not None else 10)
+    if off1 < 0 or off1 >= interval:
+        off1 = min(5, interval - 2)
+    if off2 < 0 or off2 >= interval or off2 == off1:
+        off2 = min(off1 + 5, interval - 1)
+
+    max_reels = get_max_auto_reels_daily()
+    max_images = get_max_auto_images_daily()
+    start_hh, start_mm = (int(x) for x in start_str.split(":", 1))
+    day_start_ist = datetime(slot_date_ist.year, slot_date_ist.month, slot_date_ist.day, start_hh, start_mm, 0, tzinfo=IST_TZ)
+    day_end_ist = datetime.combine(slot_date_ist + timedelta(days=1), time(0, 0, 0), tzinfo=IST_TZ)
+
+    specs: list[dict[str, Any]] = []
+    cycle_num = 1
+    slot_idx = 1
+    reels_added = 0
+    images_added = 0
+    cursor_ist = day_start_ist
+    while cursor_ist < day_end_ist and cycle_num <= 12 and (reels_added < max_reels or images_added < max_images):
+        cycle_utc = cursor_ist.astimezone(dt_timezone.utc)
+        if reels_added < max_reels:
+            specs.append(
+                {
+                    "batch": DailyReelSlot.Batch.ROLLING,
+                    "cycle_index": cycle_num,
+                    "cycle_start_utc": cycle_utc,
+                    "post_type": ContentDraft.PostType.REEL,
+                    "slot_index": slot_idx,
+                    "slot_time_ist": cursor_ist.strftime("%H:%M"),
+                    "scheduled_for": cycle_utc,
+                }
+            )
+            reels_added += 1
+            slot_idx += 1
+
+        for off_min in sorted([off1, off2]):
+            if images_added >= max_images:
+                break
+            img_ist = cursor_ist + timedelta(minutes=off_min)
+            if img_ist.date() != slot_date_ist:
+                continue
+            specs.append(
+                {
+                    "batch": DailyReelSlot.Batch.ROLLING,
+                    "cycle_index": cycle_num,
+                    "cycle_start_utc": cycle_utc,
+                    "post_type": ContentDraft.PostType.IMAGE,
+                    "slot_index": slot_idx,
+                    "slot_time_ist": img_ist.strftime("%H:%M"),
+                    "scheduled_for": img_ist.astimezone(dt_timezone.utc),
+                }
+            )
+            images_added += 1
+            slot_idx += 1
+
+        cycle_num += 1
+        cursor_ist += timedelta(minutes=interval)
+
+    return specs
+
+
+def ensure_daily_reel_slots(
+    workspace: Workspace,
+    *,
+    slot_date_ist: date | None = None,
+    now: datetime | None = None,
+) -> list[DailyReelSlot]:
+    """
+    Transactionally and idempotently materialize all daily IST slots for `workspace`:
+    - `rolling_24_7` (default): 36 slots (12 Reels + 24 Image posts across 12 two-hour cycles).
+    - `fixed_batches`: legacy 10 Reel slots (5 morning + 5 evening).
+    """
+    target_date = slot_date_ist or get_ist_date(now)
+    date_tag = target_date.strftime("%Y-%m-%d")
+    mode = getattr(workspace, "schedule_mode", Workspace.ScheduleMode.ROLLING_24_7)
+
+    if mode == Workspace.ScheduleMode.FIXED_BATCHES:
+        morning_slots, evening_slots = get_workspace_slot_lists(workspace)
+        slot_specs: list[dict[str, Any]] = []
+        idx = 1
+        for hhmm in morning_slots:
+            sched_utc = resolve_slot_utc(target_date, hhmm)
+            slot_specs.append(
+                {
+                    "batch": DailyReelSlot.Batch.MORNING,
+                    "cycle_index": idx,
+                    "cycle_start_utc": sched_utc,
+                    "post_type": ContentDraft.PostType.REEL,
+                    "slot_index": idx,
+                    "slot_time_ist": hhmm,
+                    "scheduled_for": sched_utc,
+                }
+            )
+            idx += 1
+        for hhmm in evening_slots:
+            sched_utc = resolve_slot_utc(target_date, hhmm)
+            slot_specs.append(
+                {
+                    "batch": DailyReelSlot.Batch.EVENING,
+                    "cycle_index": idx,
+                    "cycle_start_utc": sched_utc,
+                    "post_type": ContentDraft.PostType.REEL,
+                    "slot_index": idx,
+                    "slot_time_ist": hhmm,
+                    "scheduled_for": sched_utc,
+                }
+            )
+            idx += 1
+    else:
+        slot_specs = compute_rolling_cycle_specs(workspace, target_date)
+
+    results: list[DailyReelSlot] = []
+    with transaction.atomic():
+        for spec in slot_specs:
+            compact_time = spec["slot_time_ist"].replace(":", "")
+            pt = spec["post_type"]
+            idem_key = f"slot:{workspace.id}:{date_tag}:{compact_time}:{pt}"
+            try:
+                slot, created = DailyReelSlot.objects.get_or_create(
+                    idempotency_key=idem_key,
+                    defaults={
+                        "workspace": workspace,
+                        "slot_date_ist": target_date,
+                        "batch": spec["batch"],
+                        "post_type": pt,
+                        "cycle_index": spec["cycle_index"],
+                        "cycle_start_utc": spec["cycle_start_utc"],
+                        "slot_index": spec["slot_index"],
+                        "slot_time_ist": spec["slot_time_ist"],
+                        "scheduled_for": spec["scheduled_for"],
+                        "status": DailyReelSlot.Status.PENDING,
+                    },
+                )
+            except IntegrityError:
+                slot = (
+                    DailyReelSlot.objects.filter(idempotency_key=idem_key).first()
+                    or DailyReelSlot.objects.filter(
+                        workspace=workspace,
+                        slot_date_ist=target_date,
+                        slot_time_ist=spec["slot_time_ist"],
+                        post_type=pt,
+                    ).first()
+                )
+                created = False
+            if slot is not None:
+                if not created and slot.status in {DailyReelSlot.Status.PENDING, DailyReelSlot.Status.PREPARING}:
+                    changed: list[str] = []
+                    for field_name in ("slot_index", "scheduled_for", "batch", "cycle_index", "cycle_start_utc"):
+                        if getattr(slot, field_name) != spec[field_name]:
+                            setattr(slot, field_name, spec[field_name])
+                            changed.append(field_name)
+                    if changed:
+                        changed.append("updated_at")
+                        slot.save(update_fields=changed)
+                results.append(slot)
+    results.sort(key=lambda s: (s.scheduled_for, s.slot_index))
+    return results
+
+
+def is_article_eligible_for_auto_reel(article: NewsArticle) -> tuple[bool, str]:
+    """Check whether an article satisfies factual verification and safety rules for auto selection."""
+    if article.is_duplicate:
+        return False, "Article is marked as duplicate."
+    if article.editorial_status == NewsArticle.EditorialStatus.REJECTED:
+        return False, "Article was rejected by editorial review."
+    if article.is_sensitive:
+        return False, "Sensitive story requires human editorial review."
+    if article.verification_status in _BLOCKED_VERIFICATION_STATUSES:
+        return False, f"Verification status '{article.verification_status}' requires editorial review."
+    if article.verification_status not in _ELIGIBLE_VERIFICATION_STATUSES:
+        return False, f"Verification status '{article.verification_status}' is not eligible."
+    return True, ""
+
+
+def select_batch_articles(
+    workspace: Workspace,
+    batch: str,
+    *,
+    limit: int = 5,
+    slot_date_ist: date | None = None,
+    lookback_days: int = 3,
+    now: datetime | None = None,
+) -> list[NewsArticle]:
+    """
+    Select up to `limit` unique, eligible, non-repeated stories.
+    Prevents duplicates and excludes stories already assigned in recent DailyReelSlots.
+    """
+    del batch
+    check_now = now or timezone.now()
+    if not timezone.is_aware(check_now):
+        check_now = timezone.make_aware(check_now, dt_timezone.utc)
+    target_date = slot_date_ist or get_ist_date(check_now)
+    batch_cap = max(1, min(int(limit or 5), 10))
+
+    recent_cutoff_date = target_date - timedelta(days=max(1, lookback_days))
+    used_article_ids = set(
+        DailyReelSlot.objects.filter(
+            workspace=workspace,
+            slot_date_ist__gte=recent_cutoff_date,
+            article__isnull=False,
+        )
+        .exclude(status=DailyReelSlot.Status.SKIPPED)
+        .values_list("article_id", flat=True)
+    )
+    used_hashes: set[str] = set()
+    used_urls: set[str] = set()
+    if used_article_ids:
+        for chash, curl in NewsArticle.objects.filter(id__in=used_article_ids).values_list("content_hash", "canonical_url"):
+            if chash:
+                used_hashes.add(chash)
+            if curl:
+                used_urls.add(curl)
+
+    ranked_pool: list[NewsArticle] = []
+    seen_ids: set[Any] = set()
+    for sel in (
+        DailyNewsSelection.objects.select_related("article")
+        .filter(workspace=workspace, selection_date=target_date)
+        .order_by("rank")
+    ):
+        if sel.article_id not in seen_ids:
+            ranked_pool.append(sel.article)
+            seen_ids.add(sel.article_id)
+
+    fallback_qs = (
+        NewsArticle.objects.filter(
+            workspace=workspace,
+            is_duplicate=False,
+            published_at__gte=check_now - timedelta(hours=36),
+        )
+        .exclude(editorial_status=NewsArticle.EditorialStatus.REJECTED)
+        .order_by("-rank_score", "-published_at")[:80]
+    )
+    for art in fallback_qs:
+        if art.id not in seen_ids:
+            ranked_pool.append(art)
+            seen_ids.add(art.id)
+
+    selected: list[NewsArticle] = []
+    for art in ranked_pool:
+        if len(selected) >= batch_cap:
+            break
+        if art.id in used_article_ids:
+            continue
+        if art.content_hash and art.content_hash in used_hashes:
+            continue
+        if art.canonical_url and art.canonical_url in used_urls:
+            continue
+        eligible, _ = is_article_eligible_for_auto_reel(art)
+        if not eligible:
+            continue
+        selected.append(art)
+        used_article_ids.add(art.id)
+        if art.content_hash:
+            used_hashes.add(art.content_hash)
+        if art.canonical_url:
+            used_urls.add(art.canonical_url)
+
+    return selected
+
+
+def count_video_projects_today_ist(workspace: Workspace, now: datetime | None = None) -> int:
+    start_utc, end_utc = ist_day_bounds_utc(get_ist_date(now))
+    return VideoProject.objects.filter(
+        workspace=workspace,
+        created_at__gte=start_utc,
+        created_at__lt=end_utc,
+    ).exclude(status=VideoProject.Status.CANCELLED).count()
+
+
+def count_image_assets_today_ist(workspace: Workspace, now: datetime | None = None) -> int:
+    start_utc, end_utc = ist_day_bounds_utc(get_ist_date(now))
+    return MediaAsset.objects.filter(
+        workspace=workspace,
+        asset_type=MediaAsset.AssetType.IMAGE,
+        created_at__gte=start_utc,
+        created_at__lt=end_utc,
+    ).count()
+
+
+def _pick_tamil_voice(workspace: Workspace) -> VoiceConfiguration | None:
+    preferred = VoiceConfiguration.objects.filter(
+        workspace=workspace, language="ta", voice_id="ta-IN-PallaviNeural"
+    ).first()
+    if preferred:
+        return preferred
+    return (
+        VoiceConfiguration.objects.filter(workspace=workspace, language="ta")
+        .order_by("created_at", "name")
+        .first()
+    )
+
+
+def _discover_wikimedia_if_needed(workspace: Workspace, article: NewsArticle) -> None:
+    rights_status = get_article_effective_rights_status(article)
+    if (
+        getattr(workspace, "auto_discover_licensed_images", True)
+        and not bool(getattr(article, "text_only_approved", False))
+        and rights_status not in {"authorized", "text_only_approved"}
+    ):
+        try:
+            discover_and_apply_licensed_image(article, timeout=8, validate_remote_bytes=True)
+            article.refresh_from_db()
+        except Exception as exc:
+            logger.warning("Wikimedia discovery skipped for article %s: %s", article.id, exc)
+
+
+def _ensure_tamil_summary(article: NewsArticle) -> NewsSummary | None:
+    from apps.ai_agents.services import summarize_article_with_gemini
+
+    summary = NewsSummary.objects.filter(article=article, language="ta").first()
+    if not summary:
+        try:
+            summary = summarize_article_with_gemini(article, language="ta")
+        except Exception as exc:
+            logger.warning("Tamil Gemini summary fallback for article %s: %s", article.id, exc)
+    return summary
+
+
+def _create_single_article_tamil_reel_project(
+    workspace: Workspace,
+    article: NewsArticle,
+    slot: DailyReelSlot,
+) -> VideoProject:
+    """
+    Create ONE individual 1080x1920 (9:16) Tamil VideoProject for a single article.
+    Uses existing Wikimedia-verified photo metadata or text-only graphic mode strictly when approved.
+    """
+    from apps.ai_agents.services import generate_video_script
+    from apps.videos.urls import _build_deterministic_scenes, _ensure_workspace_default_voices
+
+    _ensure_workspace_default_voices(workspace)
+    voice_cfg = _pick_tamil_voice(workspace)
+    template_id = pick_default_template_id("ta", video_type="single", category=article.category or "")
+
+    _discover_wikimedia_if_needed(workspace, article)
+    summary = _ensure_tamil_summary(article)
+
+    opening_hook = ""
+    narration_script = ""
+    scene_payloads: list[dict[str, Any]] = []
+    try:
+        script = generate_video_script(workspace, [article], language="ta", target_seconds=35)
+        opening_hook = script.opening_hook
+        narration_script = script.narration_script
+        for idx, sc in enumerate(script.scenes[:5]):
+            scene_payloads.append(
+                {
+                    "order_index": idx,
+                    "headline": str(sc.headline or (summary.headline if summary else article.title))[:200],
+                    "on_screen_text": str(sc.on_screen_text or "")[:400],
+                    "narration_text": str(sc.narration_text or sc.headline or article.title)[:800],
+                    "visual_instruction": str(sc.visual_instruction or "")[:255],
+                    "duration_seconds": max(3.0, min(15.0, float(sc.duration_seconds or 6.0))),
+                    "source_credit": str(sc.source_credit or article.image_credit or article.publisher_name)[:180],
+                }
+            )
+    except Exception as exc:
+        logger.warning("Tamil script generation fallback for article %s: %s", article.id, exc)
+        det = _build_deterministic_scenes([article], "ta", 35)
+        opening_hook = str(det.get("opening_hook") or "")
+        narration_script = str(det.get("narration_script") or "")
+        for idx, sc in enumerate(det.get("scenes") or []):
+            scene_payloads.append(
+                {
+                    "order_index": idx,
+                    "headline": str(sc.get("headline") or article.title)[:200],
+                    "on_screen_text": str(sc.get("on_screen_text") or "")[:400],
+                    "narration_text": str(sc.get("narration_text") or article.title)[:800],
+                    "visual_instruction": str(sc.get("visual_instruction") or "")[:255],
+                    "duration_seconds": max(3.0, min(15.0, float(sc.get("duration_seconds") or 6.0))),
+                    "source_credit": str(sc.get("source_credit") or article.image_credit or article.publisher_name)[:180],
+                }
+            )
+
+    text_only_approved = bool(getattr(article, "text_only_approved", False))
+    design_settings: dict[str, Any] = {
+        "text_only_approved": text_only_approved,
+        "daily_reel_slot_id": str(slot.id),
+        "slot_time_ist": slot.slot_time_ist,
+        "slot_batch": slot.batch,
+        "cycle_index": slot.cycle_index,
+        "brand_label": "ISMA TAMIL NEWS",
+    }
+    if text_only_approved:
+        design_settings["background_image_url"] = ""
+        design_settings["scene_image_overrides"] = {}
+
+    project_title = (summary.headline if summary else article.title)[:200]
+    project = VideoProject.objects.create(
+        workspace=workspace,
+        title=project_title,
+        video_type="single",
+        language="ta",
+        target_duration_seconds=35,
+        aspect_ratio="9:16",
+        fps=30,
+        bitrate="5000k",
+        template_id=template_id,
+        design_settings=design_settings,
+        voice_config=voice_cfg,
+        opening_hook=opening_hook,
+        narration_script=narration_script,
+        status=VideoProject.Status.QUEUED,
+    )
+    project.source_articles.add(article)
+    for sc in scene_payloads:
+        VideoScene.objects.create(
+            project=project,
+            source_article=article,
+            order_index=sc["order_index"],
+            headline=sc["headline"],
+            on_screen_text=sc["on_screen_text"],
+            narration_text=sc["narration_text"],
+            visual_instruction=sc["visual_instruction"],
+            duration_seconds=sc["duration_seconds"],
+            transition="crossfade",
+            source_credit=sc["source_credit"],
+        )
+    return project
+
+
+def prepare_cycle_content(
+    workspace: Workspace,
+    *,
+    cycle_index: int | None = None,
+    slot_date_ist: date | None = None,
+    dry_run: bool | None = True,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """
+    Prepare the upcoming (or specified) 2-hour cycle's 3 distinct slots:
+      - 1 individual 1080x1920 Tamil Reel (RENDER_VIDEO)
+      - 2 individual branded Tamil Image posts (RENDER_IMAGE, limit=1 each)
+    Strictly honors MAX_VIDEOS_DAILY, MAX_IMAGES_DAILY, deduplication, and rights safeguards.
+    """
+    check_now = now or timezone.now()
+    if not timezone.is_aware(check_now):
+        check_now = timezone.make_aware(check_now, dt_timezone.utc)
+    target_date = slot_date_ist or get_ist_date(check_now)
+    effective_dry_run = is_dry_run_enforced(dry_run)
+
+    slots = ensure_daily_reel_slots(workspace, slot_date_ist=target_date, now=check_now)
+    lead_minutes = int(getattr(settings, "CYCLE_PREPARE_LEAD_MINUTES", 35) or 35)
+
+    # Pick target cycle: explicit cycle_index OR earliest cycle with pending unassigned slots
+    # whose start is either upcoming within lead window or currently active.
+    if cycle_index is not None:
+        target_cycle = int(cycle_index)
+    else:
+        upcoming_pending = [
+            s
+            for s in slots
+            if s.status == DailyReelSlot.Status.PENDING
+            and s.article_id is None
+            and s.scheduled_for >= check_now - timedelta(minutes=15)
+            and s.scheduled_for <= check_now + timedelta(minutes=lead_minutes + 120)
+        ]
+        if not upcoming_pending:
+            upcoming_pending = [
+                s
+                for s in slots
+                if s.status == DailyReelSlot.Status.PENDING
+                and s.article_id is None
+                and s.scheduled_for >= check_now - timedelta(minutes=15)
+            ]
+        target_cycle = upcoming_pending[0].cycle_index if upcoming_pending else 0
+
+    cycle_slots = [
+        s
+        for s in slots
+        if s.cycle_index == target_cycle
+        and s.status == DailyReelSlot.Status.PENDING
+        and s.article_id is None
+    ]
+    if not cycle_slots:
+        return {
+            "workspace_id": str(workspace.id),
+            "slot_date_ist": target_date.isoformat(),
+            "cycle_index": target_cycle,
+            "dry_run": effective_dry_run,
+            "total_slots": len(slots),
+            "prepared_count": 0,
+            "reels_prepared": 0,
+            "images_prepared": 0,
+            "skipped_count": 0,
+            "slots": [],
+            "reason": "No unassigned pending slots for this cycle.",
+        }
+
+    max_videos_daily = max(1, int(getattr(settings, "MAX_VIDEOS_DAILY", 12) or 12))
+    max_images_daily = max(1, int(getattr(settings, "MAX_IMAGES_DAILY", 24) or 24))
+    videos_used = count_video_projects_today_ist(workspace, now=check_now)
+    images_used = count_image_assets_today_ist(workspace, now=check_now)
+    video_quota = max(0, max_videos_daily - videos_used)
+    image_quota = max(0, max_images_daily - images_used)
+
+    # Select distinct verified stories — 1 per slot (default 3 distinct stories per cycle)
+    articles = select_batch_articles(
+        workspace,
+        DailyReelSlot.Batch.ROLLING,
+        limit=len(cycle_slots),
+        slot_date_ist=target_date,
+        now=check_now,
+    )
+
+    prepared_reels = 0
+    prepared_images = 0
+    skipped_count = 0
+    updated_slots: list[dict[str, Any]] = []
+
+    for idx, slot in enumerate(cycle_slots):
+        if slot.post_type == ContentDraft.PostType.REEL and video_quota <= 0:
+            slot.status = DailyReelSlot.Status.SKIPPED
+            slot.skip_or_error_reason = f"Daily video render limit reached (MAX_VIDEOS_DAILY={max_videos_daily})."
+            slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
+            skipped_count += 1
+            updated_slots.append({"slot_id": str(slot.id), "post_type": slot.post_type, "slot_time_ist": slot.slot_time_ist, "status": slot.status, "reason": slot.skip_or_error_reason})
+            continue
+        if slot.post_type == ContentDraft.PostType.IMAGE and image_quota <= 0:
+            slot.status = DailyReelSlot.Status.SKIPPED
+            slot.skip_or_error_reason = f"Daily image render limit reached (MAX_IMAGES_DAILY={max_images_daily})."
+            slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
+            skipped_count += 1
+            updated_slots.append({"slot_id": str(slot.id), "post_type": slot.post_type, "slot_time_ist": slot.slot_time_ist, "status": slot.status, "reason": slot.skip_or_error_reason})
+            continue
+        if idx >= len(articles):
+            slot.status = DailyReelSlot.Status.SKIPPED
+            slot.skip_or_error_reason = "No eligible unique verified article available for this cycle slot."
+            slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
+            skipped_count += 1
+            updated_slots.append({"slot_id": str(slot.id), "post_type": slot.post_type, "slot_time_ist": slot.slot_time_ist, "status": slot.status, "reason": slot.skip_or_error_reason})
+            continue
+
+        article = articles[idx]
+        with transaction.atomic():
+            locked_slot = DailyReelSlot.objects.select_for_update().get(id=slot.id)
+            if locked_slot.article_id is not None:
+                continue
+
+            if locked_slot.post_type == ContentDraft.PostType.REEL:
+                project = _create_single_article_tamil_reel_project(workspace, article, locked_slot)
+                locked_slot.article = article
+                locked_slot.video_project = project
+                locked_slot.status = DailyReelSlot.Status.RENDERING
+                locked_slot.skip_or_error_reason = ""
+                locked_slot.save(update_fields=["article", "video_project", "status", "skip_or_error_reason", "updated_at"])
+
+                AutomationJob.objects.get_or_create(
+                    idempotency_key=f"reel_render:{locked_slot.id}",
+                    defaults={
+                        "workspace": workspace,
+                        "job_type": AutomationJob.JobType.RENDER_VIDEO,
+                        "payload": {
+                            "video_project_id": str(project.id),
+                            "article_ids": [str(article.id)],
+                            "template_id": project.template_id,
+                            "language": "ta",
+                            "dry_run": effective_dry_run,
+                            "schedule": not effective_dry_run,
+                            "daily_reel_slot_id": str(locked_slot.id),
+                            "slot_scheduled_for": to_utc_iso(locked_slot.scheduled_for),
+                        },
+                        "status": AutomationJob.Status.QUEUED,
+                        "priority": 2,
+                        "run_after": check_now,
+                    },
+                )
+                video_quota -= 1
+                prepared_reels += 1
+                updated_slots.append(
+                    {
+                        "slot_id": str(locked_slot.id),
+                        "post_type": locked_slot.post_type,
+                        "slot_time_ist": locked_slot.slot_time_ist,
+                        "status": locked_slot.status,
+                        "article_id": str(article.id),
+                        "video_project_id": str(project.id),
+                    }
+                )
+            else:
+                _discover_wikimedia_if_needed(workspace, article)
+                _ensure_tamil_summary(article)
+                locked_slot.article = article
+                locked_slot.status = DailyReelSlot.Status.RENDERING
+                locked_slot.skip_or_error_reason = ""
+                locked_slot.save(update_fields=["article", "status", "skip_or_error_reason", "updated_at"])
+
+                AutomationJob.objects.get_or_create(
+                    idempotency_key=f"img_render:{locked_slot.id}",
+                    defaults={
+                        "workspace": workspace,
+                        "job_type": AutomationJob.JobType.RENDER_IMAGE,
+                        "payload": {
+                            "article_ids": [str(article.id)],
+                            "limit": 1,
+                            "format": "1080x1350",
+                            "language": "ta",
+                            "dry_run": effective_dry_run,
+                            "schedule": not effective_dry_run,
+                            "daily_reel_slot_id": str(locked_slot.id),
+                            "slot_scheduled_for": to_utc_iso(locked_slot.scheduled_for),
+                            "cycle_index": locked_slot.cycle_index,
+                            "date_label": target_date.strftime("%d %b %Y"),
+                        },
+                        "status": AutomationJob.Status.QUEUED,
+                        "priority": 2,
+                        "run_after": check_now,
+                    },
+                )
+                image_quota -= 1
+                prepared_images += 1
+                updated_slots.append(
+                    {
+                        "slot_id": str(locked_slot.id),
+                        "post_type": locked_slot.post_type,
+                        "slot_time_ist": locked_slot.slot_time_ist,
+                        "status": locked_slot.status,
+                        "article_id": str(article.id),
+                    }
+                )
+
+    return {
+        "workspace_id": str(workspace.id),
+        "slot_date_ist": target_date.isoformat(),
+        "cycle_index": target_cycle,
+        "dry_run": effective_dry_run,
+        "total_slots": len(slots),
+        "prepared_count": prepared_reels + prepared_images,
+        "reels_prepared": prepared_reels,
+        "images_prepared": prepared_images,
+        "skipped_count": skipped_count,
+        "max_videos_daily": max_videos_daily,
+        "max_images_daily": max_images_daily,
+        "videos_created_today": videos_used + prepared_reels,
+        "images_created_today": images_used + prepared_images,
+        "slots": updated_slots,
+    }
+
+
+def prepare_daily_batch_reels(
+    workspace: Workspace,
+    *,
+    batch: str | None = None,
+    slot_date_ist: date | None = None,
+    dry_run: bool | None = True,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """
+    Backwards-compatible entry point:
+    - In `rolling_24_7` mode, delegates to `prepare_cycle_content` (1 Reel + 2 Images per 2-hour cycle).
+    - In `fixed_batches` mode, preserves the legacy morning/evening 5-Reel batch preparation.
+    """
+    mode = getattr(workspace, "schedule_mode", Workspace.ScheduleMode.ROLLING_24_7)
+    if mode == Workspace.ScheduleMode.ROLLING_24_7 and batch not in {DailyReelSlot.Batch.MORNING, DailyReelSlot.Batch.EVENING}:
+        return prepare_cycle_content(workspace, slot_date_ist=slot_date_ist, dry_run=dry_run, now=now)
+
+    check_now = now or timezone.now()
+    if not timezone.is_aware(check_now):
+        check_now = timezone.make_aware(check_now, dt_timezone.utc)
+    target_date = slot_date_ist or get_ist_date(check_now)
+    target_batch = batch if batch in {DailyReelSlot.Batch.MORNING, DailyReelSlot.Batch.EVENING} else resolve_reel_batch(check_now)
+    effective_dry_run = is_dry_run_enforced(dry_run)
+
+    slots = ensure_daily_reel_slots(workspace, slot_date_ist=target_date, now=check_now)
+    batch_slots = [s for s in slots if s.batch == target_batch and s.post_type == ContentDraft.PostType.REEL]
+    pending_slots = [s for s in batch_slots if s.status == DailyReelSlot.Status.PENDING and s.article_id is None]
+
+    if not pending_slots:
+        return {
+            "workspace_id": str(workspace.id),
+            "slot_date_ist": target_date.isoformat(),
+            "batch": target_batch,
+            "dry_run": effective_dry_run,
+            "total_slots": len(slots),
+            "batch_slots": len(batch_slots),
+            "prepared_count": 0,
+            "skipped_count": 0,
+            "max_videos_daily": int(getattr(settings, "MAX_VIDEOS_DAILY", 12) or 12),
+            "videos_created_today": count_video_projects_today_ist(workspace, now=check_now),
+            "reason": "No unassigned pending slots in this batch.",
+            "slots": [],
+        }
+
+    max_videos_daily = max(1, int(getattr(settings, "MAX_VIDEOS_DAILY", 12) or 12))
+    used_today = count_video_projects_today_ist(workspace, now=check_now)
+    remaining_video_quota = max(0, max_videos_daily - used_today)
+    batch_limit = min(len(pending_slots), int(getattr(workspace, "daily_batch_size", 5) or 5), 5)
+
+    articles = select_batch_articles(
+        workspace,
+        target_batch,
+        limit=batch_limit,
+        slot_date_ist=target_date,
+        now=check_now,
+    )
+
+    prepared_count = 0
+    skipped_count = 0
+    updated_slots: list[dict[str, Any]] = []
+
+    for idx, slot in enumerate(pending_slots):
+        if remaining_video_quota <= 0:
+            slot.status = DailyReelSlot.Status.SKIPPED
+            slot.skip_or_error_reason = f"Daily video render limit reached (MAX_VIDEOS_DAILY={max_videos_daily})."
+            slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
+            skipped_count += 1
+            updated_slots.append({"slot_id": str(slot.id), "slot_time_ist": slot.slot_time_ist, "status": slot.status, "reason": slot.skip_or_error_reason})
+            continue
+        if idx >= len(articles):
+            slot.status = DailyReelSlot.Status.SKIPPED
+            slot.skip_or_error_reason = "No eligible unique verified article available for this slot."
+            slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
+            skipped_count += 1
+            updated_slots.append({"slot_id": str(slot.id), "slot_time_ist": slot.slot_time_ist, "status": slot.status, "reason": slot.skip_or_error_reason})
+            continue
+
+        article = articles[idx]
+        with transaction.atomic():
+            locked_slot = DailyReelSlot.objects.select_for_update().get(id=slot.id)
+            if locked_slot.article_id is not None:
+                continue
+            project = _create_single_article_tamil_reel_project(workspace, article, locked_slot)
+            locked_slot.article = article
+            locked_slot.video_project = project
+            locked_slot.status = DailyReelSlot.Status.RENDERING
+            locked_slot.skip_or_error_reason = ""
+            locked_slot.save(update_fields=["article", "video_project", "status", "skip_or_error_reason", "updated_at"])
+
+            AutomationJob.objects.get_or_create(
+                idempotency_key=f"reel_render:{locked_slot.id}",
+                defaults={
+                    "workspace": workspace,
+                    "job_type": AutomationJob.JobType.RENDER_VIDEO,
+                    "payload": {
+                        "video_project_id": str(project.id),
+                        "article_ids": [str(article.id)],
+                        "template_id": project.template_id,
+                        "language": "ta",
+                        "dry_run": effective_dry_run,
+                        "schedule": not effective_dry_run,
+                        "daily_reel_slot_id": str(locked_slot.id),
+                        "slot_scheduled_for": to_utc_iso(locked_slot.scheduled_for),
+                    },
+                    "status": AutomationJob.Status.QUEUED,
+                    "priority": 2,
+                    "run_after": check_now,
+                },
+            )
+            remaining_video_quota -= 1
+            prepared_count += 1
+            updated_slots.append(
+                {
+                    "slot_id": str(locked_slot.id),
+                    "slot_time_ist": locked_slot.slot_time_ist,
+                    "status": locked_slot.status,
+                    "article_id": str(article.id),
+                    "video_project_id": str(project.id),
+                }
+            )
+
+    return {
+        "workspace_id": str(workspace.id),
+        "slot_date_ist": target_date.isoformat(),
+        "batch": target_batch,
+        "dry_run": effective_dry_run,
+        "total_slots": len(slots),
+        "batch_slots": len(batch_slots),
+        "prepared_count": prepared_count,
+        "skipped_count": skipped_count,
+        "max_videos_daily": max_videos_daily,
+        "videos_created_today": used_today + prepared_count,
+        "slots": updated_slots,
+    }
+
+
+def evaluate_slot_auto_approval(
+    workspace: Workspace,
+    article: NewsArticle | None,
+    *,
+    rendered_unauthorized_photo: bool = False,
+) -> tuple[bool, str]:
+    """
+    Strictly evaluate whether a rendered Reel/Image draft may be auto-approved & scheduled for its slot.
+    Never fabricates permission, never bypasses sensitive/unverified checks or image-rights checks.
+    """
+    if rendered_unauthorized_photo:
+        return False, "Rendered media contains an unresolved or rejected photo."
+    if workspace.automation_paused:
+        return False, "Workspace automation is paused."
+    if not getattr(workspace, "auto_approve_verified_content", False):
+        return False, "Workspace auto-approval opt-in is disabled; awaiting editorial review."
+    if workspace.automation_mode != Workspace.AutomationMode.AUTOMATIC:
+        return False, "Workspace is not in Fully Automatic mode; awaiting editorial review."
+    if article is None:
+        return False, "No linked source article found."
+    ok_article, article_reason = is_article_eligible_for_auto_reel(article)
+    if not ok_article:
+        return False, article_reason
+    ok_rights, rights_reason = check_article_rights_for_publishing(article)
+    if not ok_rights:
+        return False, rights_reason
+    return True, ""
+
+
+def sync_slot_after_render(
+    video_project: VideoProject | None,
+    draft: ContentDraft | None,
+    *,
+    slot_id: str | None = None,
+    rendered_unauthorized_photo: bool = False,
+    dry_run: bool = True,
+    now: datetime | None = None,
+) -> DailyReelSlot | None:
+    """
+    Link rendered VideoProject/Image ContentDraft to its DailyReelSlot and schedule strictly at
+    slot.scheduled_for when auto-approval policy and all safety checks pass.
+    """
+    if not draft:
+        return None
+    slot = None
+    if slot_id:
+        slot = (
+            DailyReelSlot.objects.select_related("workspace", "article", "scheduled_post")
+            .filter(id=slot_id, workspace_id=draft.workspace_id)
+            .first()
+        )
+    if not slot and video_project:
+        slot = (
+            DailyReelSlot.objects.select_related("workspace", "article", "scheduled_post")
+            .filter(video_project=video_project)
+            .first()
+        )
+    if not slot:
+        return None
+
+    check_now = now or timezone.now()
+    if not timezone.is_aware(check_now):
+        check_now = timezone.make_aware(check_now, dt_timezone.utc)
+    ws = slot.workspace
+    slot.draft = draft
+
+    can_auto_approve, block_reason = evaluate_slot_auto_approval(
+        ws,
+        slot.article,
+        rendered_unauthorized_photo=rendered_unauthorized_photo,
+    )
+    if dry_run:
+        slot.status = DailyReelSlot.Status.AWAITING_REVIEW
+        slot.skip_or_error_reason = block_reason or "Dry-run mode active; draft prepared for review."
+        slot.save(update_fields=["draft", "status", "skip_or_error_reason", "updated_at"])
+        return slot
+
+    if not can_auto_approve:
+        draft.status = ContentDraft.Status.AWAITING_REVIEW
+        draft.save(update_fields=["status", "updated_at"])
+        slot.status = DailyReelSlot.Status.AWAITING_REVIEW
+        slot.skip_or_error_reason = block_reason
+        slot.save(update_fields=["draft", "status", "skip_or_error_reason", "updated_at"])
+        return slot
+
+    ig_account = InstagramAccount.objects.filter(
+        workspace=ws,
+        status=InstagramAccount.Status.CONNECTED,
+        can_publish=True,
+    ).first()
+    if not ig_account:
+        draft.status = ContentDraft.Status.AWAITING_REVIEW
+        draft.save(update_fields=["status", "updated_at"])
+        slot.status = DailyReelSlot.Status.AWAITING_REVIEW
+        slot.skip_or_error_reason = "No connected publishable Instagram account."
+        slot.save(update_fields=["draft", "status", "skip_or_error_reason", "updated_at"])
+        return slot
+
+    # Keep exact slot.scheduled_for so delay metrics honestly measure lateness.
+    target_time = slot.scheduled_for
+    sched_key = hashlib.sha256(f"slot_sched:{slot.id}:{draft.id}".encode("utf-8")).hexdigest()[:64]
+    with transaction.atomic():
+        draft.status = ContentDraft.Status.SCHEDULED
+        draft.save(update_fields=["status", "updated_at"])
+        scheduled, _ = ScheduledPost.objects.get_or_create(
+            idempotency_key=sched_key,
+            defaults={
+                "workspace": ws,
+                "draft": draft,
+                "instagram_account": ig_account,
+                "scheduled_for": target_time,
+                "status": ContentDraft.Status.SCHEDULED,
+            },
+        )
+        slot.scheduled_post = scheduled
+        slot.status = (
+            DailyReelSlot.Status.CONTAINER_READY
+            if scheduled.ig_container_id and scheduled.container_status == "FINISHED"
+            else DailyReelSlot.Status.READY
+        )
+        slot.skip_or_error_reason = ""
+        slot.save(update_fields=["draft", "scheduled_post", "status", "skip_or_error_reason", "updated_at"])
+        ensure_publish_job_for_scheduled_post(scheduled, now=check_now, sync_existing=True)
+    return slot
+
+
+def execute_due_scheduled_publishes(
+    *,
+    worker_id: str = "cloudflare-direct",
+    max_publish: int | None = None,
+    prepare_containers: bool = True,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """
+    Direct authenticated publishing execution path called every minute by Cloudflare Worker.
+    Shares the exact same DB row locking, idempotency, reconciliation, preflight checks,
+    Instagram quota check, and hard daily IST caps (12 Reels, 24 Images, 36 total).
+
+    Safeguards:
+    - NEVER publishes before `scheduled_for` (UTC).
+    - NEVER publishes multiple missed batches at once (keeps newest eligible missed cycle,
+      skips older stale cycles cleanly so the account is never flooded).
+    - Preserves manually scheduled posts untouched (never skipped as stale missed cycles).
+    - NEVER blindly retries uncertain Instagram publish attempts.
+    """
+    check_now = now or timezone.now()
+    if not timezone.is_aware(check_now):
+        check_now = timezone.make_aware(check_now, dt_timezone.utc)
+    else:
+        check_now = check_now.astimezone(dt_timezone.utc)
+
+    env_dry_run = bool(getattr(settings, "DRY_RUN", True))
+    sched_live_ok = bool(is_scheduled_live_env_allowed())
+    run_limit = max(1, min(int(max_publish or getattr(settings, "MAX_PUBLISH_PER_RUN", 3) or 3), 5))
+    lead_minutes = int(getattr(settings, "CONTAINER_PREPARE_LEAD_MINUTES", 20) or 20)
+    max_missed_cycles = max(1, min(2, int(getattr(settings, "MAX_MISSED_CYCLES_PER_TICK", 1) or 1)))
+
+    report: dict[str, Any] = {
+        "checked_at_utc": to_utc_iso(check_now),
+        "checked_at_ist": format_ist(check_now),
+        "env_dry_run": env_dry_run,
+        "scheduled_live_ready": sched_live_ok,
+        "max_auto_reels_daily": get_max_auto_reels_daily(),
+        "max_auto_images_daily": get_max_auto_images_daily(),
+        "max_auto_posts_daily": get_max_auto_posts_daily(),
+        "containers_prepared": 0,
+        "published_count": 0,
+        "skipped_count": 0,
+        "skipped_stale_cycles": 0,
+        "failed_count": 0,
+        "uncertain_count": 0,
+        "results": [],
+    }
+
+    if not sched_live_ok:
+        report["reason"] = "Scheduled live publishing environment gates are disabled (DRY_RUN / ALLOW_LIVE_PUBLISHING / ENABLE_SCHEDULED_LIVE_PUBLISHING)."
+        return report
+
+    # 1. Pre-create Instagram media containers shortly before scheduled slot time (Reels only, never calls media_publish).
+    if prepare_containers:
+        prep_cutoff = check_now + timedelta(minutes=lead_minutes)
+        upcoming_qs = (
+            ScheduledPost.objects.select_related("workspace", "draft", "instagram_account")
+            .prefetch_related("draft__media_assets", "draft__articles")
+            .filter(
+                status=ContentDraft.Status.SCHEDULED,
+                scheduled_for__gt=check_now,
+                scheduled_for__lte=prep_cutoff,
+                reconciliation_required=False,
+                ig_container_id="",
+                workspace__automation_paused=False,
+                workspace__auto_prepare_ig_containers=True,
+                draft__post_type=ContentDraft.PostType.REEL,
+            )
+            .order_by("scheduled_for")[:5]
+        )
+        for sched in upcoming_qs:
+            try:
+                prep_res = prepare_ig_container_for_scheduled_post(sched, now=check_now)
+                if prep_res.get("prepared"):
+                    report["containers_prepared"] += 1
+                    report["results"].append(
+                        {
+                            "scheduled_post_id": str(sched.id),
+                            "action": "container_prepared",
+                            "ig_container_id": prep_res.get("ig_container_id", ""),
+                            "container_status": prep_res.get("container_status", ""),
+                        }
+                    )
+            except Exception as exc:
+                report["results"].append(
+                    {
+                        "scheduled_post_id": str(sched.id),
+                        "action": "container_prep_skipped",
+                        "reason": sanitize_meta_error(exc),
+                    }
+                )
+
+    # 2. Fetch due scheduled posts and prevent bursting multiple missed automated cycles at once.
+    all_due = list(
+        ScheduledPost.objects.select_related("workspace", "draft", "instagram_account")
+        .prefetch_related("draft__media_assets", "draft__articles")
+        .filter(
+            status=ContentDraft.Status.SCHEDULED,
+            scheduled_for__lte=check_now,
+            reconciliation_required=False,
+        )
+        .order_by("scheduled_for")[:30]
+    )
+
+    # Map automated ScheduledPosts to their DailyReelSlot cycle group.
+    slot_by_sched_id: dict[Any, DailyReelSlot] = {}
+    if all_due:
+        for sl in DailyReelSlot.objects.filter(scheduled_post_id__in=[s.id for s in all_due]):
+            slot_by_sched_id[sl.scheduled_post_id] = sl
+
+    ws_cycles: dict[Any, list[tuple[date, int]]] = {}
+    for sched in all_due:
+        sl = slot_by_sched_id.get(sched.id)
+        if not sl:
+            continue
+        key = (sl.slot_date_ist, sl.cycle_index)
+        bucket = ws_cycles.setdefault(sched.workspace_id, [])
+        if key not in bucket:
+            bucket.append(key)
+
+    allowed_cycles_by_ws: dict[Any, set[tuple[date, int]]] = {}
+    for ws_id, keys in ws_cycles.items():
+        # Sort newest first and permit at most max_missed_cycles_per_tick (default 1) cycle per tick.
+        keys.sort(reverse=True)
+        ws_obj = next((s.workspace for s in all_due if s.workspace_id == ws_id), None)
+        ws_cap = int(getattr(ws_obj, "max_missed_cycles_per_tick", max_missed_cycles) or max_missed_cycles)
+        cap = max(1, min(ws_cap, 2))
+        allowed_cycles_by_ws[ws_id] = set(keys[:cap])
+
+    eligible_to_publish: list[ScheduledPost] = []
+    for sched in all_due:
+        sl = slot_by_sched_id.get(sched.id)
+        if sl is not None:
+            key = (sl.slot_date_ist, sl.cycle_index)
+            if key not in allowed_cycles_by_ws.get(sched.workspace_id, set()):
+                # Stale missed cycle: skip cleanly so multiple missed batches are never published at once.
+                sl.status = DailyReelSlot.Status.SKIPPED
+                sl.skip_or_error_reason = (
+                    "Skipped stale missed cycle to prevent publishing multiple missed batches at once."
+                )
+                sl.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
+                sched.status = ContentDraft.Status.CANCELLED
+                sched.last_error = sl.skip_or_error_reason
+                sched.save(update_fields=["status", "last_error", "updated_at"])
+                report["skipped_count"] += 1
+                report["skipped_stale_cycles"] += 1
+                report["results"].append(
+                    {
+                        "scheduled_post_id": str(sched.id),
+                        "action": "skipped_stale_cycle",
+                        "reason": sl.skip_or_error_reason,
+                        "retryable": False,
+                    }
+                )
+                continue
+        eligible_to_publish.append(sched)
+
+    for sched in eligible_to_publish[:run_limit]:
+        try:
+            published = execute_scheduled_publish(
+                sched,
+                worker_id=worker_id,
+                dry_run=False,
+                live_publish_authorized=True,
+                require_explicit_approval=False,
+                check_schedule_time=True,
+                enforce_daily_reel_cap=True,
+                now=check_now,
+            )
+            sched.refresh_from_db(fields=["actual_published_at", "publish_delay_seconds"])
+            report["published_count"] += 1
+            report["results"].append(
+                {
+                    "scheduled_post_id": str(sched.id),
+                    "action": "published",
+                    "ig_media_id": published.ig_media_id,
+                    "permalink": published.permalink,
+                    "scheduled_for": to_utc_iso(sched.scheduled_for),
+                    "actual_published_at": to_utc_iso(sched.actual_published_at or published.published_at),
+                    "publish_delay_seconds": sched.publish_delay_seconds,
+                    "reconciled": published.reconciled_at is not None,
+                    "retryable": False,
+                }
+            )
+        except InstagramAPIError as exc:
+            err_cls = exc.error_class or "publish_error"
+            clean_err = sanitize_meta_error(exc)
+            if err_cls in {"uncertain_timeout", "reconciliation_required"}:
+                report["uncertain_count"] += 1
+                action = "deferred_uncertain"
+                retryable = False
+            elif err_cls in {
+                "not_due",
+                "paused",
+                "daily_cap_reached",
+                "ig_quota_exhausted",
+                "locked",
+                "already_published",
+                "dry_run",
+                "auth_gate",
+            }:
+                report["skipped_count"] += 1
+                action = f"skipped_{err_cls}"
+                retryable = err_cls == "ig_quota_exhausted"
+            else:
+                report["failed_count"] += 1
+                action = "failed"
+                retryable = bool(exc.recoverable)
+            report["results"].append(
+                {
+                    "scheduled_post_id": str(sched.id),
+                    "action": action,
+                    "error_class": err_cls,
+                    "reason": clean_err,
+                    "retryable": retryable,
+                }
+            )
+        except Exception as exc:
+            report["failed_count"] += 1
+            report["results"].append(
+                {
+                    "scheduled_post_id": str(sched.id),
+                    "action": "failed",
+                    "error_class": "unexpected_error",
+                    "reason": sanitize_meta_error(exc),
+                    "retryable": False,
+                }
+            )
+
+    return report
+
+
+def _fetch_ig_quota_safe(workspace: Workspace, published_total_today: int) -> dict[str, Any]:
+    account = InstagramAccount.objects.filter(
+        workspace=workspace,
+        status=InstagramAccount.Status.CONNECTED,
+        can_publish=True,
+    ).first()
+    if account:
+        try:
+            return InstagramGraphClient(account).get_content_publishing_limit()
+        except Exception as exc:
+            logger.debug("IG quota lookup fallback for workspace %s: %s", workspace.id, sanitize_meta_error(exc))
+    fallback_total = 50
+    return {
+        "quota_usage": published_total_today,
+        "quota_total": fallback_total,
+        "quota_remaining": max(0, fallback_total - published_total_today),
+        "quota_duration_seconds": 86400,
+        "source": "local_estimate",
+    }
+
+
+def get_daily_reel_dashboard(
+    workspace: Workspace,
+    *,
+    slot_date_ist: date | None = None,
+    now: datetime | None = None,
+    include_live_ig_quota: bool = True,
+) -> dict[str, Any]:
+    """Return full 24/7 Automation Dashboard metrics for a workspace's IST calendar day."""
+    check_now = now or timezone.now()
+    if not timezone.is_aware(check_now):
+        check_now = timezone.make_aware(check_now, dt_timezone.utc)
+    target_date = slot_date_ist or get_ist_date(check_now)
+    start_utc, end_utc = ist_day_bounds_utc(target_date)
+
+    slots = list(
+        DailyReelSlot.objects.select_related("article", "video_project", "draft", "scheduled_post")
+        .filter(workspace=workspace, slot_date_ist=target_date)
+        .order_by("scheduled_for", "slot_index")
+    )
+
+    news_collected = NewsArticle.objects.filter(
+        workspace=workspace,
+        created_at__gte=start_utc,
+        created_at__lt=end_utc,
+        is_duplicate=False,
+    ).count()
+
+    reels_published_total = count_published_reels_today_ist(workspace, now=check_now)
+    images_published_total = count_published_images_today_ist(workspace, now=check_now)
+    posts_published_total = count_published_posts_today_ist(workspace, now=check_now)
+    max_reels_cap = get_max_auto_reels_daily()
+    max_images_cap = get_max_auto_images_daily()
+    max_posts_cap = get_max_auto_posts_daily()
+    max_videos_daily = int(getattr(settings, "MAX_VIDEOS_DAILY", 12) or 12)
+    max_images_daily = int(getattr(settings, "MAX_IMAGES_DAILY", 24) or 24)
+    max_articles_daily = int(getattr(settings, "MAX_ARTICLES_DAILY", 120) or 120)
+    videos_created_today = count_video_projects_today_ist(workspace, now=check_now)
+    images_created_today = count_image_assets_today_ist(workspace, now=check_now)
+
+    if include_live_ig_quota:
+        ig_quota = _fetch_ig_quota_safe(workspace, posts_published_total)
+    else:
+        ig_quota = {
+            "quota_usage": posts_published_total,
+            "quota_total": 50,
+            "quota_remaining": max(0, 50 - posts_published_total),
+            "quota_duration_seconds": 86400,
+            "source": "local_estimate",
+        }
+
+    rendering_count = sum(1 for s in slots if s.status in {DailyReelSlot.Status.PREPARING, DailyReelSlot.Status.RENDERING})
+    pending_count = sum(1 for s in slots if s.status == DailyReelSlot.Status.PENDING)
+    ready_count = sum(1 for s in slots if s.status in {DailyReelSlot.Status.READY, DailyReelSlot.Status.CONTAINER_READY})
+    container_ready_count = sum(1 for s in slots if s.status == DailyReelSlot.Status.CONTAINER_READY)
+    awaiting_review_count = sum(1 for s in slots if s.status == DailyReelSlot.Status.AWAITING_REVIEW)
+    published_slots_count = sum(1 for s in slots if s.status == DailyReelSlot.Status.PUBLISHED)
+    failed_count = sum(1 for s in slots if s.status == DailyReelSlot.Status.FAILED)
+    skipped_count = sum(1 for s in slots if s.status == DailyReelSlot.Status.SKIPPED)
+    blocked_count = awaiting_review_count + skipped_count
+    remaining_slots = sum(
+        1
+        for s in slots
+        if s.status not in {DailyReelSlot.Status.PUBLISHED, DailyReelSlot.Status.FAILED, DailyReelSlot.Status.SKIPPED}
+    )
+
+    upcoming = [
+        s
+        for s in slots
+        if s.status
+        in {
+            DailyReelSlot.Status.READY,
+            DailyReelSlot.Status.CONTAINER_READY,
+            DailyReelSlot.Status.RENDERING,
+            DailyReelSlot.Status.PREPARING,
+            DailyReelSlot.Status.PENDING,
+        }
+        and s.scheduled_for >= check_now - timedelta(minutes=5)
+    ]
+    upcoming.sort(key=lambda s: s.scheduled_for)
+    next_slot = upcoming[0] if upcoming else None
+
+    delay_qs = ScheduledPost.objects.filter(
+        workspace=workspace,
+        actual_published_at__gte=start_utc,
+        actual_published_at__lt=end_utc,
+        publish_delay_seconds__isnull=False,
+    ).order_by("-actual_published_at")
+    avg_delay = delay_qs.aggregate(avg=Avg("publish_delay_seconds")).get("avg")
+    latest_delay_obj = delay_qs.first()
+
+    mode = getattr(workspace, "schedule_mode", Workspace.ScheduleMode.ROLLING_24_7)
+    is_rolling = mode == Workspace.ScheduleMode.ROLLING_24_7
+    reel_target = min(int(getattr(workspace, "daily_reel_target", 12 if is_rolling else 10) or (12 if is_rolling else 10)), max_reels_cap)
+    image_target = min(int(getattr(workspace, "daily_image_target", 24 if is_rolling else 0) or 0), max_images_cap) if is_rolling else 0
+    total_target = min(reel_target + image_target, max_posts_cap)
+
+    morning_slots, evening_slots = get_workspace_slot_lists(workspace)
+    slot_items = [
+        {
+            "id": str(s.id),
+            "batch": s.batch,
+            "post_type": s.post_type,
+            "cycle_index": s.cycle_index,
+            "slot_index": s.slot_index,
+            "slot_time_ist": s.slot_time_ist,
+            "scheduled_for": to_utc_iso(s.scheduled_for),
+            "scheduled_for_ist": format_ist(s.scheduled_for),
+            "status": s.status,
+            "article_id": str(s.article_id) if s.article_id else None,
+            "article_title": s.article.title if s.article_id and s.article else "",
+            "video_project_id": str(s.video_project_id) if s.video_project_id else None,
+            "draft_id": str(s.draft_id) if s.draft_id else None,
+            "scheduled_post_id": str(s.scheduled_post_id) if s.scheduled_post_id else None,
+            "ig_container_ready": bool(
+                s.scheduled_post_id
+                and s.scheduled_post
+                and s.scheduled_post.ig_container_id
+                and s.scheduled_post.container_status in {"FINISHED", "PUBLISHED"}
+            ),
+            "actual_published_at": to_utc_iso(s.actual_published_at),
+            "publish_delay_seconds": s.publish_delay_seconds,
+            "reason": s.skip_or_error_reason,
+        }
+        for s in slots
+    ]
+
+    return {
+        "workspace_id": str(workspace.id),
+        "slot_date_ist": target_date.isoformat(),
+        "timezone": "Asia/Kolkata",
+        "schedule_mode": mode,
+        "cycle_interval_minutes": int(getattr(workspace, "cycle_interval_minutes", 120) or 120),
+        "cycle_start_time_ist": str(getattr(workspace, "cycle_start_time_ist", "00:00") or "00:00"),
+        "image_post_offset_1_minutes": int(getattr(workspace, "image_post_offset_1_minutes", 5) if getattr(workspace, "image_post_offset_1_minutes", None) is not None else 5),
+        "image_post_offset_2_minutes": int(getattr(workspace, "image_post_offset_2_minutes", 10) if getattr(workspace, "image_post_offset_2_minutes", None) is not None else 10),
+        "daily_target": reel_target,
+        "daily_reel_target": reel_target,
+        "daily_image_target": image_target,
+        "daily_total_target": total_target,
+        "daily_cap_max": max_posts_cap,
+        "daily_cap_remaining": max(0, max_posts_cap - posts_published_total),
+        "max_videos_daily": max_videos_daily,
+        "videos_created_today": videos_created_today,
+        "news_collected": news_collected,
+        "reels_rendering": rendering_count,
+        "reels_ready": ready_count,
+        "reels_container_ready": container_ready_count,
+        "reels_awaiting_review": awaiting_review_count,
+        "reels_published": reels_published_total,
+        "images_published": images_published_total,
+        "total_published": max(posts_published_total, published_slots_count),
+        "pending_slots": pending_count,
+        "blocked_slots": blocked_count,
+        "remaining_slots": remaining_slots,
+        "failed_slots": failed_count,
+        "skipped_slots": skipped_count,
+        "next_scheduled_at_utc": to_utc_iso(next_slot.scheduled_for) if next_slot else None,
+        "next_scheduled_at_ist": format_ist(next_slot.scheduled_for) if next_slot else "",
+        "next_slot_time_ist": next_slot.slot_time_ist if next_slot else "",
+        "next_slot_post_type": next_slot.post_type if next_slot else "",
+        "avg_publish_delay_seconds": round(float(avg_delay), 1) if avg_delay is not None else None,
+        "latest_publish_delay_seconds": latest_delay_obj.publish_delay_seconds if latest_delay_obj else None,
+        "automation_paused": bool(workspace.automation_paused),
+        "automation_mode": workspace.automation_mode,
+        "auto_reel_pipeline_enabled": bool(getattr(workspace, "auto_reel_pipeline_enabled", False)),
+        "auto_24_7_enabled": bool(getattr(workspace, "auto_24_7_enabled", False)),
+        "auto_approve_verified_content": bool(getattr(workspace, "auto_approve_verified_content", False)),
+        "auto_prepare_ig_containers": bool(getattr(workspace, "auto_prepare_ig_containers", True)),
+        "max_missed_cycles_per_tick": int(getattr(workspace, "max_missed_cycles_per_tick", 1) or 1),
+        "quota": {
+            "ig_quota_used": int(ig_quota.get("quota_usage") or 0),
+            "ig_quota_limit": int(ig_quota.get("quota_total") or 50),
+            "ig_quota_remaining": int(ig_quota.get("quota_remaining") or 0),
+            "ig_quota_source": str(ig_quota.get("source") or "local_estimate"),
+            "videos_created_today": videos_created_today,
+            "max_videos_daily": max_videos_daily,
+            "images_created_today": images_created_today,
+            "max_images_daily": max_images_daily,
+            "articles_collected_today": news_collected,
+            "max_articles_daily": max_articles_daily,
+        },
+        "morning_reel_slots": morning_slots,
+        "evening_reel_slots": evening_slots,
+        "slots": slot_items,
+    }

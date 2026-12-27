@@ -3,11 +3,23 @@ from django.db import models
 from apps.core.models import UUIDTimeStampedModel
 
 
+def default_morning_reel_slots() -> list[str]:
+    return ["07:30", "08:30", "09:30", "11:30", "13:30"]
+
+
+def default_evening_reel_slots() -> list[str]:
+    return ["19:30", "20:15", "21:00", "21:45", "22:30"]
+
+
 class Workspace(UUIDTimeStampedModel):
     class AutomationMode(models.TextChoices):
         MANUAL = "manual", "Manual mode"
         APPROVAL = "approval", "Approval mode"
         AUTOMATIC = "automatic", "Fully automatic mode"
+
+    class ScheduleMode(models.TextChoices):
+        ROLLING_24_7 = "rolling_24_7", "Rolling 24/7 (12 Reels + 24 Images)"
+        FIXED_BATCHES = "fixed_batches", "Fixed morning/evening Reel batches"
 
     name = models.CharField(max_length=120)
     owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="owned_workspaces")
@@ -19,6 +31,78 @@ class Workspace(UUIDTimeStampedModel):
     )
     automation_paused = models.BooleanField(default=False)
     daily_news_limit = models.PositiveSmallIntegerField(default=10)
+    schedule_mode = models.CharField(
+        max_length=20,
+        choices=ScheduleMode.choices,
+        default=ScheduleMode.ROLLING_24_7,
+    )
+    cycle_interval_minutes = models.PositiveSmallIntegerField(
+        default=120,
+        help_text="Minutes between consecutive 24/7 publishing cycles (default 120 = every 2 hours).",
+    )
+    cycle_start_time_ist = models.CharField(
+        max_length=5,
+        default="00:00",
+        help_text="First 24/7 cycle start time in HH:MM Asia/Kolkata format (default 00:00).",
+    )
+    image_post_offset_1_minutes = models.PositiveSmallIntegerField(
+        default=5,
+        help_text="Minutes after each Reel slot to publish Image post 1 (default 5).",
+    )
+    image_post_offset_2_minutes = models.PositiveSmallIntegerField(
+        default=10,
+        help_text="Minutes after each Reel slot to publish Image post 2 (default 10).",
+    )
+    daily_reel_target = models.PositiveSmallIntegerField(
+        default=12,
+        help_text="Target number of individual daily news Reels per IST day (max 12).",
+    )
+    daily_image_target = models.PositiveSmallIntegerField(
+        default=24,
+        help_text="Target number of individual daily news image posts per IST day (max 24).",
+    )
+    daily_batch_size = models.PositiveSmallIntegerField(
+        default=5,
+        help_text="Number of unique stories prepared per morning/evening batch (max 5).",
+    )
+    morning_reel_slots = models.JSONField(
+        default=default_morning_reel_slots,
+        help_text="Editable morning IST publishing times in HH:MM format (5 slots default).",
+    )
+    evening_reel_slots = models.JSONField(
+        default=default_evening_reel_slots,
+        help_text="Editable evening IST publishing times in HH:MM format (5 slots default).",
+    )
+    auto_reel_pipeline_enabled = models.BooleanField(
+        default=False,
+        help_text=(
+            "Explicit Owner/Admin opt-in: automatically create daily IST slots and prepare "
+            "scheduled Tamil Reels."
+        ),
+    )
+    auto_24_7_enabled = models.BooleanField(
+        default=False,
+        help_text=(
+            "Explicit Owner/Admin opt-in: enable fully automatic 24/7 rolling 2-hour publishing "
+            "(12 Reels + 24 image posts = 36 posts/IST day)."
+        ),
+    )
+    auto_approve_verified_content = models.BooleanField(
+        default=False,
+        help_text=(
+            "Explicit Owner/Admin opt-in: auto-approve and schedule eligible Reels/images that pass "
+            "verification, non-sensitive checks, and verified image-rights/text-only approval. "
+            "Never bypasses editorial review for sensitive or unverified stories."
+        ),
+    )
+    auto_prepare_ig_containers = models.BooleanField(
+        default=True,
+        help_text="Pre-create Instagram media containers shortly before scheduled slot time when live gates pass.",
+    )
+    max_missed_cycles_per_tick = models.PositiveSmallIntegerField(
+        default=1,
+        help_text="Maximum missed cycles allowed to catch up in one run (prevents burst publishing).",
+    )
     preferred_languages = models.JSONField(default=list)
     preferred_categories = models.JSONField(default=list)
     default_region = models.CharField(max_length=64, default="India / Tamil Nadu")

@@ -81,6 +81,27 @@ class WorkerClient:
         resp.raise_for_status()
         return resp.json()
 
+    def prepare_daily_reels(
+        self,
+        *,
+        dry_run: bool = True,
+        batch: str | None = None,
+        workspace_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"dry_run": bool(dry_run)}
+        if batch:
+            body["batch"] = str(batch).strip().lower()
+        if workspace_ids:
+            body["workspace_ids"] = [str(w).strip() for w in workspace_ids if str(w).strip()]
+        resp = requests.post(
+            f"{self.base_url}/api/v1/automation/internal/prepare-daily-reels/",
+            headers=self.headers,
+            json=body,
+            timeout=60,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
     def inspect_publish_queue(self, scheduled_post_id: str | None = None, limit: int = 50) -> dict[str, Any]:
         params: dict[str, Any] = {"limit": max(1, min(100, int(limit)))}
         if scheduled_post_id:

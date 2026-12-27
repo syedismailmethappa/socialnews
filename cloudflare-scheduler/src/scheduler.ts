@@ -1,6 +1,7 @@
 import { dispatchGitHubWorkflow, redactSecrets } from "./github.ts";
 import type { GitHubDispatchParams, GitHubDispatchResult } from "./github.ts";
 import type {
+  DirectPublishResult,
   DispatchDecision,
   Env,
   LockConfirmRequest,
@@ -116,16 +117,86 @@ export async function fetchQueueReadiness(
   const base = env.BACKEND_API_URL.replace(/\/+$/, "");
   const url = `${base}/api/v1/automation/internal/queue-readiness/`;
 
+  // Safe retry strictly on GET queue-readiness for Render cold starts (502/503/504 or abort).
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetchImpl(url, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/json",
+          "User-Agent": "ismanews-scheduler/2.0",
+        },
+        signal: controller.signal,
+      });
+
+      if ((resp.status === 502 || resp.status === 503 || resp.status === 504) && attempt === 0) {
+        lastError = new Error(`Backend waking up (HTTP ${resp.status})`);
+        continue;
+      }
+
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => "");
+        throw new Error(
+          redactSecrets(
+            `Queue readiness endpoint returned HTTP ${resp.status}: ${body}`,
+            [token]
+          )
+        );
+      }
+
+      const data = (await resp.json()) as QueueReadiness;
+      if (!data || !data.publishing || !data.video || !data.image || !data.news) {
+        throw new Error("Queue readiness response is missing required sections.");
+      }
+      return data;
+    } catch (err) {
+      lastError = err;
+      if (attempt === 0 && (err instanceof Error && (err.name === "AbortError" || err.message.includes("fetch")))) {
+        continue;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Queue readiness failed after cold-start retry.");
+}
+
+/**
+ * Call Django's authenticated direct publish execution endpoint for due posts and
+ * upcoming IG container pre-creation. NEVER retries automatically on transport timeout
+ * so uncertain Instagram publishing attempts are never blindly duplicated.
+ */
+export async function executeDirectDuePublish(
+  env: Env,
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs = 25_000
+): Promise<DirectPublishResult> {
+  const token = String(env.WORKER_SERVICE_TOKEN ?? "").trim();
+  const base = env.BACKEND_API_URL.replace(/\/+$/, "");
+  const url = `${base}/api/v1/automation/internal/execute-due-publish/`;
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const resp = await fetchImpl(url, {
-      method: "GET",
+      method: "POST",
       headers: {
         Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
         Accept: "application/json",
-        "User-Agent": "ismanews-scheduler/1.0",
+        "User-Agent": "ismanews-scheduler/2.0",
       },
+      body: JSON.stringify({
+        dry_run: false,
+        live_publish_authorized: true,
+        prepare_containers: true,
+        worker_id: "cloudflare-direct",
+      }),
       signal: controller.signal,
     });
 
@@ -133,17 +204,12 @@ export async function fetchQueueReadiness(
       const body = await resp.text().catch(() => "");
       throw new Error(
         redactSecrets(
-          `Queue readiness endpoint returned HTTP ${resp.status}: ${body}`,
+          `Direct publish endpoint returned HTTP ${resp.status}: ${body}`,
           [token]
         )
       );
     }
-
-    const data = (await resp.json()) as QueueReadiness;
-    if (!data || !data.publishing || !data.video || !data.image || !data.news) {
-      throw new Error("Queue readiness response is missing required sections.");
-    }
-    return data;
+    return (await resp.json()) as DirectPublishResult;
   } finally {
     clearTimeout(timer);
   }
@@ -156,7 +222,11 @@ function buildPublishDecision(readiness: QueueReadiness, env: Env): DispatchDeci
   const workflowFile = env.WORKFLOW_PUBLISH?.trim() || "scheduled-publish.yml";
   const cooldownSeconds = parsePositiveInt(env.PUBLISH_COOLDOWN_SECONDS, 240);
 
-  if (!readiness.publishing.has_due_work) {
+  const hasContainersToPrep = (readiness.publishing.containers_to_prepare ?? 0) > 0;
+  const capRemaining = readiness.daily_reels?.cap_remaining;
+  const hasDue = readiness.publishing.has_due_work;
+
+  if (!hasDue && !hasContainersToPrep) {
     return {
       target: "publish",
       workflowFile,
@@ -165,7 +235,20 @@ function buildPublishDecision(readiness: QueueReadiness, env: Env): DispatchDeci
       triggerSource: "external_schedule",
       cooldownSeconds,
       simulateOnly: false,
-      reason: "No due publishing posts or queued publish jobs.",
+      reason: "No due publishing posts, queued publish jobs, or upcoming IG containers to prepare.",
+    };
+  }
+
+  if (hasDue && capRemaining !== undefined && capRemaining <= 0 && !hasContainersToPrep) {
+    return {
+      target: "publish",
+      workflowFile,
+      shouldDispatch: false,
+      dryRun: true,
+      triggerSource: "external_schedule",
+      cooldownSeconds,
+      simulateOnly: false,
+      reason: "Daily 36-post publishing cap reached for today (IST).",
     };
   }
 
@@ -214,7 +297,7 @@ function buildPublishDecision(readiness: QueueReadiness, env: Env): DispatchDeci
     };
   }
 
-  if (readiness.publishing.due_live_ready <= 0) {
+  if (readiness.publishing.due_live_ready <= 0 && !hasContainersToPrep) {
     return {
       target: "publish",
       workflowFile,
@@ -235,7 +318,9 @@ function buildPublishDecision(readiness: QueueReadiness, env: Env): DispatchDeci
     triggerSource: "external_schedule",
     cooldownSeconds,
     simulateOnly: false,
-    reason: `Dispatching scheduled live publish for ${readiness.publishing.due_live_ready} eligible post(s).`,
+    reason: hasContainersToPrep && readiness.publishing.due_live_ready <= 0
+      ? `Preparing ${readiness.publishing.containers_to_prepare} upcoming Instagram media container(s).`
+      : `Executing scheduled live publish for ${readiness.publishing.due_live_ready} eligible post(s).`,
   };
 }
 
@@ -304,16 +389,21 @@ function buildNewsDecision(readiness: QueueReadiness, env: Env): DispatchDecisio
     };
   }
 
+  const activeSlotKey =
+    readiness.news.rolling_24_7_active && readiness.news.rolling_slot_key
+      ? readiness.news.rolling_slot_key
+      : readiness.news.slot_key;
+
   // Only enforce IST slot dedupe when triggering solely for the scheduled slot (so retries of queued/stale jobs use standard cooldown).
   const slotKey =
     slotNeedsTrigger && !hasNewsJobs && !hasImageJobs
-      ? readiness.news.slot_key
+      ? activeSlotKey
       : undefined;
 
   const summaryParts: string[] = [];
   if (slotNeedsTrigger) {
     summaryParts.push(
-      `slot ${readiness.news.slot_key} (${readiness.news.pending_slot_workspaces} workspace(s))`
+      `slot ${activeSlotKey} (${readiness.news.pending_slot_workspaces} workspace(s))`
     );
   }
   if (hasNewsJobs) {
@@ -356,12 +446,12 @@ export function evaluateDecisions(
   const normalizedCron = cron.trim();
   const decisions: DispatchDecision[] = [];
 
-  if (normalizedCron === "*/5 * * * *") {
+  if (normalizedCron === "* * * * *") {
     decisions.push(buildPublishDecision(readiness, env));
     return decisions;
   }
 
-  if (normalizedCron === "*/15 * * * *") {
+  if (normalizedCron === "*/5 * * * *") {
     decisions.push(buildVideoDecision(readiness, env));
     // Also act as a reliable recovery sweep for missed twice-daily news slots or queued image jobs.
     const newsDecision = buildNewsDecision(readiness, env);
@@ -371,7 +461,16 @@ export function evaluateDecisions(
     return decisions;
   }
 
-  if (normalizedCron === "30 0,12 * * *") {
+  if (normalizedCron === "*/15 * * * *") {
+    decisions.push(buildVideoDecision(readiness, env));
+    const newsDecision = buildNewsDecision(readiness, env);
+    if (newsDecision.shouldDispatch) {
+      decisions.push(newsDecision);
+    }
+    return decisions;
+  }
+
+  if (normalizedCron === "30 */2 * * *" || normalizedCron === "30 0,12 * * *") {
     decisions.push(buildNewsDecision(readiness, env));
     return decisions;
   }
@@ -467,6 +566,78 @@ export async function runScheduledTick(
         triggerSource: decision.triggerSource,
         reason: decision.reason,
       });
+      continue;
+    }
+
+    // Precision path: for LIVE minute-level publishing, call Django's direct endpoint
+    // first so we avoid GitHub Actions startup latency while sharing the same DB locks,
+    // idempotency, reconciliation, and 10/IST-day cap.
+    if (decision.target === "publish" && !decision.dryRun) {
+      const reservationId = (deps.idGenerator ?? (() => generateReservationId(decision.target, nowMs)))();
+      const reservation = await lockClient.reserve({
+        target: decision.target,
+        nowMs,
+        leaseSeconds: 60,
+        reservationId,
+      });
+      if (!reservation.allowed) {
+        summary.results.push({
+          target: decision.target,
+          workflowFile: decision.workflowFile,
+          action: "skipped_locked",
+          dryRun: false,
+          triggerSource: decision.triggerSource,
+          reason: `Skipped direct publish due to active lock (${reservation.reason}).`,
+        });
+        continue;
+      }
+      try {
+        const directRes = await executeDirectDuePublish(env, fetchImpl);
+        await lockClient.confirm({
+          target: decision.target,
+          reservationId,
+          nowMs,
+          // Short 45s cooldown so the next minute tick fires cleanly on time.
+          cooldownSeconds: 45,
+        });
+        summary.results.push({
+          target: decision.target,
+          workflowFile: decision.workflowFile,
+          action: "executed_direct",
+          dryRun: false,
+          triggerSource: decision.triggerSource,
+          reason: `Direct publish completed: published=${directRes.published_count}, prepared=${directRes.containers_prepared}, skipped=${directRes.skipped_count}, uncertain=${directRes.uncertain_count}, failed=${directRes.failed_count}.`,
+          directSummary: {
+            publishedCount: directRes.published_count,
+            containersPrepared: directRes.containers_prepared,
+            skippedCount: directRes.skipped_count,
+            failedCount: directRes.failed_count,
+            uncertainCount: directRes.uncertain_count,
+          },
+        });
+      } catch (directErr) {
+        const rawErr = directErr instanceof Error ? directErr.message : String(directErr);
+        summary.ok = false;
+        // Back off without triggering a blind duplicate GitHub dispatch on uncertain timeouts.
+        await lockClient.release({
+          target: decision.target,
+          reservationId,
+          nowMs,
+          backoffSeconds: 60,
+          error: rawErr,
+        });
+        summary.results.push({
+          target: decision.target,
+          workflowFile: decision.workflowFile,
+          action: "dispatch_failed",
+          dryRun: false,
+          triggerSource: decision.triggerSource,
+          reason: redactSecrets(
+            `Direct publish failed (no blind retry to prevent duplicate posts): ${rawErr}`,
+            [env.WORKER_SERVICE_TOKEN, env.GITHUB_ACTIONS_TOKEN]
+          ),
+        });
+      }
       continue;
     }
 

@@ -105,6 +105,170 @@ class WorkspaceViewSet(viewsets.ModelViewSet):
             )
         return Response(WorkspaceSerializer(workspace, context={"request": request}).data)
 
+    @action(detail=True, methods=["post"])
+    def set_daily_reel_policy(self, request, pk=None):
+        """
+        Owner/Admin-only configuration for the automated 24/7 publishing schedule
+        (12 Reels + 24 Image posts = 36 posts/IST day) and legacy fixed batches,
+        editable IST timings/offsets, IG container pre-creation, and explicit opt-ins.
+        """
+        from apps.publishing.daily_reels import (
+            validate_reel_slot_times,
+            validate_rolling_schedule_config,
+        )
+
+        workspace = self.get_object()
+        is_privileged = WorkspaceMember.objects.filter(
+            workspace=workspace,
+            user=request.user,
+            role__in=[WorkspaceMember.Role.OWNER, WorkspaceMember.Role.ADMIN],
+        ).exists()
+        if not is_privileged:
+            return Response(
+                {"detail": "Only workspace owners or administrators can update 24/7 publishing policy."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        update_fields: list[str] = []
+        if "schedule_mode" in request.data:
+            raw_mode = str(request.data.get("schedule_mode") or "").strip()
+            if raw_mode not in Workspace.ScheduleMode.values:
+                return Response(
+                    {"detail": "schedule_mode must be 'rolling_24_7' or 'fixed_batches'."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            workspace.schedule_mode = raw_mode
+            update_fields.append("schedule_mode")
+
+        rolling_keys = {
+            "cycle_interval_minutes",
+            "cycle_start_time_ist",
+            "image_post_offset_1_minutes",
+            "image_post_offset_2_minutes",
+            "max_missed_cycles_per_tick",
+        }
+        if rolling_keys.intersection(request.data.keys()):
+            try:
+                cfg = validate_rolling_schedule_config(
+                    cycle_interval_minutes=request.data.get("cycle_interval_minutes", workspace.cycle_interval_minutes),
+                    cycle_start_time_ist=request.data.get("cycle_start_time_ist", workspace.cycle_start_time_ist),
+                    image_post_offset_1_minutes=request.data.get("image_post_offset_1_minutes", workspace.image_post_offset_1_minutes),
+                    image_post_offset_2_minutes=request.data.get("image_post_offset_2_minutes", workspace.image_post_offset_2_minutes),
+                    max_missed_cycles_per_tick=request.data.get("max_missed_cycles_per_tick", workspace.max_missed_cycles_per_tick),
+                )
+            except ValueError as exc:
+                return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            for k, v in cfg.items():
+                setattr(workspace, k, v)
+                update_fields.append(k)
+            if workspace.schedule_mode == Workspace.ScheduleMode.ROLLING_24_7:
+                cycles = min(12, 1440 // cfg["cycle_interval_minutes"])
+                workspace.daily_reel_target = min(12, cycles)
+                workspace.daily_image_target = min(24, cycles * 2)
+                update_fields.extend(["daily_reel_target", "daily_image_target"])
+
+        if "morning_reel_slots" in request.data or "evening_reel_slots" in request.data:
+            raw_m = request.data.get("morning_reel_slots", workspace.morning_reel_slots)
+            raw_e = request.data.get("evening_reel_slots", workspace.evening_reel_slots)
+            try:
+                m_clean, e_clean = validate_reel_slot_times(raw_m, raw_e)
+            except ValueError as exc:
+                return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            workspace.morning_reel_slots = m_clean
+            workspace.evening_reel_slots = e_clean
+            if workspace.schedule_mode == Workspace.ScheduleMode.FIXED_BATCHES:
+                workspace.daily_reel_target = min(10, len(m_clean) + len(e_clean))
+                update_fields.append("daily_reel_target")
+            update_fields.extend(["morning_reel_slots", "evening_reel_slots"])
+
+        if "daily_batch_size" in request.data:
+            try:
+                batch_sz = int(request.data.get("daily_batch_size"))
+            except (TypeError, ValueError):
+                return Response({"detail": "daily_batch_size must be an integer between 1 and 5."}, status=status.HTTP_400_BAD_REQUEST)
+            workspace.daily_batch_size = max(1, min(5, batch_sz))
+            update_fields.append("daily_batch_size")
+
+        if "auto_prepare_ig_containers" in request.data:
+            workspace.auto_prepare_ig_containers = bool(request.data.get("auto_prepare_ig_containers"))
+            update_fields.append("auto_prepare_ig_containers")
+
+        if "auto_24_7_enabled" in request.data:
+            enable_24_7 = request.data.get("auto_24_7_enabled") is True
+            if enable_24_7 and request.data.get("confirmed") is not True:
+                return Response(
+                    {
+                        "detail": (
+                            "Explicit confirmation (confirmed=true) is required before enabling "
+                            "fully automatic 24/7 publishing (up to 36 posts/IST day)."
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            workspace.auto_24_7_enabled = enable_24_7
+            update_fields.append("auto_24_7_enabled")
+
+        if "auto_reel_pipeline_enabled" in request.data:
+            enable_pipeline = request.data.get("auto_reel_pipeline_enabled") is True
+            if enable_pipeline and request.data.get("confirmed") is not True:
+                return Response(
+                    {
+                        "detail": (
+                            "Explicit confirmation (confirmed=true) is required before enabling "
+                            "the automated daily Reel pipeline."
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            workspace.auto_reel_pipeline_enabled = enable_pipeline
+            update_fields.append("auto_reel_pipeline_enabled")
+
+        if "auto_approve_verified_content" in request.data:
+            enable_auto_approve = request.data.get("auto_approve_verified_content") is True
+            if enable_auto_approve and request.data.get("confirmed") is not True:
+                return Response(
+                    {
+                        "detail": (
+                            "Explicit confirmation (confirmed=true) is required before enabling "
+                            "automatic approval of verified, rights-cleared Reels and images."
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            workspace.auto_approve_verified_content = enable_auto_approve
+            update_fields.append("auto_approve_verified_content")
+
+        if update_fields:
+            update_fields.append("updated_at")
+            workspace.save(update_fields=list(dict.fromkeys(update_fields)))
+            from apps.analytics.models import AuditLog
+
+            AuditLog.objects.create(
+                workspace=workspace,
+                actor=request.user,
+                action="workspace_daily_reel_policy_updated",
+                target_type="workspace",
+                target_id=str(workspace.id),
+                details={
+                    "schedule_mode": workspace.schedule_mode,
+                    "cycle_interval_minutes": workspace.cycle_interval_minutes,
+                    "cycle_start_time_ist": workspace.cycle_start_time_ist,
+                    "image_post_offset_1_minutes": workspace.image_post_offset_1_minutes,
+                    "image_post_offset_2_minutes": workspace.image_post_offset_2_minutes,
+                    "daily_reel_target": workspace.daily_reel_target,
+                    "daily_image_target": workspace.daily_image_target,
+                    "daily_batch_size": workspace.daily_batch_size,
+                    "morning_reel_slots": workspace.morning_reel_slots,
+                    "evening_reel_slots": workspace.evening_reel_slots,
+                    "auto_reel_pipeline_enabled": workspace.auto_reel_pipeline_enabled,
+                    "auto_24_7_enabled": workspace.auto_24_7_enabled,
+                    "auto_approve_verified_content": workspace.auto_approve_verified_content,
+                    "auto_prepare_ig_containers": workspace.auto_prepare_ig_containers,
+                    "max_missed_cycles_per_tick": workspace.max_missed_cycles_per_tick,
+                },
+            )
+        return Response(WorkspaceSerializer(workspace, context={"request": request}).data)
+
 
 class WorkspaceMemberViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
     serializer_class = WorkspaceMemberSerializer

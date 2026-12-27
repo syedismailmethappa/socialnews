@@ -134,6 +134,8 @@ describe("evaluateDecisions", () => {
     });
     const empty = makeReadiness({ root: { scheduled_live_ready: true } });
 
+    assert.equal(evaluateDecisions("* * * * *", empty, env)[0].shouldDispatch, false);
+    assert.equal(evaluateDecisions("*/5 * * * *", empty, env).length, 1);
     assert.equal(evaluateDecisions("*/5 * * * *", empty, env)[0].shouldDispatch, false);
     assert.equal(evaluateDecisions("*/15 * * * *", empty, env).length, 1);
     assert.equal(evaluateDecisions("*/15 * * * *", empty, env)[0].shouldDispatch, false);
@@ -147,14 +149,14 @@ describe("evaluateDecisions", () => {
     });
 
     const observeEnv = makeBaseEnv({ SCHEDULER_MODE: "test", DISPATCH_IN_TEST_MODE: "false" });
-    const observe = evaluateDecisions("*/5 * * * *", readiness, observeEnv)[0];
+    const observe = evaluateDecisions("* * * * *", readiness, observeEnv)[0];
     assert.equal(observe.shouldDispatch, true);
     assert.equal(observe.simulateOnly, true);
     assert.equal(observe.dryRun, true);
     assert.equal(observe.triggerSource, "external_schedule");
 
     const testDispatchEnv = makeBaseEnv({ SCHEDULER_MODE: "test", DISPATCH_IN_TEST_MODE: "true" });
-    const testDispatch = evaluateDecisions("*/5 * * * *", readiness, testDispatchEnv)[0];
+    const testDispatch = evaluateDecisions("* * * * *", readiness, testDispatchEnv)[0];
     assert.equal(testDispatch.shouldDispatch, true);
     assert.equal(testDispatch.simulateOnly, false);
     assert.equal(testDispatch.dryRun, true);
@@ -169,7 +171,7 @@ describe("evaluateDecisions", () => {
 
     // Missing ENABLE_SCHEDULED_LIVE_PUBLISHING
     const d1 = evaluateDecisions(
-      "*/5 * * * *",
+      "* * * * *",
       readiness,
       makeBaseEnv({ SCHEDULER_MODE: "live", ALLOW_LIVE_PUBLISHING: "true", ENABLE_SCHEDULED_LIVE_PUBLISHING: "false" })
     )[0];
@@ -178,7 +180,7 @@ describe("evaluateDecisions", () => {
 
     // Missing ALLOW_LIVE_PUBLISHING
     const d2 = evaluateDecisions(
-      "*/5 * * * *",
+      "* * * * *",
       readiness,
       makeBaseEnv({ SCHEDULER_MODE: "live", ALLOW_LIVE_PUBLISHING: "false", ENABLE_SCHEDULED_LIVE_PUBLISHING: "true" })
     )[0];
@@ -191,7 +193,7 @@ describe("evaluateDecisions", () => {
       root: { scheduled_live_ready: false },
     });
     const d3 = evaluateDecisions(
-      "*/5 * * * *",
+      "* * * * *",
       backendBlocked,
       makeBaseEnv({ SCHEDULER_MODE: "live", ALLOW_LIVE_PUBLISHING: "true", ENABLE_SCHEDULED_LIVE_PUBLISHING: "true" })
     )[0];
@@ -203,15 +205,15 @@ describe("evaluateDecisions", () => {
       root: { scheduled_live_ready: true },
     });
     const d4 = evaluateDecisions(
-      "*/5 * * * *",
+      "* * * * *",
       contentBlocked,
       makeBaseEnv({ SCHEDULER_MODE: "live", ALLOW_LIVE_PUBLISHING: "true", ENABLE_SCHEDULED_LIVE_PUBLISHING: "true" })
     )[0];
     assert.equal(d4.shouldDispatch, false);
 
-    // All gates enabled + eligible due post => live external_schedule dispatch
+    // All gates enabled + eligible due post => live external_schedule execution
     const d5 = evaluateDecisions(
-      "*/5 * * * *",
+      "* * * * *",
       readiness,
       makeBaseEnv({ SCHEDULER_MODE: "live", ALLOW_LIVE_PUBLISHING: "true", ENABLE_SCHEDULED_LIVE_PUBLISHING: "true" })
     )[0];
@@ -220,7 +222,43 @@ describe("evaluateDecisions", () => {
     assert.equal(d5.triggerSource, "external_schedule");
   });
 
-  it("sweeps missed daily news slot and queued image jobs on 15-minute video cron", () => {
+  it("skips live publish when daily 10-Reel cap is reached and triggers for container prep", () => {
+    const env = makeBaseEnv({
+      SCHEDULER_MODE: "live",
+      ALLOW_LIVE_PUBLISHING: "true",
+      ENABLE_SCHEDULED_LIVE_PUBLISHING: "true",
+    });
+
+    const capReached = makeReadiness({
+      publishing: { due_total: 1, due_content_ready: 1, due_live_ready: 1, has_due_work: true, has_live_work: true, containers_to_prepare: 0 },
+      root: {
+        scheduled_live_ready: true,
+        daily_reels: {
+          slot_date_ist: "2026-12-27",
+          published_today: 10,
+          cap_max: 10,
+          cap_remaining: 0,
+          pending_slots: 0,
+          ready_slots: 1,
+          awaiting_review_slots: 0,
+        },
+      },
+    });
+    const dCap = evaluateDecisions("* * * * *", capReached, env)[0];
+    assert.equal(dCap.shouldDispatch, false);
+    assert.equal(dCap.reason.includes("cap reached"), true);
+
+    const prepOnly = makeReadiness({
+      publishing: { due_total: 0, due_content_ready: 0, due_live_ready: 0, has_due_work: false, has_live_work: false, containers_to_prepare: 1 },
+      root: { scheduled_live_ready: true },
+    });
+    const dPrep = evaluateDecisions("* * * * *", prepOnly, env)[0];
+    assert.equal(dPrep.shouldDispatch, true);
+    assert.equal(dPrep.dryRun, false);
+    assert.equal(dPrep.reason.includes("container"), true);
+  });
+
+  it("sweeps missed daily news slot and queued image jobs on 5-minute video cron", () => {
     const env = makeBaseEnv({ SCHEDULER_MODE: "live" });
     const readiness = makeReadiness({
       video: { queued_ready: 1, has_work: true },
@@ -231,7 +269,7 @@ describe("evaluateDecisions", () => {
         has_work: true,
       },
     });
-    const decisions = evaluateDecisions("*/15 * * * *", readiness, env);
+    const decisions = evaluateDecisions("*/5 * * * *", readiness, env);
     assert.equal(decisions.length, 2);
     assert.equal(decisions[0].target, "video");
     assert.equal(decisions[1].target, "news");
@@ -251,6 +289,56 @@ describe("evaluateDecisions", () => {
     const d = evaluateDecisions("30 0,12 * * *", readiness, env)[0];
     assert.equal(d.shouldDispatch, true);
     assert.equal(d.slotKey, undefined);
+  });
+
+  it("handles 30 */2 * * * rolling 24/7 news cron with rolling_slot_key and 36-post cap", () => {
+    const env = makeBaseEnv({
+      SCHEDULER_MODE: "live",
+      ALLOW_LIVE_PUBLISHING: "true",
+      ENABLE_SCHEDULED_LIVE_PUBLISHING: "true",
+    });
+
+    const rollingNews = makeReadiness({
+      news: {
+        slot_key: "2026-12-27-0600_ist",
+        rolling_slot_key: "2026-12-27-r0400_ist",
+        rolling_slot_ist: "2026-12-27 04:00 IST",
+        rolling_24_7_active: true,
+        pending_slot_workspaces: 1,
+        slot_needs_trigger: true,
+        has_work: true,
+      },
+    });
+    const dNews = evaluateDecisions("30 */2 * * *", rollingNews, env)[0];
+    assert.equal(dNews.shouldDispatch, true);
+    assert.equal(dNews.target, "news");
+    assert.equal(dNews.slotKey, "2026-12-27-r0400_ist");
+
+    const emptyRolling = makeReadiness({
+      news: { rolling_24_7_active: true, slot_needs_trigger: false, has_work: false },
+    });
+    assert.equal(evaluateDecisions("30 */2 * * *", emptyRolling, env)[0].shouldDispatch, false);
+
+    const cap36 = makeReadiness({
+      publishing: { due_total: 1, due_content_ready: 1, due_live_ready: 1, has_due_work: true, has_live_work: true },
+      root: {
+        scheduled_live_ready: true,
+        max_auto_posts_daily: 36,
+        daily_reels: {
+          slot_date_ist: "2026-12-27",
+          published_today: 36,
+          cap_max: 36,
+          cap_remaining: 0,
+          pending_slots: 0,
+          ready_slots: 1,
+          awaiting_review_slots: 0,
+        },
+      },
+    });
+    const dCap = evaluateDecisions("* * * * *", cap36, env)[0];
+    assert.equal(dCap.shouldDispatch, false);
+    assert.equal(dCap.reason.includes("36-post"), true);
+    assert.equal(dCap.reason.includes("cap reached"), true);
   });
 });
 
@@ -393,7 +481,7 @@ describe("SchedulerLockManager & runScheduledTick", () => {
     let called = false;
 
     const result = await runScheduledTick(
-      { cron: "*/5 * * * *", scheduledTime: 1_700_000_000_000 },
+      { cron: "* * * * *", scheduledTime: 1_700_000_000_000 },
       makeBaseEnv({ SCHEDULER_MODE: "test", DISPATCH_IN_TEST_MODE: "false" }),
       {
         fetchImpl: makeReadinessFetch(readiness),
@@ -409,6 +497,125 @@ describe("SchedulerLockManager & runScheduledTick", () => {
     assert.equal(called, false);
     assert.equal(result.results[0].action, "simulated");
     assert.equal(result.results[0].dryRun, true);
+  });
+
+  it("executes direct live publish on * * * * * with cold-start retry only on GET queue-readiness", async () => {
+    const manager = new SchedulerLockManager(makeInMemoryStore());
+    const lockClient = makeLockClient(manager);
+    const readiness = makeReadiness({
+      publishing: { due_total: 1, due_content_ready: 1, due_live_ready: 1, has_due_work: true, has_live_work: true },
+      root: { scheduled_live_ready: true, env_dry_run: false, allow_live_publishing: true, enable_scheduled_live_publishing: true },
+    });
+    const env = makeBaseEnv({
+      SCHEDULER_MODE: "live",
+      ALLOW_LIVE_PUBLISHING: "true",
+      ENABLE_SCHEDULED_LIVE_PUBLISHING: "true",
+    });
+
+    let getCalls = 0;
+    let postCalls = 0;
+    let ghDispatchCalled = false;
+
+    const result = await runScheduledTick({ cron: "* * * * *", scheduledTime: 1_700_000_000_000 }, env, {
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        if (u.includes("queue-readiness")) {
+          getCalls += 1;
+          if (getCalls === 1) {
+            return new Response("cold start", { status: 503 });
+          }
+          return new Response(JSON.stringify(readiness), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (u.includes("execute-due-publish")) {
+          postCalls += 1;
+          assert.equal(init?.method, "POST");
+          const body = JSON.parse(String(init?.body));
+          assert.equal(body.dry_run, false);
+          assert.equal(body.live_publish_authorized, true);
+          return new Response(
+            JSON.stringify({
+              checked_at_utc: "2026-12-27T02:00:05Z",
+              checked_at_ist: "2026-12-27 07:30 IST",
+              env_dry_run: false,
+              scheduled_live_ready: true,
+              max_auto_reels_daily: 10,
+              containers_prepared: 0,
+              published_count: 1,
+              skipped_count: 0,
+              failed_count: 0,
+              uncertain_count: 0,
+              results: [],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        }
+        throw new Error(`Unexpected URL: ${u}`);
+      },
+      lockClient,
+      dispatchFn: async () => {
+        ghDispatchCalled = true;
+        return { ok: true, status: 204 };
+      },
+      nowMs: () => 1_700_000_000_000,
+      log: () => {},
+    });
+
+    assert.equal(getCalls, 2);
+    assert.equal(postCalls, 1);
+    assert.equal(ghDispatchCalled, false);
+    assert.equal(result.ok, true);
+    assert.equal(result.results[0].action, "executed_direct");
+    assert.equal(result.results[0].directSummary?.publishedCount, 1);
+  });
+
+  it("never blindly retries POST execute-due-publish on timeout/error", async () => {
+    const manager = new SchedulerLockManager(makeInMemoryStore());
+    const lockClient = makeLockClient(manager);
+    const readiness = makeReadiness({
+      publishing: { due_total: 1, due_content_ready: 1, due_live_ready: 1, has_due_work: true, has_live_work: true },
+      root: { scheduled_live_ready: true, env_dry_run: false, allow_live_publishing: true, enable_scheduled_live_publishing: true },
+    });
+    const env = makeBaseEnv({
+      SCHEDULER_MODE: "live",
+      ALLOW_LIVE_PUBLISHING: "true",
+      ENABLE_SCHEDULED_LIVE_PUBLISHING: "true",
+    });
+
+    let postCalls = 0;
+    let ghDispatchCalled = false;
+
+    const result = await runScheduledTick({ cron: "* * * * *", scheduledTime: 1_700_000_000_000 }, env, {
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.includes("queue-readiness")) {
+          return new Response(JSON.stringify(readiness), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (u.includes("execute-due-publish")) {
+          postCalls += 1;
+          throw new Error("AbortError: request timed out");
+        }
+        throw new Error(`Unexpected URL: ${u}`);
+      },
+      lockClient,
+      dispatchFn: async () => {
+        ghDispatchCalled = true;
+        return { ok: true, status: 204 };
+      },
+      nowMs: () => 1_700_000_000_000,
+      log: () => {},
+    });
+
+    assert.equal(postCalls, 1);
+    assert.equal(ghDispatchCalled, false);
+    assert.equal(result.ok, false);
+    assert.equal(result.results[0].action, "dispatch_failed");
+    assert.equal(result.results[0].reason.includes("no blind retry"), true);
   });
 
   it("deduplicates repeated news slot checks using IST slotKey", async () => {
@@ -439,7 +646,7 @@ describe("SchedulerLockManager & runScheduledTick", () => {
     assert.equal(r1.results[0].action, "dispatched");
 
     // 15 minutes later (within 30 min slot cooldown) => skipped
-    const r2 = await runScheduledTick({ cron: "*/15 * * * *", scheduledTime: baseMs + 900_000 }, env, {
+    const r2 = await runScheduledTick({ cron: "*/5 * * * *", scheduledTime: baseMs + 900_000 }, env, {
       fetchImpl: makeReadinessFetch(readiness),
       lockClient,
       dispatchFn: async () => {

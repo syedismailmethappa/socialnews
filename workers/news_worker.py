@@ -97,6 +97,19 @@ def main() -> None:
                 elif job["job_type"] == "verify_and_rank":
                     selected_count = int((outcome.get("result") or {}).get("selected_count") or 0)
                     if selected_count > 0:
+                        try:
+                            prep_res = client.prepare_daily_reels(
+                                dry_run=dry_run,
+                                workspace_ids=[job["workspace_id"]] if job.get("workspace_id") else None,
+                            )
+                            print(
+                                f"Daily Reel batch prep (dry_run={prep_res.get('dry_run')}, "
+                                f"prepared={prep_res.get('total_prepared', 0)})."
+                            )
+                            if int(prep_res.get("total_prepared") or 0) > 0:
+                                chained_jobs.append(f"daily_reels:{prep_res.get('total_prepared')}")
+                        except Exception as prep_exc:
+                            print(f"Daily Reel batch prep skipped: {sanitize_error(prep_exc, client.token)}")
                         nxt = client.enqueue_downstream_job(
                             job_id,
                             "render_image",

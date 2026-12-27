@@ -54,12 +54,36 @@ export interface PublishingQueueStatus {
   active_leased: number;
   has_due_work: boolean;
   has_live_work: boolean;
+  containers_to_prepare?: number;
+  due_within_window?: number;
+}
+
+export interface DailyReelsQueueStatus {
+  slot_date_ist: string;
+  max_auto_reels_daily?: number;
+  max_auto_images_daily?: number;
+  max_auto_posts_daily?: number;
+  cap_max?: number;
+  published_today?: number;
+  published_today_ist?: number;
+  reels_published_today_ist?: number;
+  images_published_today_ist?: number;
+  cap_remaining: number;
+  containers_to_prepare?: number;
+  slots_needing_prep?: number;
+  pending_slots?: number;
+  ready_slots?: number;
+  awaiting_review_slots?: number;
+  rolling_24_7_active?: boolean;
 }
 
 export interface NewsQueueStatus extends JobQueueStatus {
   slot_key: string;
   slot_label: string;
   slot_ist: string;
+  rolling_slot_key?: string;
+  rolling_slot_ist?: string;
+  rolling_24_7_active?: boolean;
   eligible_workspace_count: number;
   pending_slot_workspaces: number;
   slot_needs_trigger: boolean;
@@ -76,10 +100,32 @@ export interface QueueReadiness {
   max_publish_per_run: number;
   daily_news_limit: number;
   max_videos_daily: number;
+  max_auto_reels_daily?: number;
+  max_auto_images_daily?: number;
+  max_auto_posts_daily?: number;
   publishing: PublishingQueueStatus;
   video: JobQueueStatus;
   image: JobQueueStatus;
   news: NewsQueueStatus;
+  daily_reels?: DailyReelsQueueStatus;
+}
+
+export interface DirectPublishResult {
+  scheduled_live_ready: boolean;
+  published_count: number;
+  containers_prepared: number;
+  skipped_count: number;
+  failed_count: number;
+  uncertain_count: number;
+  results: Array<{
+    scheduled_post_id: string;
+    action: string;
+    error_class?: string;
+    reason?: string;
+    publish_delay_seconds?: number | null;
+    retryable?: boolean;
+  }>;
+  reason?: string;
 }
 
 export interface DispatchDecision {
@@ -152,12 +198,20 @@ export interface TickTargetResult {
     | "skipped_gate"
     | "simulated"
     | "skipped_locked"
+    | "executed_direct"
     | "dispatched"
     | "dispatch_failed";
   dryRun: boolean;
   triggerSource: TriggerSource;
   reason: string;
   httpStatus?: number;
+  directSummary?: {
+    publishedCount: number;
+    containersPrepared: number;
+    skippedCount: number;
+    failedCount: number;
+    uncertainCount: number;
+  };
 }
 
 export interface ScheduledTickSummary {

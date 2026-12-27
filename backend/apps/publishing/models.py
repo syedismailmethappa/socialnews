@@ -56,6 +56,8 @@ class ScheduledPost(UUIDTimeStampedModel):
     retry_count = models.PositiveSmallIntegerField(default=0)
     max_retries = models.PositiveSmallIntegerField(default=3)
     last_error = models.TextField(blank=True)
+    actual_published_at = models.DateTimeField(null=True, blank=True)
+    publish_delay_seconds = models.IntegerField(null=True, blank=True)
 
     class Meta:
         db_table = "np_scheduled_posts"
@@ -107,3 +109,90 @@ class PublishingAttempt(UUIDTimeStampedModel):
 
     class Meta:
         db_table = "np_publishing_attempts"
+
+
+class DailyReelSlot(UUIDTimeStampedModel):
+    class Batch(models.TextChoices):
+        MORNING = "morning", "Morning batch"
+        EVENING = "evening", "Evening batch"
+        ROLLING = "rolling", "Rolling 24/7 cycle"
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        PREPARING = "preparing", "Preparing"
+        RENDERING = "rendering", "Rendering"
+        AWAITING_REVIEW = "awaiting_review", "Awaiting review"
+        READY = "ready", "Ready to publish"
+        CONTAINER_READY = "container_ready", "IG container ready"
+        PUBLISHING = "publishing", "Publishing"
+        PUBLISHED = "published", "Published"
+        SKIPPED = "skipped", "Skipped"
+        FAILED = "failed", "Failed"
+
+    workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE, related_name="daily_reel_slots")
+    slot_date_ist = models.DateField(db_index=True)
+    batch = models.CharField(max_length=16, choices=Batch.choices, db_index=True)
+    post_type = models.CharField(
+        max_length=16,
+        choices=ContentDraft.PostType.choices,
+        default=ContentDraft.PostType.REEL,
+        db_index=True,
+    )
+    cycle_index = models.PositiveSmallIntegerField(default=1, db_index=True)
+    cycle_start_utc = models.DateTimeField(null=True, blank=True, db_index=True)
+    slot_index = models.PositiveSmallIntegerField()
+    slot_time_ist = models.CharField(max_length=5)
+    scheduled_for = models.DateTimeField(db_index=True)
+    idempotency_key = models.CharField(max_length=128, unique=True)
+    status = models.CharField(max_length=24, choices=Status.choices, default=Status.PENDING, db_index=True)
+    article = models.ForeignKey(
+        NewsArticle,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="daily_reel_slots",
+    )
+    video_project = models.ForeignKey(
+        "videos.VideoProject",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="daily_reel_slots",
+    )
+    draft = models.ForeignKey(
+        ContentDraft,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="daily_reel_slots",
+    )
+    scheduled_post = models.ForeignKey(
+        ScheduledPost,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="daily_reel_slots",
+    )
+    skip_or_error_reason = models.TextField(blank=True)
+    actual_published_at = models.DateTimeField(null=True, blank=True)
+    publish_delay_seconds = models.IntegerField(null=True, blank=True)
+
+    class Meta:
+        db_table = "np_daily_reel_slots"
+        ordering = ["slot_date_ist", "slot_index"]
+        indexes = [
+            models.Index(fields=["workspace", "slot_date_ist", "status"]),
+            models.Index(fields=["status", "scheduled_for"]),
+            models.Index(fields=["workspace", "slot_date_ist", "cycle_index"]),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["workspace", "slot_date_ist", "slot_time_ist", "post_type"],
+                name="uniq_daily_reel_slot_time",
+            ),
+            models.UniqueConstraint(
+                condition=models.Q(article__isnull=False) & ~models.Q(status="skipped"),
+                fields=["workspace", "slot_date_ist", "article"],
+                name="uniq_daily_reel_slot_article",
+            ),
+        ]

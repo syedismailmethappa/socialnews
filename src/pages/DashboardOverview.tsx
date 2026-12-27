@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Bar,
@@ -12,6 +13,7 @@ import {
   ArrowUpRight,
   Calendar,
   CheckCircle2,
+  Clock,
   Film,
   Instagram,
   Layers,
@@ -27,6 +29,7 @@ import { toast } from 'sonner';
 import { useAppStore } from '../stores/useAppStore';
 import { extractApiError, newspilotApi } from '../services/api';
 import { formatIstTime } from '../utils/cn';
+import type { DailyReelDashboard } from '../types';
 
 const DEMO_PIPELINE_DATA = [
   { day: 'Mon', collected: 42, verified: 10, published: 3 },
@@ -90,11 +93,42 @@ export function DashboardOverview() {
     isDemoMode,
     authStatus,
     toggleAutomationPaused,
+    setDailyReelPolicy,
     hydrateWorkspaceData,
   } = useAppStore();
   const navigate = useNavigate();
+  const [reelDashboard, setReelDashboard] = useState<DailyReelDashboard | null>(null);
+  const [loadingReelDash, setLoadingReelDash] = useState(false);
+  const [slotFilter, setSlotFilter] = useState<'all' | 'reel' | 'image'>('all');
+  const [updatingInterval, setUpdatingInterval] = useState(false);
 
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0];
+
+  useEffect(() => {
+    if (authStatus !== 'authenticated' || !activeWorkspace || isDemoMode) {
+      setReelDashboard(null);
+      return;
+    }
+    let cancelled = false;
+    setLoadingReelDash(true);
+    newspilotApi.publishing
+      .dailyDashboard()
+      .then((resp) => {
+        if (!cancelled && resp.data) {
+          setReelDashboard(resp.data as DailyReelDashboard);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setReelDashboard(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingReelDash(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authStatus, activeWorkspace?.id, isDemoMode]);
+
   const verifiedCount = articles.filter(
     (a) => a.verificationStatus === 'multiple_sources' || a.verificationStatus === 'approved'
   ).length;
@@ -270,6 +304,288 @@ export function DashboardOverview() {
           );
         })}
       </div>
+
+      {/* 24/7 News Automation Dashboard */}
+      {activeWorkspace && (
+        <div className="rounded-2xl border border-slate-200/80 dark:border-white/[0.08] bg-white dark:bg-[#101520] p-5 sm:p-6 space-y-5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="font-display font-semibold text-[15px] tracking-[-0.015em] text-slate-950 dark:text-white">
+                24/7 News Automation Dashboard
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                {reelDashboard
+                  ? `${reelDashboard.slot_date_ist} (IST) · ${reelDashboard.automation_paused ? 'Paused' : 'Active'} · ${reelDashboard.daily_reel_target ?? 12} Reels + ${reelDashboard.daily_image_target ?? 24} Images = ${reelDashboard.daily_total_target ?? 36}/day · Cap remaining ${reelDashboard.daily_cap_remaining}/${reelDashboard.daily_cap_max}`
+                  : loadingReelDash
+                  ? 'Loading today’s 24/7 IST schedule…'
+                  : '12 Reels + 24 Image posts = 36 IST publishing slots / day'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {reelDashboard?.next_slot_time_ist && (
+                <span className="inline-flex items-center gap-1.5 text-xs font-mono text-slate-600 dark:text-slate-300">
+                  <Clock className="w-3.5 h-3.5 text-blue-500" />
+                  <span>
+                    Next: {reelDashboard.next_slot_time_ist} IST
+                    {reelDashboard.next_slot_post_type
+                      ? ` (${reelDashboard.next_slot_post_type === 'image' ? 'Image' : 'Reel'})`
+                      : ''}
+                  </span>
+                </span>
+              )}
+              <select
+                aria-label="Publishing interval"
+                value={activeWorkspace.cycleIntervalMinutes || reelDashboard?.cycle_interval_minutes || 120}
+                disabled={updatingInterval}
+                onChange={async (e) => {
+                  const nextInterval = Number(e.target.value);
+                  if (authStatus === 'authenticated') {
+                    setUpdatingInterval(true);
+                    try {
+                      await newspilotApi.workspaces.setDailyReelPolicy(activeWorkspace.id, {
+                        schedule_mode: 'rolling_24_7',
+                        cycle_interval_minutes: nextInterval,
+                      });
+                    } catch (err) {
+                      toast.error(extractApiError(err, 'Failed to update interval.').message);
+                      setUpdatingInterval(false);
+                      return;
+                    }
+                    setUpdatingInterval(false);
+                  }
+                  setDailyReelPolicy({ scheduleMode: 'rolling_24_7', cycleIntervalMinutes: nextInterval });
+                  toast.success(`Publishing interval set to every ${nextInterval} min.`);
+                }}
+                className="rounded-lg border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#0F1624] px-2.5 py-1.5 text-[11px] font-mono text-slate-700 dark:text-slate-200"
+              >
+                {[60, 120, 180, 240, 360].map((m) => (
+                  <option key={m} value={m}>
+                    Every {m}m
+                  </option>
+                ))}
+              </select>
+              <button
+                onClick={async () => {
+                  if (authStatus === 'authenticated') {
+                    try {
+                      if (activeWorkspace.automationPaused) {
+                        await newspilotApi.automation.resume(activeWorkspace.id);
+                      } else {
+                        await newspilotApi.automation.pause(activeWorkspace.id);
+                      }
+                    } catch (err) {
+                      toast.error(extractApiError(err, 'Could not update pause state.').message);
+                      return;
+                    }
+                  }
+                  toggleAutomationPaused();
+                  setReelDashboard((prev) =>
+                    prev ? { ...prev, automation_paused: !activeWorkspace.automationPaused } : prev
+                  );
+                  toast.success(activeWorkspace.automationPaused ? 'Automation resumed.' : 'Automation paused.');
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/[0.1] px-2.5 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-white/[0.04]"
+              >
+                {activeWorkspace.automationPaused ? (
+                  <PlayCircle className="w-3.5 h-3.5 text-emerald-500" />
+                ) : (
+                  <PauseCircle className="w-3.5 h-3.5 text-red-500" />
+                )}
+                <span>{activeWorkspace.automationPaused ? 'Resume' : 'Pause'}</span>
+              </button>
+              <button
+                onClick={() => navigate('/app/settings')}
+                className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
+              >
+                <span>Edit schedule</span>
+                <ArrowUpRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3 text-xs">
+            {[
+              [
+                'Daily target',
+                `${reelDashboard?.daily_total_target ?? 36} (${reelDashboard?.daily_reel_target ?? 12}R/${reelDashboard?.daily_image_target ?? 24}I)`,
+              ],
+              [
+                'Published',
+                `${reelDashboard?.total_published ?? publishedCount} (${reelDashboard?.reels_published ?? 0}R/${reelDashboard?.images_published ?? 0}I)`,
+              ],
+              ['Rendering', String(reelDashboard?.reels_rendering ?? 0)],
+              ['Pending', String(reelDashboard?.pending_slots ?? reelDashboard?.remaining_slots ?? 36)],
+              ['Ready', String(reelDashboard?.reels_ready ?? 0)],
+              ['Blocked', String(reelDashboard?.blocked_slots ?? reelDashboard?.reels_awaiting_review ?? 0)],
+              ['Failed', String(reelDashboard?.failed_slots ?? 0)],
+              [
+                'Publish delay',
+                reelDashboard?.latest_publish_delay_seconds !== null &&
+                reelDashboard?.latest_publish_delay_seconds !== undefined
+                  ? `${reelDashboard.latest_publish_delay_seconds}s${
+                      reelDashboard.avg_publish_delay_seconds !== null
+                        ? ` (avg ${reelDashboard.avg_publish_delay_seconds}s)`
+                        : ''
+                    }`
+                  : '—',
+              ],
+            ].map(([label, val]) => (
+              <div
+                key={label}
+                className="rounded-xl border border-slate-100 dark:border-white/[0.06] bg-slate-50/70 dark:bg-white/[0.02] p-3"
+              >
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{label}</p>
+                <p className="font-mono font-semibold text-sm tabular-nums text-slate-900 dark:text-white mt-1">
+                  {val}
+                </p>
+              </div>
+            ))}
+          </div>
+
+          {/* API Quota & Resource Usage */}
+          <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+            {[
+              {
+                label: `IG 24h Quota (${reelDashboard?.quota?.ig_quota_source === 'instagram_graph_api' ? 'live' : 'est.'})`,
+                used: reelDashboard?.quota?.ig_quota_used ?? reelDashboard?.total_published ?? 0,
+                limit: reelDashboard?.quota?.ig_quota_limit ?? 50,
+              },
+              {
+                label: 'Video Renders Today',
+                used: reelDashboard?.quota?.videos_created_today ?? reelDashboard?.videos_created_today ?? 0,
+                limit: reelDashboard?.quota?.max_videos_daily ?? reelDashboard?.max_videos_daily ?? 12,
+              },
+              {
+                label: 'Image Renders Today',
+                used: reelDashboard?.quota?.images_created_today ?? 0,
+                limit: reelDashboard?.quota?.max_images_daily ?? 24,
+              },
+              {
+                label: 'Articles Collected Today',
+                used: reelDashboard?.quota?.articles_collected_today ?? reelDashboard?.news_collected ?? articles.length,
+                limit: reelDashboard?.quota?.max_articles_daily ?? 120,
+              },
+            ].map((q) => {
+              const pct = Math.min(100, Math.round((q.used / Math.max(1, q.limit)) * 100));
+              return (
+                <div
+                  key={q.label}
+                  className="rounded-xl border border-slate-100 dark:border-white/[0.06] p-3 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="text-slate-500 dark:text-slate-400 truncate">{q.label}</span>
+                    <span className="font-mono font-semibold tabular-nums text-slate-800 dark:text-slate-200">
+                      {q.used}/{q.limit}
+                    </span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-slate-100 dark:bg-white/[0.06] overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all ${
+                        pct >= 90 ? 'bg-red-500' : pct >= 70 ? 'bg-amber-500' : 'bg-blue-500'
+                      }`}
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Filterable 36-Slot IST Grid */}
+          <div className="space-y-2.5 pt-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                Today&apos;s IST publishing timeline
+              </span>
+              <div className="flex items-center gap-1 rounded-lg border border-slate-200/80 dark:border-white/[0.08] p-0.5 text-[11px]">
+                {(['all', 'reel', 'image'] as const).map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    onClick={() => setSlotFilter(tab)}
+                    className={`px-2.5 py-1 rounded-md capitalize font-medium transition-colors ${
+                      slotFilter === tab
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {tab === 'all' ? 'All' : tab === 'reel' ? 'Reels' : 'Images'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 sm:grid-cols-6 lg:grid-cols-9 xl:grid-cols-12 gap-2">
+              {(() => {
+                const rawSlots =
+                  reelDashboard?.slots && reelDashboard.slots.length > 0
+                    ? reelDashboard.slots
+                    : Array.from({ length: 12 }, (_, c) => {
+                        const baseMin = c * (activeWorkspace.cycleIntervalMinutes || 120);
+                        const fmt = (m: number) => {
+                          const w = ((m % 1440) + 1440) % 1440;
+                          return `${String(Math.floor(w / 60)).padStart(2, '0')}:${String(w % 60).padStart(2, '0')}`;
+                        };
+                        return [
+                          {
+                            id: `c-${c}-r`,
+                            post_type: 'reel' as const,
+                            slot_time_ist: fmt(baseMin),
+                            status: 'pending' as const,
+                            reason: '',
+                          },
+                          {
+                            id: `c-${c}-i1`,
+                            post_type: 'image' as const,
+                            slot_time_ist: fmt(baseMin + (activeWorkspace.imagePostOffset1Minutes ?? 5)),
+                            status: 'pending' as const,
+                            reason: '',
+                          },
+                          {
+                            id: `c-${c}-i2`,
+                            post_type: 'image' as const,
+                            slot_time_ist: fmt(baseMin + (activeWorkspace.imagePostOffset2Minutes ?? 10)),
+                            status: 'pending' as const,
+                            reason: '',
+                          },
+                        ];
+                      }).flat();
+                return rawSlots
+                  .filter((s) => slotFilter === 'all' || (s.post_type || 'reel') === slotFilter)
+                  .map((s) => (
+                    <div
+                      key={s.id}
+                      title={s.reason || `${s.slot_time_ist} IST (${s.post_type || 'reel'}) — ${s.status}`}
+                      className={`rounded-lg border px-2 py-2 text-center ${
+                        s.status === 'published'
+                          ? 'border-emerald-500/30 bg-emerald-500/5'
+                          : s.status === 'failed'
+                          ? 'border-red-500/30 bg-red-500/5'
+                          : s.status === 'skipped' || s.status === 'awaiting_review'
+                          ? 'border-amber-500/30 bg-amber-500/5'
+                          : s.status === 'container_ready' || s.status === 'ready'
+                          ? 'border-blue-500/30 bg-blue-500/5'
+                          : 'border-slate-200/80 dark:border-white/[0.06]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-center gap-1">
+                        <span className="font-mono text-[11px] font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                          {s.slot_time_ist}
+                        </span>
+                        <span className="text-[9px] font-mono uppercase text-slate-400">
+                          {(s.post_type || 'reel') === 'image' ? 'I' : 'R'}
+                        </span>
+                      </div>
+                      <p className="text-[10px] capitalize text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                        {s.status.replace('_', ' ')}
+                      </p>
+                    </div>
+                  ));
+              })()}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Main Split: Chart + Daily Schedule */}
       <div className="grid lg:grid-cols-12 gap-5 items-stretch">

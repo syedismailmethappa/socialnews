@@ -9,6 +9,7 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import APIException
 from rest_framework.response import Response
 from rest_framework.routers import DefaultRouter
+from rest_framework.views import APIView
 from apps.automation.models import AutomationJob
 from apps.instagram.client import (
     InstagramAPIError,
@@ -20,9 +21,10 @@ from apps.instagram.client import (
 )
 from apps.instagram.models import InstagramAccount
 from apps.news.rights import get_article_effective_rights_status, get_article_rights_label
-from apps.workspaces.models import WorkspaceMember
+from apps.workspaces.models import Workspace, WorkspaceMember
 from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, WorkspaceScopedQuerySetMixin
-from .models import ContentDraft, PublishedPost, ScheduledPost
+from .daily_reels import get_daily_reel_dashboard, prepare_daily_batch_reels
+from .models import ContentDraft, DailyReelSlot, PublishedPost, ScheduledPost
 from .scheduler import ensure_publish_job_for_scheduled_post
 
 _CONFLICT_ERROR_CLASSES = {
@@ -274,6 +276,8 @@ class ScheduledPostSerializer(serializers.ModelSerializer):
             "locked_at",
             "locked_by",
             "retry_count",
+            "actual_published_at",
+            "publish_delay_seconds",
             "created_at",
             "updated_at",
         )
@@ -719,8 +723,60 @@ class PublishedPostViewSet(WorkspaceScopedQuerySetMixin, viewsets.ReadOnlyModelV
         return self.filter_by_workspace(PublishedPost.objects.all()).order_by("-published_at")
 
 
+class DailyReelDashboardView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
+
+    def get(self, request):
+        ws_id = (request.headers.get("X-Workspace-Id") or request.query_params.get("workspace_id") or "").strip()
+        try:
+            ws_uuid = uuid.UUID(ws_id)
+        except (TypeError, ValueError):
+            return Response({"detail": "Valid X-Workspace-Id header is required."}, status=status.HTTP_400_BAD_REQUEST)
+        ws = Workspace.objects.filter(id=ws_uuid, members__user=request.user).first()
+        if not ws:
+            return Response({"detail": "Workspace not found."}, status=status.HTTP_404_NOT_FOUND)
+        return Response(get_daily_reel_dashboard(ws))
+
+
+class DailyReelPrepareView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember, CanEditWorkspace]
+
+    def post(self, request):
+        ws_id = (request.headers.get("X-Workspace-Id") or request.data.get("workspace_id") or "").strip()
+        try:
+            ws_uuid = uuid.UUID(ws_id)
+        except (TypeError, ValueError):
+            return Response({"detail": "Valid X-Workspace-Id header is required."}, status=status.HTTP_400_BAD_REQUEST)
+        ws = Workspace.objects.filter(id=ws_uuid, members__user=request.user).first()
+        if not ws:
+            return Response({"detail": "Workspace not found."}, status=status.HTTP_404_NOT_FOUND)
+        batch = str(request.data.get("batch") or "").strip().lower() or None
+        if batch and batch not in {DailyReelSlot.Batch.MORNING, DailyReelSlot.Batch.EVENING, DailyReelSlot.Batch.ROLLING}:
+            return Response({"detail": "batch must be 'morning', 'evening', or 'rolling'."}, status=status.HTTP_400_BAD_REQUEST)
+        raw_cycle = request.data.get("cycle_index")
+        cycle_idx = None
+        if raw_cycle not in (None, ""):
+            try:
+                cycle_idx = max(1, min(12, int(raw_cycle)))
+            except (TypeError, ValueError):
+                return Response({"detail": "cycle_index must be an integer between 1 and 12."}, status=status.HTTP_400_BAD_REQUEST)
+        raw_dry_run = request.data.get("dry_run", True)
+        dry_run = raw_dry_run if isinstance(raw_dry_run, bool) else True
+        if cycle_idx is not None:
+            from .daily_reels import prepare_cycle_content
+
+            summary = prepare_cycle_content(ws, cycle_index=cycle_idx, dry_run=dry_run)
+        else:
+            summary = prepare_daily_batch_reels(ws, batch=batch, dry_run=dry_run)
+        return Response(summary, status=status.HTTP_202_ACCEPTED if summary["prepared_count"] > 0 else status.HTTP_200_OK)
+
+
 router = DefaultRouter()
 router.register(r"drafts", ContentDraftViewSet, basename="draft")
 router.register(r"schedule", ScheduledPostViewSet, basename="scheduled-post")
 router.register(r"history", PublishedPostViewSet, basename="published-post")
-urlpatterns = [path("", include(router.urls))]
+urlpatterns = [
+    path("daily-dashboard/", DailyReelDashboardView.as_view(), name="daily-reel-dashboard"),
+    path("daily-dashboard/prepare/", DailyReelPrepareView.as_view(), name="daily-reel-prepare"),
+    path("", include(router.urls)),
+]

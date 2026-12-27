@@ -12,9 +12,10 @@ from __future__ import annotations
 import logging
 import re
 import time
-from datetime import datetime, timedelta, timezone as dt_timezone
+from datetime import datetime, time as dt_time, timedelta, timezone as dt_timezone
 from typing import Any, Callable
 from urllib.parse import urljoin, urlparse
+from zoneinfo import ZoneInfo
 
 import requests
 from django.conf import settings
@@ -26,9 +27,63 @@ from apps.ai_agents.services import classify_image_rights
 from apps.core.security import validate_external_url
 from apps.instagram.models import InstagramAccount
 from apps.news.rights import check_article_rights_for_publishing, get_article_effective_rights_status
-from apps.publishing.models import ContentDraft, PublishedPost, PublishingAttempt, ScheduledPost
+from apps.publishing.models import ContentDraft, DailyReelSlot, PublishedPost, PublishingAttempt, ScheduledPost
 from apps.videos.models import VideoProject
 from apps.workspaces.models import Workspace
+
+_IST_TZ = ZoneInfo("Asia/Kolkata")
+
+
+def get_max_auto_reels_daily() -> int:
+    raw = int(getattr(settings, "MAX_AUTO_REELS_DAILY", 12) or 12)
+    return max(1, min(raw, 12))
+
+
+def get_max_auto_images_daily() -> int:
+    raw = int(getattr(settings, "MAX_AUTO_IMAGES_DAILY", 24) or 24)
+    return max(1, min(raw, 24))
+
+
+def get_max_auto_posts_daily() -> int:
+    raw = int(getattr(settings, "MAX_AUTO_POSTS_DAILY", 36) or 36)
+    return max(1, min(raw, 36))
+
+
+def _ist_day_bounds(now: datetime | None = None) -> tuple[datetime, datetime]:
+    ref = _to_utc_aware(now or timezone.now())
+    ist_date = ref.astimezone(_IST_TZ).date()
+    start_ist = datetime.combine(ist_date, dt_time(0, 0, 0), tzinfo=_IST_TZ)
+    end_ist = start_ist + timedelta(days=1)
+    return start_ist.astimezone(dt_timezone.utc), end_ist.astimezone(dt_timezone.utc)
+
+
+def count_published_reels_today_ist(workspace: Workspace, *, now: datetime | None = None) -> int:
+    start_utc, end_utc = _ist_day_bounds(now)
+    return PublishedPost.objects.filter(
+        workspace=workspace,
+        post_type=ContentDraft.PostType.REEL,
+        published_at__gte=start_utc,
+        published_at__lt=end_utc,
+    ).count()
+
+
+def count_published_images_today_ist(workspace: Workspace, *, now: datetime | None = None) -> int:
+    start_utc, end_utc = _ist_day_bounds(now)
+    return PublishedPost.objects.filter(
+        workspace=workspace,
+        post_type=ContentDraft.PostType.IMAGE,
+        published_at__gte=start_utc,
+        published_at__lt=end_utc,
+    ).count()
+
+
+def count_published_posts_today_ist(workspace: Workspace, *, now: datetime | None = None) -> int:
+    start_utc, end_utc = _ist_day_bounds(now)
+    return PublishedPost.objects.filter(
+        workspace=workspace,
+        published_at__gte=start_utc,
+        published_at__lt=end_utc,
+    ).count()
 
 logger = logging.getLogger(__name__)
 
@@ -510,6 +565,31 @@ class InstagramGraphClient:
             )
         return payload
 
+    def get_content_publishing_limit(self) -> dict[str, Any]:
+        """
+        Query the official Instagram Graph API `content_publishing_limit` edge
+        (read-only) to inspect the account's actual rolling 24-hour publishing quota.
+        """
+        payload = self._request(
+            "GET",
+            f"{self.account.ig_user_id}/content_publishing_limit",
+            params={"fields": "quota_usage,config"},
+            timeout=15,
+        )
+        rows = payload.get("data") if isinstance(payload, dict) else None
+        first = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else (payload if isinstance(payload, dict) else {})
+        usage = int(first.get("quota_usage") or 0)
+        cfg = first.get("config") if isinstance(first.get("config"), dict) else {}
+        quota_total = int(cfg.get("quota_total") or 50)
+        quota_duration = int(cfg.get("quota_duration") or 86400)
+        return {
+            "quota_usage": max(0, usage),
+            "quota_total": max(1, quota_total),
+            "quota_remaining": max(0, quota_total - usage),
+            "quota_duration_seconds": quota_duration,
+            "source": "instagram_graph_api",
+        }
+
     def refresh_long_lived_token(self) -> str:
         """Refresh Instagram Login long-lived token (60 days validity)."""
         if self.account.login_mode != InstagramAccount.LoginMode.INSTAGRAM_LOGIN:
@@ -819,6 +899,14 @@ def _record_published_post(
         scheduled.locked_at = None
         scheduled.locked_by = ""
         scheduled.last_error = ""
+        actual_pub_dt = existing.published_at or now
+        delay_seconds: int | None = None
+        if scheduled.scheduled_for:
+            delay_seconds = int(
+                round((_to_utc_aware(actual_pub_dt) - _to_utc_aware(scheduled.scheduled_for)).total_seconds())
+            )
+        scheduled.actual_published_at = actual_pub_dt
+        scheduled.publish_delay_seconds = delay_seconds
         scheduled.save(
             update_fields=[
                 "status",
@@ -828,11 +916,20 @@ def _record_published_post(
                 "locked_at",
                 "locked_by",
                 "last_error",
+                "actual_published_at",
+                "publish_delay_seconds",
                 "updated_at",
             ]
         )
         draft.status = ContentDraft.Status.PUBLISHED
         draft.save(update_fields=["status", "updated_at"])
+        DailyReelSlot.objects.filter(scheduled_post=scheduled).update(
+            status=DailyReelSlot.Status.PUBLISHED,
+            actual_published_at=actual_pub_dt,
+            publish_delay_seconds=delay_seconds,
+            skip_or_error_reason="",
+            updated_at=now,
+        )
         return existing
 
 
@@ -1069,6 +1166,83 @@ def _claim_scheduled_post(scheduled_id, worker_id: str) -> tuple[ScheduledPost, 
         return locked, None
 
 
+def prepare_ig_container_for_scheduled_post(
+    scheduled: ScheduledPost,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """
+    Pre-create (and persist) an Instagram media container shortly before scheduled_for
+    so the final publish call at slot time executes immediately.
+    NEVER calls media_publish.
+    """
+    check_now = _to_utc_aware(now or timezone.now())
+    workspace = scheduled.workspace
+    draft = scheduled.draft
+    account = scheduled.instagram_account
+
+    if bool(getattr(settings, "DRY_RUN", True)) or not is_live_publish_env_allowed():
+        return {"prepared": False, "reason": "Live publishing env gates are disabled."}
+    if not bool(getattr(settings, "ENABLE_SCHEDULED_LIVE_PUBLISHING", False)):
+        return {"prepared": False, "reason": "ENABLE_SCHEDULED_LIVE_PUBLISHING is disabled."}
+    if workspace.automation_paused:
+        return {"prepared": False, "reason": "Workspace automation is paused."}
+    if not getattr(workspace, "auto_prepare_ig_containers", True):
+        return {"prepared": False, "reason": "Container pre-creation is disabled for this workspace."}
+    if scheduled.reconciliation_required:
+        return {"prepared": False, "reason": "Post requires reconciliation."}
+    if scheduled.ig_container_id:
+        return {
+            "prepared": False,
+            "reason": "Container already exists.",
+            "ig_container_id": scheduled.ig_container_id,
+            "container_status": scheduled.container_status,
+        }
+    if draft.post_type != ContentDraft.PostType.REEL:
+        return {"prepared": False, "reason": "Container pre-creation is enabled for Reels only."}
+    if PublishedPost.objects.filter(draft=draft).exists():
+        return {"prepared": False, "reason": "Draft already published."}
+
+    account_issues = validate_publish_account(account, workspace, now=check_now)
+    if account_issues:
+        return {"prepared": False, "reason": "; ".join(account_issues)}
+    assets = list(draft.media_assets.all())
+    is_explicitly_approved = draft.approved_by_id is not None and draft.approved_at is not None
+    media_issues, _ = _validate_media_and_image_rights(
+        scheduled,
+        draft,
+        assets,
+        is_explicitly_approved=is_explicitly_approved,
+    )
+    if media_issues:
+        return {"prepared": False, "reason": "; ".join(media_issues)}
+
+    client = InstagramGraphClient(account)
+    caption = _build_draft_caption(draft)
+    container_id = client.create_reel_container(assets[0].url, caption, share_to_feed=True)
+    with transaction.atomic():
+        locked = ScheduledPost.objects.select_for_update().get(id=scheduled.id)
+        if locked.ig_container_id:
+            return {
+                "prepared": False,
+                "ig_container_id": locked.ig_container_id,
+                "container_status": locked.container_status,
+            }
+        locked.ig_container_id = container_id
+        locked.container_status = "IN_PROGRESS"
+        locked.save(update_fields=["ig_container_id", "container_status", "updated_at"])
+        DailyReelSlot.objects.filter(scheduled_post=locked).exclude(
+            status=DailyReelSlot.Status.PUBLISHED
+        ).update(status=DailyReelSlot.Status.CONTAINER_READY, updated_at=check_now)
+
+    return {
+        "prepared": True,
+        "scheduled_post_id": str(scheduled.id),
+        "ig_container_id": container_id,
+        "container_status": "IN_PROGRESS",
+    }
+
+
 def execute_scheduled_publish(
     scheduled: ScheduledPost,
     *,
@@ -1077,6 +1251,7 @@ def execute_scheduled_publish(
     live_publish_authorized: bool = False,
     require_explicit_approval: bool = False,
     check_schedule_time: bool = True,
+    enforce_daily_reel_cap: bool = True,
     now: datetime | None = None,
 ) -> PublishedPost:
     """
@@ -1160,6 +1335,52 @@ def execute_scheduled_publish(
     existing = PublishedPost.objects.filter(draft=draft).first()
     if existing:
         return existing
+
+    # Enforce hard daily IST caps: 12 Reels, 24 Images, 36 total automated posts.
+    if enforce_daily_reel_cap:
+        max_total = get_max_auto_posts_daily()
+        total_today = count_published_posts_today_ist(workspace, now=check_now)
+        if total_today >= max_total:
+            raise InstagramAPIError(
+                f"Daily publishing cap reached ({total_today}/{max_total} posts published today IST).",
+                recoverable=False,
+                error_class="daily_cap_reached",
+            )
+        if draft.post_type == ContentDraft.PostType.REEL:
+            max_reels = get_max_auto_reels_daily()
+            published_today = count_published_reels_today_ist(workspace, now=check_now)
+            if published_today >= max_reels:
+                raise InstagramAPIError(
+                    f"Daily Reel publishing cap reached ({published_today}/{max_reels} Reels published today IST).",
+                    recoverable=False,
+                    error_class="daily_cap_reached",
+                )
+        elif draft.post_type == ContentDraft.PostType.IMAGE:
+            max_images = get_max_auto_images_daily()
+            published_imgs = count_published_images_today_ist(workspace, now=check_now)
+            if published_imgs >= max_images:
+                raise InstagramAPIError(
+                    f"Daily image publishing cap reached ({published_imgs}/{max_images} images published today IST).",
+                    recoverable=False,
+                    error_class="daily_cap_reached",
+                )
+
+    # Check actual Instagram account 24h publishing quota via official Graph API.
+    if enforce_daily_reel_cap:
+        try:
+            quota_info = InstagramGraphClient(account).get_content_publishing_limit()
+            if quota_info["quota_remaining"] <= 0:
+                raise InstagramAPIError(
+                    f"Instagram account 24h publishing quota exhausted ({quota_info['quota_usage']}/{quota_info['quota_total']}).",
+                    recoverable=True,
+                    error_class="ig_quota_exhausted",
+                )
+        except InstagramAPIError as quota_exc:
+            if quota_exc.error_class == "ig_quota_exhausted":
+                raise
+            logger.warning("Instagram quota check unavailable (continuing with local IST caps): %s", sanitize_meta_error(quota_exc))
+        except Exception as quota_exc:
+            logger.warning("Instagram quota check skipped: %s", sanitize_meta_error(quota_exc))
 
     # Pre-claim validation for media integrity, required news photos, unresolved rights, and sensitive articles
     pre_assets = list(draft.media_assets.all())

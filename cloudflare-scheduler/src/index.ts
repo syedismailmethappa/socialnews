@@ -36,7 +36,7 @@ const handler: ExportedHandler<Env> = {
             hasWorkerServiceToken: Boolean(String(env.WORKER_SERVICE_TOKEN ?? "").trim()),
             hasGitHubActionsToken: Boolean(String(env.GITHUB_ACTIONS_TOKEN ?? "").trim()),
           },
-          crons: ["*/5 * * * *", "*/15 * * * *", "30 0,12 * * *"],
+          crons: ["* * * * *", "*/5 * * * *", "30 */2 * * *"],
         }),
         {
           status: 200,

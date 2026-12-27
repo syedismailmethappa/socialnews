@@ -133,6 +133,27 @@ function mapApiWorkspace(raw: Record<string, unknown>): Workspace {
       : [],
     autoDiscoverLicensedImages: raw.auto_discover_licensed_images !== undefined ? Boolean(raw.auto_discover_licensed_images) : true,
     autoApproveVerifiedCcImages: Boolean(raw.auto_approve_verified_cc_images),
+    scheduleMode: (raw.schedule_mode as 'rolling_24_7' | 'fixed_batches') || 'rolling_24_7',
+    cycleIntervalMinutes: Number(raw.cycle_interval_minutes || 120),
+    cycleStartTimeIst: String(raw.cycle_start_time_ist || '00:00'),
+    imagePostOffset1Minutes:
+      raw.image_post_offset_1_minutes !== undefined ? Number(raw.image_post_offset_1_minutes) : 5,
+    imagePostOffset2Minutes:
+      raw.image_post_offset_2_minutes !== undefined ? Number(raw.image_post_offset_2_minutes) : 10,
+    dailyReelTarget: Number(raw.daily_reel_target || 12),
+    dailyImageTarget: Number(raw.daily_image_target ?? 24),
+    dailyBatchSize: Number(raw.daily_batch_size || 5),
+    morningReelSlots: Array.isArray(raw.morning_reel_slots)
+      ? raw.morning_reel_slots.map((t) => String(t))
+      : ['07:30', '08:30', '09:30', '11:30', '13:30'],
+    eveningReelSlots: Array.isArray(raw.evening_reel_slots)
+      ? raw.evening_reel_slots.map((t) => String(t))
+      : ['19:30', '20:15', '21:00', '21:45', '22:30'],
+    autoReelPipelineEnabled: Boolean(raw.auto_reel_pipeline_enabled),
+    auto247Enabled: Boolean(raw.auto_24_7_enabled),
+    autoApproveVerifiedContent: Boolean(raw.auto_approve_verified_content),
+    autoPrepareIgContainers: raw.auto_prepare_ig_containers !== undefined ? Boolean(raw.auto_prepare_ig_containers) : true,
+    maxMissedCyclesPerTick: Number(raw.max_missed_cycles_per_tick || 1),
     role: (raw.role as Workspace['role']) || 'viewer',
   };
 }
@@ -742,6 +763,23 @@ interface AppState {
   toggleAutomationPaused: () => void;
   setAutomationMode: (mode: AutomationMode) => void;
   setLicensedImagePolicy: (patch: { autoDiscoverLicensedImages?: boolean; autoApproveVerifiedCcImages?: boolean }) => void;
+  setDailyReelPolicy: (patch: {
+    scheduleMode?: 'rolling_24_7' | 'fixed_batches';
+    cycleIntervalMinutes?: number;
+    cycleStartTimeIst?: string;
+    imagePostOffset1Minutes?: number;
+    imagePostOffset2Minutes?: number;
+    maxMissedCyclesPerTick?: number;
+    dailyReelTarget?: number;
+    dailyImageTarget?: number;
+    dailyBatchSize?: number;
+    morningReelSlots?: string[];
+    eveningReelSlots?: string[];
+    autoReelPipelineEnabled?: boolean;
+    auto247Enabled?: boolean;
+    autoApproveVerifiedContent?: boolean;
+    autoPrepareIgContainers?: boolean;
+  }) => void;
 
   // Real backend-backed mutations (demo isolated)
   saveBrandKit: (patch: Partial<BrandKit>) => Promise<ActionResult<BrandKit>>;
@@ -1307,6 +1345,13 @@ export const useAppStore = create<AppState>((set, get) => {
       })),
 
     setLicensedImagePolicy: (patch) =>
+      set((state) => ({
+        workspaces: state.workspaces.map((ws) =>
+          ws.id === state.activeWorkspaceId ? { ...ws, ...patch } : ws
+        ),
+      })),
+
+    setDailyReelPolicy: (patch) =>
       set((state) => ({
         workspaces: state.workspaces.map((ws) =>
           ws.id === state.activeWorkspaceId ? { ...ws, ...patch } : ws

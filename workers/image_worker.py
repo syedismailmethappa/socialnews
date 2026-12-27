@@ -108,9 +108,22 @@ def _try_download_optional_image(url: str, cache_dir: Path, license_name: str = 
 
 def _build_caption(article: dict[str, Any], brand_name: str, default_hashtags: list[str]) -> tuple[str, list[str]]:
     caption = (article.get("caption") or "").strip()
+    source_line = f"Source: {article.get('publisher_name', 'Verified news desk')}"
+    credit = (article.get("image_credit") or "").strip()
+    lic_type = (article.get("image_license_type") or "").strip()
+    attr_line = ""
+    if not article.get("text_only_approved") and credit:
+        attr_line = f"Photo: {credit}" + (f" ({lic_type})" if lic_type else "")
     if not caption:
-        source_line = f"Source: {article.get('publisher_name', 'Verified news desk')}"
-        caption = f"{article.get('headline', '').strip()}\n\n{article.get('summary', '').strip()}\n\n{source_line}\n— {brand_name}"
+        parts = [
+            article.get("headline", "").strip(),
+            article.get("summary", "").strip(),
+            source_line + (f"\n{attr_line}" if attr_line else ""),
+            f"— {brand_name}",
+        ]
+        caption = "\n\n".join(p for p in parts if p)
+    elif attr_line and credit not in caption:
+        caption = f"{caption}\n\n{attr_line}"
     tags = [t if str(t).startswith("#") else f"#{t}" for t in (article.get("hashtags") or default_hashtags) if str(t).strip()]
     return caption, tags[:15]
 
@@ -235,12 +248,17 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
             created_drafts.append(draft_res)
 
         else:
-            # Render up to 10 individual branded news image posts (1080x1350 default)
+            # Render individual branded news image posts (1080x1350 default)
             total = len(articles)
+            slot_id = str(payload.get("daily_reel_slot_id") or "").strip()
             for idx, art in enumerate(articles, start=1):
-                bg_path, bg_warn = _try_download_optional_image(
-                    art.get("image_url", ""), cache_dir, art.get("image_license", "")
-                )
+                is_text_only = bool(art.get("text_only_approved"))
+                if is_text_only:
+                    bg_path, bg_warn = None, ""
+                else:
+                    bg_path, bg_warn = _try_download_optional_image(
+                        art.get("image_url", ""), cache_dir, art.get("image_license", "")
+                    )
                 if bg_warn:
                     warnings.append(bg_warn)
 
@@ -248,6 +266,10 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 headline = art.get("headline") or art.get("title") or "Verified News Update"
                 summary = art.get("summary") or art.get("excerpt") or ""
                 art_lang = art.get("language") or language
+                photo_credit = "" if (is_text_only or bg_path is None) else (art.get("image_credit") or "").strip()
+                src_label = art.get("publisher_name") or "Verified Source"
+                if photo_credit:
+                    src_label = f"{src_label}  |  Photo: {photo_credit[:38]}"
 
                 render_news_graphic(
                     out_png,
@@ -257,7 +279,7 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                     summary=summary,
                     category=art.get("category") or "News",
                     date_label=date_label,
-                    source_label=art.get("publisher_name") or "Verified Source",
+                    source_label=src_label,
                     brand_name=brand_name,
                     language=art_lang,
                     headline_number=idx,
@@ -272,6 +294,10 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 upload = _upload_image_to_cloudinary(out_png, "newspilot_ai/images", pub_id)
                 _verify_public_url(upload["secure_url"], "image/")
 
+                attribution_text = art.get("publisher_name") or ""
+                if photo_credit:
+                    lic_short = (art.get("image_license_type") or "").strip()
+                    attribution_text = f"{attribution_text}; Photo: {photo_credit}" + (f" ({lic_short})" if lic_short else "")
                 media_rec = client.register_media_asset(
                     job_id,
                     {
@@ -285,26 +311,30 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                         "width": width,
                         "height": height,
                         "is_ai_generated": bg_path is None,
-                        "license_name": art.get("image_license") or "Branded graphic / generated layout",
-                        "attribution_text": art.get("publisher_name") or "",
+                        "license_name": (
+                            "Original Graphic Render"
+                            if is_text_only
+                            else (art.get("image_license") or "Branded graphic / generated layout")
+                        ),
+                        "attribution_text": attribution_text[:255],
                     },
                 )
                 caption, tags = _build_caption(art, brand_name, default_hashtags)
-                draft_res = client.create_draft_and_schedule(
-                    job_id,
-                    {
-                        "title": headline[:190],
-                        "post_type": "image",
-                        "language": art_lang,
-                        "caption": caption,
-                        "hashtags": tags,
-                        "source_attribution": art.get("publisher_name") or "",
-                        "article_ids": [art["id"]] if art.get("id") else [],
-                        "media_asset_ids": [media_rec["id"]],
-                        "dry_run": dry_run,
-                        "schedule": bool(payload.get("schedule", not dry_run)),
-                    },
-                )
+                draft_payload: dict[str, Any] = {
+                    "title": headline[:190],
+                    "post_type": "image",
+                    "language": art_lang,
+                    "caption": caption,
+                    "hashtags": tags,
+                    "source_attribution": attribution_text[:255],
+                    "article_ids": [art["id"]] if art.get("id") else [],
+                    "media_asset_ids": [media_rec["id"]],
+                    "dry_run": dry_run,
+                    "schedule": bool(payload.get("schedule", not dry_run)),
+                }
+                if slot_id and total == 1:
+                    draft_payload["daily_reel_slot_id"] = slot_id
+                draft_res = client.create_draft_and_schedule(job_id, draft_payload)
                 uploaded_assets.append({"index": idx, "url": upload["secure_url"], "media_id": media_rec["id"]})
                 created_drafts.append(draft_res)
                 pct = 10 + int((idx / max(1, total)) * 80)

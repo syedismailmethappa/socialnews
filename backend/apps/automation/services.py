@@ -169,6 +169,44 @@ def resolve_ist_schedule_slot(when: datetime | None = None) -> dict[str, Any]:
     }
 
 
+def resolve_rolling_2h_slot(
+    when: datetime | None = None,
+    *,
+    interval_minutes: int = 120,
+    start_time_ist: str = "00:00",
+) -> dict[str, Any]:
+    """
+    Map a UTC timestamp to the current rolling 24/7 IST collection cycle
+    (default every 120 minutes starting at 00:00 IST: 00:00, 02:00, ... 22:00 IST).
+    """
+    ref = when or timezone.now()
+    if not timezone.is_aware(ref):
+        ref = timezone.make_aware(ref, dt_timezone.utc)
+    now_ist = ref.astimezone(IST_TZ)
+    interval = max(60, min(360, int(interval_minutes or 120)))
+    try:
+        sh, sm = (int(x) for x in str(start_time_ist or "00:00").strip().split(":", 1))
+    except ValueError:
+        sh, sm = 0, 0
+    anchor_ist = now_ist.replace(hour=sh, minute=sm, second=0, microsecond=0)
+    if anchor_ist > now_ist:
+        anchor_ist -= timedelta(days=1)
+    elapsed_min = int((now_ist - anchor_ist).total_seconds() // 60)
+    cycle_num = (elapsed_min // interval)
+    slot_ist = anchor_ist + timedelta(minutes=cycle_num * interval)
+    slot_utc = slot_ist.astimezone(dt_timezone.utc)
+    slot_date_ist = slot_ist.strftime("%Y-%m-%d")
+    slot_label = slot_ist.strftime("%H%M") + "_ist"
+    return {
+        "slot_key": f"{slot_date_ist}-r{slot_label}",
+        "slot_date_ist": slot_date_ist,
+        "slot_label": slot_label,
+        "slot_hour_ist": slot_ist.hour,
+        "slot_utc": to_utc_iso(slot_utc),
+        "slot_ist": format_ist(slot_utc),
+    }
+
+
 def _compute_effective_daily_limit(workspace: Workspace) -> int:
     env_daily = max(1, int(getattr(settings, "DAILY_NEWS_LIMIT", 10) or 10))
     env_img_cap = max(1, int(getattr(settings, "MAX_IMAGES_DAILY", 15) or 15))
@@ -270,7 +308,10 @@ def trigger_scheduled_daily_pipelines(
     if not timezone.is_aware(check_now):
         check_now = timezone.make_aware(check_now, dt_timezone.utc)
     slot_ref = scheduled_for or check_now
-    slot = resolve_ist_schedule_slot(slot_ref)
+    if getattr(settings, "ROLLING_24_7_NEWS", False):
+        slot = resolve_rolling_2h_slot(slot_ref)
+    else:
+        slot = resolve_ist_schedule_slot(slot_ref)
 
     env_dry_run_forced = is_dry_run_enforced(requested_dry_run) or (
         trigger_source == "schedule" and not is_scheduled_live_env_allowed()
@@ -512,6 +553,77 @@ def get_queue_readiness(
         news_jobs["queued_ready"] > 0 or news_jobs["stale_leased"] > 0 or slot_needs_trigger
     )
 
+    # 4. 24/7 Daily 36-post (12 Reels + 24 Images) readiness (strictly read-only).
+    from apps.instagram.client import (
+        count_published_images_today_ist,
+        count_published_posts_today_ist,
+        count_published_reels_today_ist,
+        get_max_auto_images_daily,
+        get_max_auto_posts_daily,
+        get_max_auto_reels_daily,
+    )
+    from apps.publishing.daily_reels import get_ist_date
+    from apps.publishing.models import ContentDraft, DailyReelSlot, ScheduledPost
+
+    lead_minutes = int(getattr(settings, "CONTAINER_PREPARE_LEAD_MINUTES", 20) or 20)
+    prep_cutoff = check_now + timedelta(minutes=lead_minutes)
+    max_auto_reels_daily = get_max_auto_reels_daily()
+    max_auto_images_daily = get_max_auto_images_daily()
+    max_auto_posts_daily = get_max_auto_posts_daily()
+
+    containers_qs = ScheduledPost.objects.filter(
+        status=ContentDraft.Status.SCHEDULED,
+        scheduled_for__gt=check_now,
+        scheduled_for__lte=prep_cutoff,
+        reconciliation_required=False,
+        ig_container_id="",
+        workspace__automation_paused=False,
+        workspace__auto_prepare_ig_containers=True,
+        draft__post_type=ContentDraft.PostType.REEL,
+    )
+    if effective_ws_filter is not None:
+        containers_qs = containers_qs.filter(workspace_id__in=effective_ws_filter)
+    containers_to_prepare = containers_qs.count()
+
+    due_within_window_qs = ScheduledPost.objects.filter(
+        status=ContentDraft.Status.SCHEDULED,
+        scheduled_for__lte=check_now,
+        reconciliation_required=False,
+    )
+    if effective_ws_filter is not None:
+        due_within_window_qs = due_within_window_qs.filter(workspace_id__in=effective_ws_filter)
+    due_within_window = due_within_window_qs.count()
+
+    reel_ws_qs = Workspace.objects.filter(automation_paused=False).filter(
+        Q(auto_reel_pipeline_enabled=True) | Q(auto_24_7_enabled=True)
+    )
+    if effective_ws_filter is not None:
+        reel_ws_qs = reel_ws_qs.filter(id__in=effective_ws_filter)
+    today_ist = get_ist_date(check_now)
+    rolling_slot = resolve_rolling_2h_slot(check_now)
+    slots_needing_prep = 0
+    published_today_total = 0
+    reels_published_today = 0
+    images_published_today = 0
+    cap_remaining_min = max_auto_posts_daily
+    for rws in reel_ws_qs:
+        pub_total = count_published_posts_today_ist(rws, now=check_now)
+        reels_pub = count_published_reels_today_ist(rws, now=check_now)
+        imgs_pub = count_published_images_today_ist(rws, now=check_now)
+        published_today_total += pub_total
+        reels_published_today += reels_pub
+        images_published_today += imgs_pub
+        cap_remaining_min = min(cap_remaining_min, max(0, max_auto_posts_daily - pub_total))
+        pending_cnt = DailyReelSlot.objects.filter(
+            workspace=rws,
+            slot_date_ist=today_ist,
+            status=DailyReelSlot.Status.PENDING,
+            article__isnull=True,
+        ).count()
+        slots_needing_prep += pending_cnt
+
+    rolling_24_7_active = reel_ws_qs.filter(auto_24_7_enabled=True).exists()
+
     return {
         "checked_at_utc": to_utc_iso(check_now),
         "checked_at_ist": format_ist(check_now),
@@ -522,7 +634,10 @@ def get_queue_readiness(
         "automation_enabled": automation_enabled,
         "max_publish_per_run": int(getattr(settings, "MAX_PUBLISH_PER_RUN", 2) or 2),
         "daily_news_limit": int(getattr(settings, "DAILY_NEWS_LIMIT", 10) or 10),
-        "max_videos_daily": int(getattr(settings, "MAX_VIDEOS_DAILY", 5) or 5),
+        "max_videos_daily": int(getattr(settings, "MAX_VIDEOS_DAILY", 12) or 12),
+        "max_auto_reels_daily": max_auto_reels_daily,
+        "max_auto_images_daily": max_auto_images_daily,
+        "max_auto_posts_daily": max_auto_posts_daily,
         "publishing": {
             "due_total": int(pub_counts.get("due") or 0),
             "due_content_ready": due_content_ready,
@@ -534,6 +649,8 @@ def get_queue_readiness(
             "active_leased": pub_jobs["active_leased"],
             "has_due_work": publishing_has_due,
             "has_live_work": due_live_ready > 0,
+            "containers_to_prepare": containers_to_prepare,
+            "due_within_window": due_within_window,
         },
         "video": {
             **video_jobs,
@@ -548,10 +665,26 @@ def get_queue_readiness(
             "slot_key": slot["slot_key"],
             "slot_label": slot["slot_label"],
             "slot_ist": slot["slot_ist"],
+            "rolling_slot_key": rolling_slot["slot_key"],
+            "rolling_slot_ist": rolling_slot["slot_ist"],
+            "rolling_24_7_active": rolling_24_7_active,
             "eligible_workspace_count": eligible_workspace_count,
             "pending_slot_workspaces": pending_slot_workspaces,
             "slot_needs_trigger": slot_needs_trigger,
             "has_work": news_has_work,
+        },
+        "daily_reels": {
+            "slot_date_ist": today_ist.isoformat(),
+            "max_auto_reels_daily": max_auto_reels_daily,
+            "max_auto_images_daily": max_auto_images_daily,
+            "max_auto_posts_daily": max_auto_posts_daily,
+            "published_today_ist": published_today_total,
+            "reels_published_today_ist": reels_published_today,
+            "images_published_today_ist": images_published_today,
+            "cap_remaining": cap_remaining_min,
+            "containers_to_prepare": containers_to_prepare,
+            "slots_needing_prep": slots_needing_prep,
+            "rolling_24_7_active": rolling_24_7_active,
         },
     }
 

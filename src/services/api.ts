@@ -268,6 +268,25 @@ export const newspilotApi = {
         confirmed?: boolean;
       }
     ) => apiClient.post(`/workspaces/${id}/set_licensed_image_policy/`, payload),
+    setDailyReelPolicy: (
+      id: string,
+      payload: {
+        schedule_mode?: 'rolling_24_7' | 'fixed_batches';
+        cycle_interval_minutes?: number;
+        cycle_start_time_ist?: string;
+        image_post_offset_1_minutes?: number;
+        image_post_offset_2_minutes?: number;
+        max_missed_cycles_per_tick?: number;
+        morning_reel_slots?: string[];
+        evening_reel_slots?: string[];
+        daily_batch_size?: number;
+        auto_reel_pipeline_enabled?: boolean;
+        auto_24_7_enabled?: boolean;
+        auto_approve_verified_content?: boolean;
+        auto_prepare_ig_containers?: boolean;
+        confirmed?: boolean;
+      }
+    ) => apiClient.post(`/workspaces/${id}/set_daily_reel_policy/`, payload),
   },
   sources: {
     list: () => apiClient.get('/news/sources/'),
@@ -393,6 +412,12 @@ export const newspilotApi = {
       apiClient.post(`/publishing/schedule/${id}/publish/`, payload),
     retry: (id: string) => apiClient.post(`/publishing/schedule/${id}/retry/`),
     history: () => apiClient.get('/publishing/history/'),
+    dailyDashboard: () => apiClient.get('/publishing/daily-dashboard/'),
+    prepareDailyReels: (payload?: {
+      batch?: 'morning' | 'evening' | 'rolling';
+      cycle_index?: number;
+      dry_run?: boolean;
+    }) => apiClient.post('/publishing/daily-dashboard/prepare/', payload || { dry_run: true }),
   },
   automation: {
     workflows: () => apiClient.get('/automation/workflows/'),

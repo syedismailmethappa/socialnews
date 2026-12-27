@@ -945,8 +945,14 @@ class WorkerCreateDraftView(APIView):
                 vp_for_links.refresh_from_db()
                 clear_video_rerender_flag(vp_for_links)
 
+        slot_id_from_job = str(
+            request.data.get("daily_reel_slot_id")
+            or (job.payload or {}).get("daily_reel_slot_id")
+            or ""
+        ).strip()
+        is_slot_linked = bool(slot_id_from_job)
         scheduled_id = None
-        if auto_eligible:
+        if auto_eligible and not is_slot_linked:
             ig_account = InstagramAccount.objects.filter(
                 workspace=ws, status=InstagramAccount.Status.CONNECTED, can_publish=True
             ).first()
@@ -992,6 +998,19 @@ class WorkerCreateDraftView(APIView):
             else:
                 draft.status = ContentDraft.Status.AWAITING_REVIEW
                 draft.save(update_fields=["status", "updated_at"])
+
+        if vp_for_links or is_slot_linked:
+            from apps.publishing.daily_reels import sync_slot_after_render
+
+            synced_slot = sync_slot_after_render(
+                vp_for_links,
+                draft,
+                slot_id=slot_id_from_job or None,
+                rendered_unauthorized_photo=rendered_unauthorized_photo,
+                dry_run=dry_run,
+            )
+            if synced_slot and synced_slot.scheduled_post_id and not scheduled_id:
+                scheduled_id = str(synced_slot.scheduled_post_id)
 
         return Response(
             {
@@ -1146,6 +1165,7 @@ class WorkerExecuteJobView(APIView):
                     require_explicit_approval=bool(payload.get("manual_single_publish", False)),
                     check_schedule_time=not bool(payload.get("manual_single_publish", False)),
                 )
+                scheduled.refresh_from_db(fields=["actual_published_at", "publish_delay_seconds"])
                 return Response(
                     {
                         "succeeded": True,
@@ -1155,6 +1175,8 @@ class WorkerExecuteJobView(APIView):
                             "scheduled_for_ist": format_ist(scheduled.scheduled_for),
                             "published_at": to_utc_iso(published.published_at),
                             "published_at_ist": format_ist(published.published_at),
+                            "actual_published_at": to_utc_iso(scheduled.actual_published_at or published.published_at),
+                            "publish_delay_seconds": scheduled.publish_delay_seconds,
                             "ig_media_id": published.ig_media_id,
                             "permalink": published.permalink,
                             "ig_container_id": published.ig_container_id,
@@ -1275,6 +1297,118 @@ class WorkerCompleteJobView(APIView):
         return Response({"status": job.status})
 
 
+class WorkerPrepareDailyReelsView(APIView):
+    """Internal worker endpoint: materialize 36 daily IST slots and prepare upcoming 2-hour cycle (1 Reel + 2 Images) or legacy batch."""
+
+    permission_classes = [IsInternalWorker]
+    authentication_classes = []
+
+    def post(self, request):
+        from apps.publishing.daily_reels import prepare_cycle_content, prepare_daily_batch_reels
+        from apps.publishing.models import DailyReelSlot
+
+        raw_dry_run = request.data.get("dry_run", True)
+        requested_dry_run = raw_dry_run if isinstance(raw_dry_run, bool) else True
+        batch = str(request.data.get("batch") or "").strip().lower() or None
+        if batch and batch not in {DailyReelSlot.Batch.MORNING, DailyReelSlot.Batch.EVENING, DailyReelSlot.Batch.ROLLING}:
+            return Response({"detail": "batch must be 'morning', 'evening', or 'rolling'."}, status=status.HTTP_400_BAD_REQUEST)
+        raw_cycle = request.data.get("cycle_index")
+        cycle_idx = None
+        if raw_cycle not in (None, ""):
+            try:
+                cycle_idx = max(1, min(12, int(raw_cycle)))
+            except (TypeError, ValueError):
+                return Response({"detail": "cycle_index must be an integer between 1 and 12."}, status=status.HTTP_400_BAD_REQUEST)
+
+        ws_qs = Workspace.objects.filter(automation_paused=False).filter(
+            Q(auto_reel_pipeline_enabled=True) | Q(auto_24_7_enabled=True)
+        )
+        raw_ws_ids = request.data.get("workspace_ids")
+        if raw_ws_ids is not None:
+            if not isinstance(raw_ws_ids, list):
+                return Response({"detail": "workspace_ids must be a list of UUIDs."}, status=status.HTTP_400_BAD_REQUEST)
+            parsed_ids = _parse_uuid_list(raw_ws_ids)
+            ws_qs = ws_qs.filter(id__in=parsed_ids)
+
+        configured_raw = getattr(settings, "AUTOMATION_WORKSPACE_IDS", None) or []
+        cfg_uuids = _parse_uuid_list(list(configured_raw))
+        if cfg_uuids:
+            ws_qs = ws_qs.filter(id__in=cfg_uuids)
+
+        total_prepared = 0
+        summaries = []
+        for ws in ws_qs:
+            if getattr(ws, "schedule_mode", Workspace.ScheduleMode.ROLLING_24_7) == Workspace.ScheduleMode.ROLLING_24_7 and batch not in {DailyReelSlot.Batch.MORNING, DailyReelSlot.Batch.EVENING}:
+                res = prepare_cycle_content(ws, cycle_index=cycle_idx, dry_run=requested_dry_run)
+            else:
+                res = prepare_daily_batch_reels(ws, batch=batch, dry_run=requested_dry_run)
+            total_prepared += int(res.get("prepared_count") or 0)
+            summaries.append(res)
+
+        return Response(
+            {
+                "workspaces_checked": len(summaries),
+                "total_prepared": total_prepared,
+                "dry_run": is_dry_run_enforced(requested_dry_run),
+                "summaries": summaries,
+            },
+            status=status.HTTP_202_ACCEPTED if total_prepared > 0 else status.HTTP_200_OK,
+        )
+
+
+class WorkerExecuteDuePublishView(APIView):
+    """
+    Internal authenticated endpoint invoked every minute by Cloudflare scheduler to:
+    1) Pre-create Instagram media containers shortly before scheduled slot times.
+    2) Execute strictly due, eligible scheduled posts through shared DB locking,
+       idempotency, reconciliation, preflight checks, and the 10-Reels/IST-day cap.
+    """
+
+    permission_classes = [IsInternalWorker]
+    authentication_classes = []
+
+    def post(self, request):
+        from apps.publishing.daily_reels import execute_due_scheduled_publishes
+
+        if not is_scheduled_live_env_allowed():
+            return Response(
+                {
+                    "scheduled_live_ready": False,
+                    "published_count": 0,
+                    "containers_prepared": 0,
+                    "skipped_count": 0,
+                    "failed_count": 0,
+                    "uncertain_count": 0,
+                    "results": [],
+                    "reason": "Scheduled live publishing environment gates are disabled.",
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        if request.data.get("dry_run") is not False or request.data.get("live_publish_authorized") is not True:
+            return Response(
+                {
+                    "detail": "Direct live execution requires explicit dry_run=false and live_publish_authorized=true.",
+                    "error_class": "auth_gate",
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        try:
+            max_publish = max(1, min(5, int(request.data.get("max_publish") or getattr(settings, "MAX_PUBLISH_PER_RUN", 2))))
+        except (TypeError, ValueError):
+            max_publish = 2
+        prepare_containers = bool(request.data.get("prepare_containers", True))
+        worker_id = str(request.data.get("worker_id") or "cloudflare-direct")[:80]
+
+        report = execute_due_scheduled_publishes(
+            worker_id=worker_id,
+            max_publish=max_publish,
+            prepare_containers=prepare_containers,
+        )
+        return Response(report, status=status.HTTP_200_OK)
+
+
 router = DefaultRouter()
 router.register(r"workflows", AutomationWorkflowViewSet, basename="workflow")
 router.register(r"executions", AutomationExecutionViewSet, basename="execution")
@@ -1284,6 +1418,8 @@ urlpatterns = [
     path("resume/", AutomationResumeView.as_view(), name="automation-resume"),
     path("daily-cycle/", DailyPipelineTriggerView.as_view(), name="automation-daily-cycle"),
     path("internal/daily-cycle/", WorkerDailyPipelineTriggerView.as_view(), name="worker-daily-cycle"),
+    path("internal/prepare-daily-reels/", WorkerPrepareDailyReelsView.as_view(), name="worker-prepare-daily-reels"),
+    path("internal/execute-due-publish/", WorkerExecuteDuePublishView.as_view(), name="worker-execute-due-publish"),
     path("internal/claim/", WorkerClaimJobView.as_view(), name="worker-claim"),
     path("internal/queue-readiness/", WorkerQueueReadinessView.as_view(), name="worker-queue-readiness"),
     path("internal/publish-queue/", WorkerInspectPublishQueueView.as_view(), name="worker-publish-queue"),

@@ -1,119 +1,123 @@
 # IsmaNEWS External Scheduler (`ismanews-scheduler`)
 
-Standalone TypeScript Cloudflare Worker that replaces unreliable GitHub Actions native cron timing with Cloudflare Cron Triggers.
+Standalone TypeScript Cloudflare Worker powering minute-accurate **24/7 Tamil news publishing** (**12 Reels + 24 Image posts = 36 Instagram posts per IST calendar day**) without waiting on delayed GitHub Actions native crons.
 
-This Worker is **completely separate** from the existing production frontend Worker (`socialnews` in the repo root `/wrangler.jsonc`). It does **not** touch the frontend build, Neon database schema, or existing Python workers.
-
----
-
-## How It Works
-
-1. **Cloudflare Cron Triggers** fire on schedule:
-   - `*/5 * * * *` — checks due publishing jobs.
-   - `*/15 * * * *` — checks pending video render jobs (and sweeps missed daily news slots or queued image jobs).
-   - `30 0,12 * * *` — checks the 6:00 AM IST (`00:30 UTC`) and 6:00 PM IST (`12:30 UTC`) daily news collection cycle.
-2. Calls the **strictly read-only** Django endpoint:
-   `GET /api/v1/automation/internal/queue-readiness/`
-   authenticated with the existing `WORKER_SERVICE_TOKEN` secret.
-3. Dispatches GitHub Actions via the official `workflow_dispatch` REST API **only when appropriate work exists** (empty queues never trigger workflows).
-4. Always sends `trigger_source: "external_schedule"` so GitHub workflows and `workers/publishing_worker.py` treat Cloudflare dispatches as scheduled automation rather than manual user dispatches.
-5. Uses a SQLite-backed **Cloudflare Durable Object** (`SchedulerLock`, works on Free & Paid plans) to atomically reserve dispatches, prevent duplicate concurrent runs, enforce cooldown windows, and back off briefly on API errors.
-6. Preserves all existing safeguards:
-   - Default `SCHEDULER_MODE: "test"` and `DISPATCH_IN_TEST_MODE: "false"` (log-only until you opt in).
-   - Dual-gate live publishing requires **all three**:
-     1. Worker `ALLOW_LIVE_PUBLISHING="true"`
-     2. Worker `ENABLE_SCHEDULED_LIVE_PUBLISHING="true"`
-     3. Backend `scheduled_live_ready: true` (`DRY_RUN=false`, `ALLOW_LIVE_PUBLISHING=true`, `ENABLE_SCHEDULED_LIVE_PUBLISHING=true`) plus at least one post passing editorial approval, image rights, account, and schedule-time checks.
-   - GitHub Actions concurrency groups (`cancel-in-progress: false`) and backend transactional idempotency remain intact.
-   - Existing GitHub native `schedule:` crons remain in place as fallback until Cloudflare scheduling is verified.
+This Worker is **completely separate** from the production frontend Worker (`socialnews` in repo root `/wrangler.jsonc`). It does **not** replace the React UI, Django backend, Neon database, Gemini, Cloudinary, Edge TTS, Instagram integration, or Python GitHub workers.
 
 ---
 
-## Prerequisites
+## Cron Schedule
 
-1. **Cloudflare account** (Free plan works; Durable Objects SQLite storage is supported).
-2. **Fine-grained GitHub Personal Access Token (PAT)** scoped **only** to your IsmaNEWS repository with:
-   - Repository permission: **Actions: Read and write**
-   - No other write permissions needed.
-3. Existing Django **`WORKER_SERVICE_TOKEN`** (matching your backend environment).
+- `* * * * *` (every minute) — Checks due publishing jobs and upcoming Instagram media containers. When live gates pass, calls Django's authenticated direct publish endpoint (`POST /api/v1/automation/internal/execute-due-publish/`) for minute-level accuracy without GitHub Actions startup latency.
+- `*/5 * * * *` (every 5 minutes) — Checks queued video/image render jobs (and sweeps missed rolling news cycles).
+- `30 */2 * * *` (every 2 hours UTC) — Fires at exact **even IST hours** (`00:00, 02:00, 04:00, 06:00, 08:00, 10:00, 12:00, 14:00, 16:00, 18:00, 20:00, 22:00 IST`) to collect fresh stories and prepare 1 Reel + 2 Image posts per cycle.
 
----
-
-## Configuration
-
-Edit **non-secret** values in `cloudflare-scheduler/wrangler.jsonc` under `"vars"`:
-- `BACKEND_API_URL`: your deployed Django backend base URL (no trailing slash), e.g. `https://api.example.com`
-- `GITHUB_REPO_OWNER`: GitHub username or org
-- `GITHUB_REPO_NAME`: repository name
-- `GITHUB_REF`: branch to dispatch workflows on (default `main`)
-
-Never put tokens in `wrangler.jsonc`.
+Default **24/7 Rolling IST schedule** (all timings, intervals, and offsets editable in Settings):
+- **12 Reels/day**: `00:00, 02:00, 04:00, 06:00, 08:00, 10:00, 12:00, 14:00, 16:00, 18:00, 20:00, 22:00 IST`
+- **24 Image posts/day**: `+5 min` and `+10 min` after every Reel slot (e.g. `00:05`, `00:10`)
+- **Total**: **36 individual posts per IST day** (each cycle selects 3 distinct, verified, non-duplicate stories).
 
 ---
 
-## Local Verification
+## Safeguards
 
-```bash
-cd cloudflare-scheduler
+- Default `SCHEDULER_MODE="test"`, `DISPATCH_IN_TEST_MODE="false"`, `ALLOW_LIVE_PUBLISHING="false"`, `ENABLE_SCHEDULED_LIVE_PUBLISHING="false"`.
+- Cold-start retry applies **strictly** to the read-only `GET /api/v1/automation/internal/queue-readiness/` request (HTTP 502/503/504 or abort).
+- `POST /api/v1/automation/internal/execute-due-publish/` **never auto-retries** on timeout/transport failure so uncertain Instagram publish attempts are never blindly duplicated.
+- Dual-gate live publishing requires **all three**:
+  1. Worker `ALLOW_LIVE_PUBLISHING="true"`
+  2. Worker `ENABLE_SCHEDULED_LIVE_PUBLISHING="true"`
+  3. Backend `scheduled_live_ready: true` (`DRY_RUN=false`, `ALLOW_LIVE_PUBLISHING=true`, `ENABLE_SCHEDULED_LIVE_PUBLISHING=true`)
+- Hard backend caps: **12 automated Reels**, **24 automated Image posts**, and **36 total automated posts per IST calendar day**.
+- Real-time Instagram Graph API `content_publishing_limit` check before publishing (`ig_quota_exhausted` blocks safely without consuming retries).
+- Missed-batch burst protection (`MAX_MISSED_CYCLES_PER_TICK=1` default) publishes only the newest missed cycle and skips older stale automated cycles while leaving manually scheduled posts untouched.
+- SQLite-backed Durable Object (`SchedulerLock`) prevents concurrent overlapping dispatches and enforces cooldowns.
+- Never publishes before the configured IST slot time; never bypasses editorial review, sensitive-story blocks, or image-rights/text-only approvals.
+
+---
+
+## Windows PowerShell Deployment Instructions
+
+### 1. Apply Database Migrations & Run Django Tests
+
+```powershell
+cd backend
+python manage.py migrate
+pytest tests/test_24_7_publishing_system.py tests/test_daily_10_reel_system.py tests/test_queue_readiness.py -v
+```
+
+### 2. Configure Render Backend Environment Variables
+
+Set these on your Django Render service (keep live flags safely off during staging):
+
+```text
+AUTOMATION_ENABLED=true
+ROLLING_24_7_NEWS=true
+MAX_VIDEOS_DAILY=12
+MAX_IMAGES_DAILY=24
+MAX_AUTO_REELS_DAILY=12
+MAX_AUTO_IMAGES_DAILY=24
+MAX_AUTO_POSTS_DAILY=36
+CYCLE_PREPARE_LEAD_MINUTES=35
+MAX_MISSED_CYCLES_PER_TICK=1
+CONTAINER_PREPARE_LEAD_MINUTES=20
+WORKER_SERVICE_TOKEN=<same secret stored in GitHub & Cloudflare>
+
+# Keep safe until ready for Stage 4 live publishing:
+DRY_RUN=true
+ALLOW_LIVE_PUBLISHING=false
+ENABLE_SCHEDULED_LIVE_PUBLISHING=false
+```
+
+### 3. Verify GitHub Actions Secrets
+
+Confirm your repository Actions secrets contain matching values:
+- `BACKEND_API_URL`
+- `WORKER_SERVICE_TOKEN`
+- `GEMINI_API_KEY`
+- `CLOUDINARY_URL` (or `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`)
+
+### 4. Test, Upload Secrets & Deploy Cloudflare Worker
+
+```powershell
+cd ..\cloudflare-scheduler
 npm install
 npm run typecheck
 npm test
 npm run deploy:dry-run
-```
 
----
-
-## Deployment & Secrets
-
-From inside `cloudflare-scheduler/`:
-
-```bash
-# 1. Authenticate with Cloudflare
+# Authenticate with Cloudflare
 npx wrangler login
 
-# 2. Deploy Worker (starts safely in SCHEDULER_MODE="test", DISPATCH_IN_TEST_MODE="false")
-npm run deploy
-
-# 3. Upload server-side secrets (never committed)
+# Upload server-side secrets (never commit these!)
 npx wrangler secret put WORKER_SERVICE_TOKEN
 npx wrangler secret put GITHUB_ACTIONS_TOKEN
 
-# 4. Verify health endpoint (returns only non-sensitive booleans)
-curl https://ismanews-scheduler.<your-subdomain>.workers.dev/health
+# Deploy Worker
+npm run deploy
+
+# Verify health endpoint (confirm crons include 30 */2 * * *)
+Invoke-RestMethod -Uri "https://ismanews-scheduler.<your-subdomain>.workers.dev/health"
+```
+
+### 5. Monitor Logs
+
+```powershell
+cd cloudflare-scheduler
+npm run tail
 ```
 
 ---
 
-## Staged Rollout (Recommended)
+## Staged Rollout Checklist
 
-### Stage 1: Observe only (default)
-- `SCHEDULER_MODE="test"`, `DISPATCH_IN_TEST_MODE="false"`
-- Watch logs with `npm run tail` and confirm `queue-readiness` returns `200 OK` and logs `simulated` only when work exists (and `skipped_empty` when empty).
-
-### Stage 2: Dry-run workflow dispatch
-- Set `DISPATCH_IN_TEST_MODE="true"` in `wrangler.jsonc` and redeploy (`npm run deploy`).
-- Confirm GitHub Actions runs are dispatched with `dry_run: "true"` and `trigger_source: "external_schedule"`, never publishing live posts.
-
-### Stage 3: Live non-publishing automation (news & video)
-- Ensure backend `AUTOMATION_ENABLED=true` (and optional `AUTOMATION_WORKSPACE_IDS`).
-- Set `SCHEDULER_MODE="live"` while keeping `ENABLE_SCHEDULED_LIVE_PUBLISHING="false"` and `ALLOW_LIVE_PUBLISHING="false"`.
-- Confirm twice-daily news collection and 15-minute video rendering execute cleanly and do not double-trigger.
-
-### Stage 4: Live scheduled publishing (only when ready)
-- Verify backend & GitHub secrets **and** Worker vars both explicitly enable:
-  - `ALLOW_LIVE_PUBLISHING="true"`
-  - `ENABLE_SCHEDULED_LIVE_PUBLISHING="true"`
-  - Backend `DRY_RUN=false`
-- Redeploy `ismanews-scheduler` and monitor the first due post end-to-end.
-
-### Stage 5: Optional cleanup of GitHub native cron
-- Keep the existing `schedule:` triggers in `.github/workflows/*.yml` during staging. Only remove them after 1–2 weeks of verified Cloudflare scheduling.
-
----
+1. **Observe only (default)**: `SCHEDULER_MODE="test"`, `DISPATCH_IN_TEST_MODE="false"`. Confirm `queue-readiness` returns `200 OK`.
+2. **Dry-run dispatch**: Set `DISPATCH_IN_TEST_MODE="true"`, run `npm run deploy`. Confirm GitHub runs receive `dry_run="true"` and `trigger_source="external_schedule"`.
+3. **Live news & 24/7 prep (no IG publish yet)**: Set `SCHEDULER_MODE="live"` while keeping `ALLOW_LIVE_PUBLISHING="false"` and `ENABLE_SCHEDULED_LIVE_PUBLISHING="false"`. In Settings → **24/7 Automated Publishing Schedule (IST)**, confirm schedule timings and explicitly opt in to **Enable 24/7 automated news pipeline (36 posts/day)**.
+4. **Live minute-level publishing**: Only after confirming one rendered Reel and two image posts end-to-end, enable on **both** Render (`DRY_RUN=false`, `ALLOW_LIVE_PUBLISHING=true`, `ENABLE_SCHEDULED_LIVE_PUBLISHING=true`) **and** `cloudflare-scheduler/wrangler.jsonc` (`ALLOW_LIVE_PUBLISHING="true"`, `ENABLE_SCHEDULED_LIVE_PUBLISHING="true"`), then run `npm run deploy`.
 
 ## Rollback
 
-To immediately pause all external dispatches without touching the frontend or backend:
-- Set `"SCHEDULER_MODE": "test"` and `"DISPATCH_IN_TEST_MODE": "false"` and run `npm run deploy`, **or**
-- Set `"ALLOW_LIVE_PUBLISHING": "false"` / `"ENABLE_SCHEDULED_LIVE_PUBLISHING": "false"` to halt only live publishing while keeping news/video running.
-- You can also delete the Worker (`npx wrangler delete ismanews-scheduler`) and GitHub native cron fallback will continue operating.
+To immediately pause publishing without touching the frontend or backend:
+- Set `ALLOW_LIVE_PUBLISHING="false"` and `ENABLE_SCHEDULED_LIVE_PUBLISHING="false"` in `cloudflare-scheduler/wrangler.jsonc` and run `npm run deploy`, **or**
+- Click **Pause** on the **24/7 News Automation Dashboard**.

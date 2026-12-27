@@ -26,6 +26,7 @@ _NON_RETRYABLE_ERROR_CLASSES = {
     "target_mismatch",
     "not_due",
     "media_validation",
+    "daily_cap_reached",
 }
 
 DEFAULT_MAX_PUBLISH_PER_RUN = 2
@@ -278,10 +279,12 @@ def run_worker(client: Any | None = None, environ: Mapping[str, str] | None = No
                 reconciled = bool(result_data.get("reconciled", False))
                 if succeeded:
                     stats["published"] += 1
+                    delay_s = result_data.get("publish_delay_seconds")
+                    delay_txt = f"{delay_s}s" if delay_s is not None else "n/a"
                     _log_safe(
                         f"[PUBLISHED] job_id={job_id} | scheduled_post_id={job_sched_id or 'unknown'} | "
                         f"scheduled_for={res_sched_fmt} | actual_published_at={pub_fmt} | "
-                        f"status=published | reconciled={reconciled} | permalink={permalink or 'n/a'}",
+                        f"delay={delay_txt} | status=published | reconciled={reconciled} | permalink={permalink or 'n/a'}",
                         secret_token,
                     )
                 else:

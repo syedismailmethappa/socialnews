@@ -54,6 +54,21 @@ export interface Workspace {
   preferredCategories?: string[];
   autoDiscoverLicensedImages?: boolean;
   autoApproveVerifiedCcImages?: boolean;
+  scheduleMode?: 'rolling_24_7' | 'fixed_batches';
+  cycleIntervalMinutes?: number;
+  cycleStartTimeIst?: string;
+  imagePostOffset1Minutes?: number;
+  imagePostOffset2Minutes?: number;
+  dailyReelTarget?: number;
+  dailyImageTarget?: number;
+  dailyBatchSize?: number;
+  morningReelSlots?: string[];
+  eveningReelSlots?: string[];
+  autoReelPipelineEnabled?: boolean;
+  auto247Enabled?: boolean;
+  autoApproveVerifiedContent?: boolean;
+  autoPrepareIgContainers?: boolean;
+  maxMissedCyclesPerTick?: number;
   role: 'owner' | 'admin' | 'editor' | 'viewer';
 }
 
@@ -471,9 +486,104 @@ export interface ScheduledPost {
   permalink?: string;
   igMediaId?: string;
   publishedAt?: string | null;
+  actualPublishedAt?: string | null;
+  publishDelaySeconds?: number | null;
   duplicateArticleWarnings?: DuplicateArticleWarning[];
   retryCount?: number;
   maxRetries?: number;
+}
+
+export interface DailyReelSlotItem {
+  id: string;
+  batch: 'morning' | 'evening' | 'rolling';
+  post_type?: 'reel' | 'image';
+  cycle_index?: number;
+  slot_index: number;
+  slot_time_ist: string;
+  scheduled_for: string | null;
+  scheduled_for_ist: string;
+  status:
+    | 'pending'
+    | 'preparing'
+    | 'rendering'
+    | 'awaiting_review'
+    | 'ready'
+    | 'container_ready'
+    | 'publishing'
+    | 'published'
+    | 'skipped'
+    | 'failed';
+  article_id: string | null;
+  article_title: string;
+  video_project_id: string | null;
+  draft_id: string | null;
+  scheduled_post_id: string | null;
+  ig_container_ready: boolean;
+  actual_published_at: string | null;
+  publish_delay_seconds: number | null;
+  reason: string;
+}
+
+export interface DailyQuotaUsage {
+  ig_quota_used: number;
+  ig_quota_limit: number;
+  ig_quota_remaining: number;
+  ig_quota_source: string;
+  videos_created_today: number;
+  max_videos_daily: number;
+  images_created_today: number;
+  max_images_daily: number;
+  articles_collected_today: number;
+  max_articles_daily: number;
+}
+
+export interface DailyReelDashboard {
+  workspace_id: string;
+  slot_date_ist: string;
+  timezone: string;
+  schedule_mode?: 'rolling_24_7' | 'fixed_batches';
+  cycle_interval_minutes?: number;
+  cycle_start_time_ist?: string;
+  image_post_offset_1_minutes?: number;
+  image_post_offset_2_minutes?: number;
+  daily_target: number;
+  daily_reel_target?: number;
+  daily_image_target?: number;
+  daily_total_target?: number;
+  daily_cap_max: number;
+  daily_cap_remaining: number;
+  max_videos_daily: number;
+  videos_created_today: number;
+  news_collected: number;
+  reels_rendering: number;
+  reels_ready: number;
+  reels_container_ready: number;
+  reels_awaiting_review: number;
+  reels_published: number;
+  images_published?: number;
+  total_published?: number;
+  pending_slots?: number;
+  blocked_slots?: number;
+  remaining_slots: number;
+  failed_slots: number;
+  skipped_slots: number;
+  next_scheduled_at_utc: string | null;
+  next_scheduled_at_ist: string;
+  next_slot_time_ist: string;
+  next_slot_post_type?: 'reel' | 'image' | '';
+  avg_publish_delay_seconds: number | null;
+  latest_publish_delay_seconds: number | null;
+  automation_paused: boolean;
+  automation_mode: string;
+  auto_reel_pipeline_enabled: boolean;
+  auto_24_7_enabled?: boolean;
+  auto_approve_verified_content: boolean;
+  auto_prepare_ig_containers: boolean;
+  max_missed_cycles_per_tick?: number;
+  quota?: DailyQuotaUsage;
+  morning_reel_slots: string[];
+  evening_reel_slots: string[];
+  slots: DailyReelSlotItem[];
 }
 
 export interface ContentDraft {
