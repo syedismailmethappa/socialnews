@@ -428,7 +428,14 @@ def _parse_meta_timestamp(raw_ts: Any) -> datetime | None:
 class InstagramGraphClient:
     def __init__(self, account: InstagramAccount):
         self.account = account
-        self.api_version = settings.INSTAGRAM_GRAPH_API_VERSION
+        import re
+        self.api_version = str(settings.INSTAGRAM_GRAPH_API_VERSION or "").strip().strip("/")
+        if not re.fullmatch(r"v[0-9]+\.[0-9]+", self.api_version):
+            raise InstagramAPIError(
+                "Invalid Graph API version. Expected v22.0",
+                recoverable=False,
+                error_class="auth_gate",
+            )
         host = (
             "https://graph.instagram.com"
             if account.login_mode == InstagramAccount.LoginMode.INSTAGRAM_LOGIN
@@ -483,7 +490,12 @@ class InstagramGraphClient:
             raw_msg = err.get("error_user_msg") or err.get("message") or (resp.text[:300] if resp.text else f"HTTP {resp.status_code}")
             code = err.get("code")
             subcode = err.get("error_subcode")
-            msg = sanitize_meta_error(raw_msg, self.access_token)
+            from urllib.parse import urlsplit
+            parsed = urlsplit(url)
+            diagnostic = f"{method} {parsed.hostname}{parsed.path} HTTP={resp.status_code} code={code} subcode={subcode}"
+            diagnostic = sanitize_meta_error(diagnostic, self.access_token)
+            print(f"Meta Graph failure: {diagnostic}", flush=True)
+            msg = sanitize_meta_error(raw_msg, self.access_token) + f" [{diagnostic}]"
             is_server_or_rate = resp.status_code in {429, 500, 502, 503, 504} or code in {1, 2, 4, 17, 32, 613}
             err_cls = "rate_limit" if resp.status_code == 429 or code in {4, 17, 32, 613} else ""
             if is_publish_call and resp.status_code in {500, 502, 503, 504}:
