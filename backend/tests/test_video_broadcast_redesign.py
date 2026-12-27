@@ -41,6 +41,14 @@ def _make_approved_article(ws: Workspace, *, title: str, lang: str = "en", categ
         region="Global",
         language=lang,
     )
+    if lang == "ta":
+        summary_text = "ஒளிபரப்பு காணொளி சோதனைக்காக சரிபார்க்கப்பட்ட சுருக்கமான தமிழ் செய்தி விவரம்."
+        facts = ["முக்கிய சரிபார்க்கப்பட்ட தகவல் ஒன்று.", "முக்கிய சரிபார்க்கப்பட்ட தகவல் இரண்டு."]
+        excerpt_text = summary_text
+    else:
+        summary_text = "Verified concise summary for broadcast video testing."
+        facts = ["Key fact one.", "Key fact two."]
+        excerpt_text = "Verified article excerpt for broadcast Reel testing."
     art = NewsArticle.objects.create(
         workspace=ws,
         primary_source=src,
@@ -48,7 +56,7 @@ def _make_approved_article(ws: Workspace, *, title: str, lang: str = "en", categ
         canonical_url=f"https://example.com/art/{abs(hash(title))}",
         content_hash=f"h-{abs(hash(title))}",
         publisher_name="Tech Wire",
-        excerpt="Verified article excerpt for broadcast Reel testing.",
+        excerpt=excerpt_text,
         category=category,
         region="Global",
         language=lang,
@@ -62,8 +70,8 @@ def _make_approved_article(ws: Workspace, *, title: str, lang: str = "en", categ
         article=art,
         language=lang,
         headline=title,
-        summary="Verified concise summary for broadcast video testing.",
-        key_facts=["Key fact one.", "Key fact two."],
+        summary=summary_text,
+        key_facts=facts,
     )
     return art
 
@@ -190,7 +198,8 @@ def test_templates_endpoint_design_persistence_and_worker_context():
 def test_worker_context_resolves_all_broadcast_template_ids(template_id: str):
     _, ws, client = _make_auth_ws(f"{template_id}@newspilot.test", f"WS {template_id}")
     lang = "ta" if template_id == "tamil_news" else "en"
-    art = _make_approved_article(ws, title=f"Headline for {template_id}", lang=lang)
+    art_title = "தமிழ் செய்தி ஒளிபரப்பு தலைப்பு" if lang == "ta" else f"Headline for {template_id}"
+    art = _make_approved_article(ws, title=art_title, lang=lang)
     gen_resp = client.post(
         "/api/v1/videos/generate/",
         {"article_ids": [str(art.id)], "language": lang, "template_id": template_id},
@@ -250,6 +259,7 @@ def test_worker_context_valid_uuid_invalid_uuid_missing_and_cross_workspace_isol
         job_type=AutomationJob.JobType.RENDER_IMAGE,
         payload={"template_id": str(tpl_a.id), "article_ids": [str(art_a.id)]},
         idempotency_key="ctx-own-uuid",
+        run_after=timezone.now(),
     )
     r_own = worker.get(f"/api/v1/automation/internal/jobs/{job_own.id}/context/")
     assert r_own.status_code == 200
@@ -262,6 +272,7 @@ def test_worker_context_valid_uuid_invalid_uuid_missing_and_cross_workspace_isol
         job_type=AutomationJob.JobType.RENDER_IMAGE,
         payload={"template_id": str(preset.id), "article_ids": [str(art_a.id)]},
         idempotency_key="ctx-preset-uuid",
+        run_after=timezone.now(),
     )
     r_preset = worker.get(f"/api/v1/automation/internal/jobs/{job_preset.id}/context/")
     assert r_preset.status_code == 200
@@ -273,6 +284,7 @@ def test_worker_context_valid_uuid_invalid_uuid_missing_and_cross_workspace_isol
         job_type=AutomationJob.JobType.RENDER_IMAGE,
         payload={"template_id": str(tpl_b.id), "article_ids": [str(art_a.id)]},
         idempotency_key="ctx-cross-ws-uuid",
+        run_after=timezone.now(),
     )
     r_cross = worker.get(f"/api/v1/automation/internal/jobs/{job_cross.id}/context/")
     assert r_cross.status_code == 200
@@ -286,6 +298,7 @@ def test_worker_context_valid_uuid_invalid_uuid_missing_and_cross_workspace_isol
             job_type=AutomationJob.JobType.RENDER_VIDEO,
             payload=payload,
             idempotency_key=f"ctx-bad-{idx}",
+            run_after=timezone.now(),
         )
         r_bad = worker.get(f"/api/v1/automation/internal/jobs/{job_bad.id}/context/")
         assert r_bad.status_code == 200
@@ -469,8 +482,12 @@ def test_upload_image_endpoint_validation_scoping_and_default_brand():
     r_bad = client.post(f"/api/v1/videos/{project_id}/upload-image/", {"file": bad_file, "target": "background"}, format="multipart")
     assert r_bad.status_code == 400
 
-    # Rejects invalid target
-    img_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    # Rejects invalid target using a valid Pillow-generated PNG
+    import io
+    from PIL import Image
+    png_buf = io.BytesIO()
+    Image.new("RGB", (320, 200), (20, 60, 120)).save(png_buf, format="PNG")
+    img_bytes = png_buf.getvalue()
     r_target = client.post(
         f"/api/v1/videos/{project_id}/upload-image/",
         {"file": SimpleUploadedFile("photo.png", img_bytes, content_type="image/png"), "target": "invalid"},

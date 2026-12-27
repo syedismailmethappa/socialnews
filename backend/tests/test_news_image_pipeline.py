@@ -24,12 +24,26 @@ from apps.ai_agents.services import (
     classify_image_rights,
     is_aggregator_article_url,
 )
+from apps.accounts.models import User
 from apps.automation.models import AutomationJob
 from apps.news.models import NewsArticle
 from apps.publishing.models import ContentDraft
 from apps.sources.models import NewsSource
 from apps.videos.models import VideoProject, VideoScene
 from apps.workspaces.models import Workspace
+
+
+def _make_workspace(name: str, *, automation_mode: str = Workspace.AutomationMode.APPROVAL, automation_paused: bool = False) -> Workspace:
+    owner = User.objects.create_user(
+        email=f"img-{name.lower().replace(' ', '-')}-{timezone.now().timestamp()}@example.com",
+        password="StrongPassword!123",
+    )
+    return Workspace.objects.create(
+        name=name,
+        owner=owner,
+        automation_mode=automation_mode,
+        automation_paused=automation_paused,
+    )
 
 WORKER_TOKEN = "test-worker-token-image-pipeline"
 
@@ -114,11 +128,24 @@ def test_html_metadata_extracts_og_twitter_and_schema_news_article():
     cands = _extract_article_page_image_candidates(html_doc, page_url="https://www.publisher.org/news/1")
     origins = [origin for _u, origin in cands]
     urls = [u for u, _origin in cands]
-    assert origins[0] == "og_image"
+    # Highest declared resolution (Schema.org 1200px) wins over OG metadata without width hints
+    assert origins[0] == "schema_news_article"
+    assert urls[0] == "https://img.publisher.org/schema-1200.jpg"
+    assert "og_image" in origins
     assert "https://img.publisher.org/og-hero.jpg" in urls
     assert "https://img.publisher.org/tw-hero.jpg" in urls
     assert "https://img.publisher.org/schema-1200.jpg" in urls
     assert "https://www.publisher.org/static/link-hero.webp" in urls
+
+    # When og:image declares equal resolution, og:image:secure_url takes editorial priority over schema_news_article
+    html_with_og_dims = html_doc.replace(
+        '<meta property="og:image:secure_url" content="https://img.publisher.org/og-hero.jpg" />',
+        '<meta property="og:image:secure_url" content="https://img.publisher.org/og-hero.jpg" />\n'
+        '        <meta property="og:image:width" content="1200" />\n'
+        '        <meta property="og:image:height" content="675" />',
+    )
+    cands_tied = _extract_article_page_image_candidates(html_with_og_dims, page_url="https://www.publisher.org/news/1")
+    assert cands_tied[0] == ("https://img.publisher.org/og-hero.jpg", "og_image")
 
 
 def test_rejects_trackers_logos_http_credentials_and_aggregators():
@@ -153,7 +180,7 @@ def test_classify_image_rights_never_invents_authorization():
 
 @pytest.mark.django_db
 def test_backfill_news_images_dry_run_limit_and_article_id():
-    ws = Workspace.objects.create(name="Image Test WS", slug="img-test-ws", automation_mode=Workspace.AutomationMode.APPROVAL)
+    ws = _make_workspace("Image Test WS", automation_mode=Workspace.AutomationMode.APPROVAL)
     src = NewsSource.objects.create(
         workspace=ws,
         name="Example Publisher",
@@ -250,9 +277,8 @@ def test_backfill_news_images_dry_run_limit_and_article_id():
 @pytest.mark.django_db
 @override_settings(WORKER_SERVICE_TOKEN=WORKER_TOKEN, DRY_RUN=True, ALLOW_LIVE_PUBLISHING=False)
 def test_worker_context_delivers_article_image_and_rights_and_blocks_auto_publish():
-    ws = Workspace.objects.create(
-        name="Auto Guard WS",
-        slug="auto-guard-ws",
+    ws = _make_workspace(
+        "Auto Guard WS",
         automation_mode=Workspace.AutomationMode.AUTOMATIC,
         automation_paused=False,
     )
@@ -290,12 +316,13 @@ def test_worker_context_delivers_article_image_and_rights_and_blocks_auto_publis
         job_type=AutomationJob.JobType.RENDER_VIDEO,
         payload={"video_project_id": str(vp.id), "article_ids": [str(art.id)], "dry_run": False, "schedule": True},
         idempotency_key=f"render-img-test-{vp.id}",
+        run_after=timezone.now(),
     )
 
     client = APIClient()
     client.credentials(HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}")
 
-    ctx_resp = client.get(f"/api/v1/automation/worker/jobs/{job.id}/context/")
+    ctx_resp = client.get(f"/api/v1/automation/internal/jobs/{job.id}/context/")
     assert ctx_resp.status_code == 200, ctx_resp.data
     assert ctx_resp.data["scenes"][0]["image_url"] == "https://img.publisher.org/story.jpg"
     assert ctx_resp.data["scenes"][0]["image_rights_status"] == "rights_pending"
@@ -303,7 +330,7 @@ def test_worker_context_delivers_article_image_and_rights_and_blocks_auto_publis
 
     # Because rights_pending and DRY_RUN env enforced, draft must never auto-schedule.
     draft_resp = client.post(
-        f"/api/v1/automation/worker/jobs/{job.id}/draft/",
+        f"/api/v1/automation/internal/jobs/{job.id}/create-draft/",
         {
             "title": "Test Reel Draft",
             "post_type": "reel",

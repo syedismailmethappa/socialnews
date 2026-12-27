@@ -400,7 +400,13 @@ def test_video_worker_disables_all_downloads_and_og_lookups_for_text_only_scenes
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_bytes(b"PNG")
 
+    monkeypatch.delenv("LICENSED_BGM_URL", raising=False)
     with (
+        patch.object(
+            video_worker,
+            "_require_cloudinary_config",
+            return_value={"cloud_name": "demo", "api_key": "test-key", "api_secret": "test-secret"},
+        ),
         patch.object(
             video_worker,
             "_try_download_diag",

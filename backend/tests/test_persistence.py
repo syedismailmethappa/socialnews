@@ -263,6 +263,9 @@ def test_brand_kit_templates_articles_workflows_and_preferences_persist():
         format="json",
     )
     assert draft_resp.status_code == 201
+    approve_draft_resp = client.post(f"/api/v1/publishing/drafts/{draft_resp.data['id']}/approve/")
+    assert approve_draft_resp.status_code == 200, approve_draft_resp.content
+    assert approve_draft_resp.data["status"] == ContentDraft.Status.APPROVED
     ig = InstagramAccount.objects.create(
         workspace_id=ws_id,
         ig_user_id="178414000000001",

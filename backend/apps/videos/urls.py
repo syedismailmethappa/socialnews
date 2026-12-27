@@ -150,7 +150,29 @@ DEFAULT_EDGE_VOICE_PRESETS = [
     {"name": "Madhur — Hindi Male (Edge TTS)", "language": "hi", "voice_id": "hi-IN-MadhurNeural", "gender": "male"},
 ]
 
+DEFAULT_VOICE_IDS_BY_LANG = {
+    "en": "en-IN-NeerjaNeural",
+    "ta": "ta-IN-PallaviNeural",
+    "hi": "hi-IN-SwaraNeural",
+}
+
 ALLOWED_LANGUAGES = {"en", "ta", "hi"}
+
+
+def _pick_default_voice_config(workspace, language: str) -> VoiceConfiguration | None:
+    """Deterministically select the preferred default voice for a language."""
+    preferred_id = DEFAULT_VOICE_IDS_BY_LANG.get(language, "")
+    if preferred_id:
+        preferred = VoiceConfiguration.objects.filter(
+            workspace=workspace, language=language, voice_id=preferred_id
+        ).first()
+        if preferred:
+            return preferred
+    return (
+        VoiceConfiguration.objects.filter(workspace=workspace, language=language)
+        .order_by("created_at", "name")
+        .first()
+    )
 
 
 def _ensure_workspace_default_voices(workspace) -> None:
@@ -798,7 +820,7 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
             if voice_id:
                 voice_config = VoiceConfiguration.objects.filter(workspace=workspace, voice_id=voice_id).first()
             if not voice_config:
-                voice_config = VoiceConfiguration.objects.filter(workspace=workspace, language=language).first()
+                voice_config = _pick_default_voice_config(workspace, language)
 
         script_source = "gemini"
         script_notice = ""

@@ -591,7 +591,21 @@ class WorkerJobContextView(APIView):
                 }
 
         if not voice_data:
-            vc = VoiceConfiguration.objects.filter(workspace=ws, language=language).first()
+            preferred_voice_ids = {
+                "en": "en-IN-NeerjaNeural",
+                "ta": "ta-IN-PallaviNeural",
+                "hi": "hi-IN-SwaraNeural",
+            }
+            pref_id = preferred_voice_ids.get(language, "")
+            vc = (
+                VoiceConfiguration.objects.filter(workspace=ws, language=language, voice_id=pref_id).first()
+                if pref_id
+                else None
+            ) or (
+                VoiceConfiguration.objects.filter(workspace=ws, language=language)
+                .order_by("created_at", "name")
+                .first()
+            )
             if vc:
                 voice_data = {
                     "provider": vc.provider,
