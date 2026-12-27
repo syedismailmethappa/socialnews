@@ -72,14 +72,45 @@ def get_article_effective_rights_status(article: Any) -> str:
         return "rights_pending"
 
     if stored_rights == "approved":
-        has_audit = bool(
-            getattr(article, "image_rights_approved_by_id", None)
-            and getattr(article, "image_rights_approved_at", None)
+        has_common_audit = bool(
+            getattr(article, "image_rights_approved_at", None)
             and str(getattr(article, "image_license_type", "") or "").strip()
             and str(getattr(article, "image_credit", "") or "").strip()
             and str(getattr(article, "image_permission_evidence", "") or "").strip()
         )
-        return "authorized" if has_audit else "rights_pending"
+        if not has_common_audit:
+            return "rights_pending"
+        # Human editorial approval
+        if getattr(article, "image_rights_approved_by_id", None):
+            return "authorized"
+        # Strictly verified automated Wikimedia Commons open-license approval ONLY
+        if bool(getattr(article, "image_auto_approved", False)):
+            src = str(getattr(article, "image_source", "") or "").strip().lower()
+            lic_type = str(getattr(article, "image_license_type", "") or "").strip().lower()
+            src_page = str(getattr(article, "image_source_page_url", "") or "").strip()
+            lic_url = str(getattr(article, "image_license_url", "") or "").strip()
+            ev = getattr(article, "image_verification_evidence", None)
+            ev_dict = ev if isinstance(ev, dict) else {}
+            if (
+                src == "wikimedia_commons"
+                and lic_type in {"cc0", "public_domain", "cc_by"}
+                and src_page.startswith("https://commons.wikimedia.org/")
+                and lic_url.startswith("https://")
+                and ev_dict.get("provider") == "wikimedia_commons"
+                and ev_dict.get("license_verified") is True
+                and ev_dict.get("relevance_verified") is True
+                and ev_dict.get("current_event_safe") is True
+                and ev_dict.get("attribution_verified") is True
+            ):
+                if lic_type == "cc_by":
+                    lic_url_low = lic_url.lower()
+                    if (
+                        not lic_url_low.startswith("https://creativecommons.org/licenses/by/")
+                        or any(seg in lic_url_low for seg in ("-nc", "-nd", "-sa"))
+                    ):
+                        return "rights_pending"
+                return "authorized"
+        return "rights_pending"
 
     if stored_rights == "rights_pending":
         return "rights_pending"
@@ -91,6 +122,9 @@ def get_article_effective_rights_status(article: Any) -> str:
 def get_article_rights_label(article: Any) -> str:
     eff = get_article_effective_rights_status(article)
     if eff == "authorized":
+        if bool(getattr(article, "image_auto_approved", False)) and not getattr(article, "image_rights_approved_by_id", None):
+            lic_type = str(getattr(article, "image_license_type", "") or "").upper().replace("_", " ")
+            return f"Auto-approved ({lic_type})" if lic_type else "Auto-approved (open license)"
         return IMAGE_RIGHTS_STATUS_LABELS["approved"]
     return IMAGE_RIGHTS_STATUS_LABELS.get(eff, "Rights pending approval")
 
@@ -163,7 +197,11 @@ def apply_image_change_invalidation(
     article.image_source = (new_source or article.image_source or "manual_url").strip()[:64]
     article.image_credit = (credit or "").strip()[:180]
     article.image_license_type = ""
+    article.image_license_url = ""
+    article.image_source_page_url = ""
     article.image_permission_evidence = ""
+    article.image_verification_evidence = {}
+    article.image_auto_approved = False
     article.image_rights_note = ""
     article.image_rights_approved_by = None
     article.image_rights_approved_at = None
@@ -190,10 +228,14 @@ def apply_image_change_invalidation(
     return [
         "image_url",
         "image_source",
+        "image_source_page_url",
         "image_credit",
         "image_license_type",
+        "image_license_url",
         "image_license",
         "image_permission_evidence",
+        "image_verification_evidence",
+        "image_auto_approved",
         "image_rights_note",
         "image_rights_status",
         "image_status",
@@ -282,9 +324,12 @@ def sync_article_to_video_projects(
             "article_id": art_id_str,
             "image_url": (article.image_url or "").strip(),
             "image_source": (article.image_source or "").strip(),
+            "image_source_page_url": (getattr(article, "image_source_page_url", "") or "").strip(),
             "image_credit": approved_credit,
             "image_license": (article.image_license or "").strip(),
             "image_license_type": (article.image_license_type or "").strip(),
+            "image_license_url": (getattr(article, "image_license_url", "") or "").strip(),
+            "image_auto_approved": bool(getattr(article, "image_auto_approved", False)),
             "rights_status": rights_status,
             "text_only_approved": bool(article.text_only_approved),
             "synced_at": now_iso,

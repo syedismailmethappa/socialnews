@@ -131,6 +131,8 @@ function mapApiWorkspace(raw: Record<string, unknown>): Workspace {
     preferredCategories: Array.isArray(raw.preferred_categories)
       ? (raw.preferred_categories as string[])
       : [],
+    autoDiscoverLicensedImages: raw.auto_discover_licensed_images !== undefined ? Boolean(raw.auto_discover_licensed_images) : true,
+    autoApproveVerifiedCcImages: Boolean(raw.auto_approve_verified_cc_images),
     role: (raw.role as Workspace['role']) || 'viewer',
   };
 }
@@ -226,6 +228,13 @@ export function mapApiArticle(raw: Record<string, unknown>): NewsArticle {
     imageRightsNote: raw.image_rights_note ? String(raw.image_rights_note) : undefined,
     imageRightsApprovedByEmail: raw.image_rights_approved_by_email ? String(raw.image_rights_approved_by_email) : undefined,
     imageRightsApprovedAt: raw.image_rights_approved_at ? String(raw.image_rights_approved_at) : undefined,
+    imageSourcePageUrl: raw.image_source_page_url ? String(raw.image_source_page_url) : undefined,
+    imageLicenseUrl: raw.image_license_url ? String(raw.image_license_url) : undefined,
+    imageAutoApproved: Boolean(raw.image_auto_approved),
+    imageVerificationEvidence:
+      raw.image_verification_evidence && typeof raw.image_verification_evidence === 'object'
+        ? (raw.image_verification_evidence as Record<string, unknown>)
+        : undefined,
     textOnlyApproved: Boolean(raw.text_only_approved),
     textOnlyApprovedByEmail: raw.text_only_approved_by_email ? String(raw.text_only_approved_by_email) : undefined,
     textOnlyApprovedAt: raw.text_only_approved_at ? String(raw.text_only_approved_at) : undefined,
@@ -732,6 +741,7 @@ interface AppState {
   setActiveWorkspace: (id: string) => Promise<void>;
   toggleAutomationPaused: () => void;
   setAutomationMode: (mode: AutomationMode) => void;
+  setLicensedImagePolicy: (patch: { autoDiscoverLicensedImages?: boolean; autoApproveVerifiedCcImages?: boolean }) => void;
 
   // Real backend-backed mutations (demo isolated)
   saveBrandKit: (patch: Partial<BrandKit>) => Promise<ActionResult<BrandKit>>;
@@ -1293,6 +1303,13 @@ export const useAppStore = create<AppState>((set, get) => {
       set((state) => ({
         workspaces: state.workspaces.map((ws) =>
           ws.id === state.activeWorkspaceId ? { ...ws, automationMode: mode } : ws
+        ),
+      })),
+
+    setLicensedImagePolicy: (patch) =>
+      set((state) => ({
+        workspaces: state.workspaces.map((ws) =>
+          ws.id === state.activeWorkspaceId ? { ...ws, ...patch } : ws
         ),
       })),
 

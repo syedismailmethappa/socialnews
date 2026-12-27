@@ -260,6 +260,14 @@ export const newspilotApi = {
       apiClient.patch(`/workspaces/brand-kits/${id}/`, payload),
     setAutomationMode: (id: string, automation_mode: 'manual' | 'approval' | 'automatic', confirmed = false) =>
       apiClient.post(`/workspaces/${id}/set_automation_mode/`, { automation_mode, confirmed }),
+    setLicensedImagePolicy: (
+      id: string,
+      payload: {
+        auto_discover_licensed_images?: boolean;
+        auto_approve_verified_cc_images?: boolean;
+        confirmed?: boolean;
+      }
+    ) => apiClient.post(`/workspaces/${id}/set_licensed_image_policy/`, payload),
   },
   sources: {
     list: () => apiClient.get('/news/sources/'),
@@ -304,6 +312,8 @@ export const newspilotApi = {
       payload: { enabled?: boolean; reason?: string; confirmed?: boolean }
     ) => apiClient.post(`/news/${id}/approve-text-only/`, payload),
     imageRightsAudit: (id: string) => apiClient.get(`/news/${id}/image-rights-audit/`),
+    discoverLicensedImage: (id: string, payload?: { query?: string; force_replace?: boolean }) =>
+      apiClient.post(`/news/${id}/discover-licensed-image/`, payload || {}),
   },
   templates: {
     list: () => apiClient.get('/templates/'),

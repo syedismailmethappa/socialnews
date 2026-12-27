@@ -42,7 +42,11 @@ class NewsArticle(UUIDTimeStampedModel):
     image_source = models.CharField(max_length=64, blank=True)
     image_credit = models.CharField(max_length=180, blank=True)
     image_license_type = models.CharField(max_length=64, blank=True)
+    image_license_url = models.URLField(max_length=500, blank=True)
+    image_source_page_url = models.URLField(max_length=700, blank=True)
     image_permission_evidence = models.TextField(blank=True)
+    image_verification_evidence = models.JSONField(default=dict, blank=True)
+    image_auto_approved = models.BooleanField(default=False)
     image_rights_status = models.CharField(
         max_length=24,
         choices=ImageRightsStatus.choices,

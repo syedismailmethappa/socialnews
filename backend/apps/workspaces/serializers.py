@@ -39,11 +39,20 @@ class WorkspaceSerializer(serializers.ModelSerializer):
             "preferred_languages",
             "preferred_categories",
             "default_region",
+            "auto_discover_licensed_images",
+            "auto_approve_verified_cc_images",
             "brand_kit",
             "created_at",
             "updated_at",
         )
-        read_only_fields = ("id", "owner", "role", "created_at", "updated_at")
+        read_only_fields = (
+            "id",
+            "owner",
+            "role",
+            "auto_approve_verified_cc_images",
+            "created_at",
+            "updated_at",
+        )
 
     def get_role(self, obj) -> str:
         request = self.context.get("request")

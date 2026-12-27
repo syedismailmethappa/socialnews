@@ -380,7 +380,13 @@ def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) 
                     "narration_text": narration,
                     "source_credit": art.get("publisher_name") or "Verified Source",
                     "image_url": "" if art_to else (art.get("image_url") or ""),
+                    "image_source": "text_only_graphic" if art_to else (art.get("image_source") or ""),
+                    "image_source_page_url": "" if art_to else (art.get("image_source_page_url") or ""),
+                    "image_credit": "" if art_to else (art.get("image_credit") or ""),
                     "image_license": "" if art_to else (art.get("image_license") or ""),
+                    "image_license_type": "" if art_to else (art.get("image_license_type") or ""),
+                    "image_license_url": "" if art_to else (art.get("image_license_url") or ""),
+                    "image_auto_approved": False if art_to else bool(art.get("image_auto_approved", False)),
                     "image_rights_status": "text_only_approved" if art_to else (art.get("image_rights_status") or ""),
                     "text_only_approved": art_to,
                     "article_url": "" if art_to else (art.get("canonical_url") or ""),
@@ -461,7 +467,13 @@ def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) 
                     "source_credit": str(raw_s.get("source_credit") or (matched.get("publisher_name") if matched else "") or "Verified Source"),
                     "category": str((matched.get("category") if matched else "") or raw_s.get("category") or "News"),
                     "image_url": "" if matched_to else (str(matched.get("image_url") or "") if matched else ""),
+                    "image_source": "text_only_graphic" if matched_to else (str(matched.get("image_source") or "") if matched else ""),
+                    "image_source_page_url": "" if matched_to else (str(matched.get("image_source_page_url") or "") if matched else ""),
+                    "image_credit": "" if matched_to else (str(matched.get("image_credit") or "") if matched else ""),
                     "image_license": "" if matched_to else (str(matched.get("image_license") or "") if matched else ""),
+                    "image_license_type": "" if matched_to else (str(matched.get("image_license_type") or "") if matched else ""),
+                    "image_license_url": "" if matched_to else (str(matched.get("image_license_url") or "") if matched else ""),
+                    "image_auto_approved": False if matched_to else bool(matched.get("image_auto_approved", False) if matched else False),
                     "image_rights_status": "text_only_approved" if matched_to else (str(matched.get("image_rights_status") or "") if matched else "missing"),
                     "text_only_approved": matched_to,
                     "article_url": "" if matched_to else (str(matched.get("canonical_url") or "") if matched else ""),
@@ -1203,7 +1215,13 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 else:
                     chosen_url, origin = "", "unmapped_scene" if not linked_art else "none"
 
-                photo_credit = str(scene.get("image_license") or (linked_art.get("image_license") if linked_art else "") or "")
+                verified_credit = str(
+                    scene.get("image_credit")
+                    or (linked_art.get("image_credit") if linked_art else "")
+                    or ""
+                ).strip()
+                raw_lic = str(scene.get("image_license") or (linked_art.get("image_license") if linked_art else "") or "").strip()
+                photo_credit = verified_credit or raw_lic
                 bg_photo_path, bg_warn, diag_status, diag_reason = _try_download_diag(
                     chosen_url, cache_dir, IMAGE_FORMATS, MAX_IMAGE_BYTES
                 )
@@ -1304,16 +1322,11 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             elif used_real_photo:
                 final_diag_status = "rendered"
                 raw_rights = str(scene.get("image_rights_status") or "").strip().lower()
-                if raw_rights in ("authorized", "rights_pending"):
+                if raw_rights in ("authorized", "rights_pending", "rejected"):
                     eff_rights = raw_rights
                 else:
-                    lic_low = photo_credit.lower()
-                    if lic_low and "verify editorial rights" not in lic_low and any(
-                        k in lic_low for k in ("cc-by", "cc0", "creative commons", "public domain", "owned", "licensed", "authorized")
-                    ):
-                        eff_rights = "authorized"
-                    else:
-                        eff_rights = "rights_pending"
+                    # Never auto-authorize unverified photos inside the worker from free-text labels.
+                    eff_rights = "rights_pending"
             elif diag_status == "fallback_no_url":
                 final_diag_status = "restricted" if ("aggregator" in diag_reason.lower() or "restricted" in diag_reason.lower()) else "missing"
                 eff_rights = "missing"
@@ -1327,13 +1340,22 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 final_diag_status = "download_failed"
                 eff_rights = "missing"
 
+            sc_source_page = "" if scene_text_only else str(scene.get("image_source_page_url") or (linked_art.get("image_source_page_url") if linked_art else "") or "")
+            sc_license_url = "" if scene_text_only else str(scene.get("image_license_url") or (linked_art.get("image_license_url") if linked_art else "") or "")
+            sc_auto_approved = False if scene_text_only else bool(scene.get("image_auto_approved") or (linked_art.get("image_auto_approved") if linked_art else False))
+            sc_image_source = "text_only_graphic" if scene_text_only else str(scene.get("image_source") or (linked_art.get("image_source") if linked_art else "") or "")
+
             image_diagnostics.append(
                 {
                     "scene_id": scene_id,
                     "scene_index": idx,
                     "source_article_id": sc_article_id,
                     "origin": origin,
+                    "image_source": sc_image_source,
                     "source_url": "" if scene_text_only else chosen_url,
+                    "source_page_url": sc_source_page if used_real_photo else "",
+                    "license_url": sc_license_url if used_real_photo else "",
+                    "auto_approved": sc_auto_approved if used_real_photo else False,
                     "status": final_diag_status,
                     "downloaded": False if scene_text_only else downloaded_ok,
                     "rendered": False if scene_text_only else used_real_photo,

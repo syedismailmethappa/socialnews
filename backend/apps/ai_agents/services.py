@@ -1632,6 +1632,33 @@ def collect_news_for_source(source: NewsSource, max_age_hours: int = 36) -> dict
                 )
         else:
             stats["collected"] += 1
+            # Automatic licensed image discovery via free Wikimedia Commons API.
+            # Never auto-approves publisher/RSS/OG images; only swaps in verified
+            # CC0/Public Domain/CC BY photos (auto-approved ONLY under workspace opt-in).
+            if (
+                bool(getattr(source.workspace, "auto_discover_licensed_images", True))
+                and stats.get("licensed_images_checked", 0) < 4
+                and (
+                    not rss_image_url
+                    or bool(getattr(source.workspace, "auto_approve_verified_cc_images", False))
+                )
+            ):
+                stats["licensed_images_checked"] = stats.get("licensed_images_checked", 0) + 1
+                try:
+                    from apps.news.wikimedia import discover_and_apply_licensed_image
+
+                    disc = discover_and_apply_licensed_image(
+                        article,
+                        timeout=8,
+                        validate_remote_bytes=True,
+                    )
+                    if disc.get("status") in {"auto_approved", "discovered_pending"}:
+                        stats["licensed_images_found"] = stats.get("licensed_images_found", 0) + 1
+                        if disc.get("auto_approved"):
+                            stats["licensed_images_auto_approved"] = stats.get("licensed_images_auto_approved", 0) + 1
+                except Exception:
+                    # Keep news collection resilient if Wikimedia Commons is temporarily unreachable
+                    pass
 
     source.last_fetched_at = dj_timezone.now()
     source.last_error = ""

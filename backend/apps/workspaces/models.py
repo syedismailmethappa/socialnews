@@ -22,6 +22,18 @@ class Workspace(UUIDTimeStampedModel):
     preferred_languages = models.JSONField(default=list)
     preferred_categories = models.JSONField(default=list)
     default_region = models.CharField(max_length=64, default="India / Tamil Nadu")
+    auto_discover_licensed_images = models.BooleanField(
+        default=True,
+        help_text="Automatically search Wikimedia Commons for relevant openly licensed news photos.",
+    )
+    auto_approve_verified_cc_images = models.BooleanField(
+        default=False,
+        help_text=(
+            "Explicit opt-in: automatically approve Wikimedia Commons images whose individual "
+            "license metadata is verified as CC0, public domain, or CC BY with full attribution. "
+            "Never auto-approves BBC, Reuters, AP, Google Images, or unverified publisher photos."
+        ),
+    )
 
     class Meta:
         db_table = "np_workspaces"

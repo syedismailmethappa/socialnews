@@ -11,6 +11,7 @@ export function SettingsPage() {
     workspaces,
     activeWorkspaceId,
     setAutomationMode,
+    setLicensedImagePolicy,
     backendConnected,
     authStatus,
     isDemoMode,
@@ -22,7 +23,9 @@ export function SettingsPage() {
   } = useAppStore();
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0];
   const [confirmAutoOpen, setConfirmAutoOpen] = useState(false);
+  const [confirmAutoCcOpen, setConfirmAutoCcOpen] = useState(false);
   const [updatingMode, setUpdatingMode] = useState(false);
+  const [updatingImagePolicy, setUpdatingImagePolicy] = useState(false);
   const [newWorkspaceName, setNewWorkspaceName] = useState('');
   const [creatingWorkspace, setCreatingWorkspace] = useState(false);
 
@@ -81,6 +84,36 @@ export function SettingsPage() {
       return;
     }
     void applyModeChange(mode, false);
+  };
+
+  const applyLicensedImagePolicy = async (
+    patch: { auto_discover_licensed_images?: boolean; auto_approve_verified_cc_images?: boolean },
+    confirmed = false
+  ) => {
+    if (!activeWorkspace || updatingImagePolicy) return;
+    if (authStatus === 'authenticated') {
+      setUpdatingImagePolicy(true);
+      try {
+        await newspilotApi.workspaces.setLicensedImagePolicy(activeWorkspace.id, {
+          ...patch,
+          confirmed,
+        });
+      } catch (err) {
+        toast.error(extractApiError(err, 'Failed to update licensed image policy.').message);
+        setUpdatingImagePolicy(false);
+        return;
+      }
+      setUpdatingImagePolicy(false);
+    }
+    setLicensedImagePolicy({
+      ...(patch.auto_discover_licensed_images !== undefined
+        ? { autoDiscoverLicensedImages: patch.auto_discover_licensed_images }
+        : {}),
+      ...(patch.auto_approve_verified_cc_images !== undefined
+        ? { autoApproveVerifiedCcImages: patch.auto_approve_verified_cc_images }
+        : {}),
+    });
+    toast.success('Licensed image policy updated.');
   };
 
   const handleSaveUserPrefs = async (e: React.FormEvent) => {
@@ -321,6 +354,60 @@ export function SettingsPage() {
         </div>
       )}
 
+      {/* Licensed News Image Automation */}
+      {activeWorkspace && (
+        <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-display font-semibold text-base">Licensed news image discovery</h2>
+            <span className="text-xs font-mono text-slate-500">Wikimedia Commons (free)</span>
+          </div>
+          <p className="text-xs text-slate-500">
+            Searches Wikimedia Commons using article titles, people, places, and events, verifying individual license metadata before attaching. BBC, Reuters, AP, Google Images, and unverified publisher photos are never auto-approved.
+          </p>
+          <div className="space-y-3">
+            <label className="flex items-start justify-between gap-4 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+              <div className="space-y-0.5">
+                <div className="text-sm font-semibold">Auto-discover Wikimedia Commons photos</div>
+                <p className="text-xs text-slate-500">
+                  Find relevant CC0, public domain, and CC BY photographs automatically during news collection.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                disabled={updatingImagePolicy}
+                checked={activeWorkspace.autoDiscoverLicensedImages ?? true}
+                onChange={(e) =>
+                  void applyLicensedImagePolicy({ auto_discover_licensed_images: e.target.checked })
+                }
+                className="mt-1 h-4 w-4 accent-[#3B82F6]"
+              />
+            </label>
+
+            <label className="flex items-start justify-between gap-4 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+              <div className="space-y-0.5">
+                <div className="text-sm font-semibold">Auto-approve verified CC0, public domain &amp; CC BY images</div>
+                <p className="text-xs text-slate-500">
+                  Opt-in only. Automatically approves Wikimedia Commons photos with verified license URL, photographer attribution, relevance, and current-event checks, and includes them in rendered Reels.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                disabled={updatingImagePolicy}
+                checked={Boolean(activeWorkspace.autoApproveVerifiedCcImages)}
+                onChange={(e) => {
+                  if (e.target.checked) {
+                    setConfirmAutoCcOpen(true);
+                  } else {
+                    void applyLicensedImagePolicy({ auto_approve_verified_cc_images: false }, false);
+                  }
+                }}
+                className="mt-1 h-4 w-4 accent-[#3B82F6]"
+              />
+            </label>
+          </div>
+        </div>
+      )}
+
       {/* Create additional workspace (authenticated mode only) */}
       {authStatus === 'authenticated' && (
         <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-3">
@@ -406,6 +493,36 @@ export function SettingsPage() {
                 className="px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold disabled:opacity-60"
               >
                 Enable automatic mode
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Dialog for Auto-Approving Verified Open-License Images */}
+      {confirmAutoCcOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div className="max-w-md w-full rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-4">
+            <h3 className="font-display font-bold text-lg">Confirm Verified License Auto-Approval</h3>
+            <p className="text-sm text-slate-600 dark:text-slate-400">
+              Only Wikimedia Commons photographs with individually verified CC0, public domain, or CC BY license metadata, valid license URLs, attribution, relevance, and current-event checks will be auto-approved. BBC, Reuters, AP, Google Images, ShareAlike (SA), NC/ND, and historical photos remain blocked or pending manual review.
+            </p>
+            <div className="flex items-center justify-end gap-3 pt-2">
+              <button
+                onClick={() => setConfirmAutoCcOpen(false)}
+                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-[#1F2A40] text-xs font-medium"
+              >
+                Cancel
+              </button>
+              <button
+                disabled={updatingImagePolicy}
+                onClick={() => {
+                  setConfirmAutoCcOpen(false);
+                  void applyLicensedImagePolicy({ auto_approve_verified_cc_images: true }, true);
+                }}
+                className="px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold disabled:opacity-60"
+              >
+                Enable verified auto-approval
               </button>
             </div>
           </div>

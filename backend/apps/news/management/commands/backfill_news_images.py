@@ -113,6 +113,11 @@ class Command(BaseCommand):
             action="store_true",
             help="Also re-check articles whose existing image_url is not HTTPS.",
         )
+        parser.add_argument(
+            "--discover-wikimedia",
+            action="store_true",
+            help="Search Wikimedia Commons for verified CC0, public domain, or CC BY photos when missing.",
+        )
 
     def handle(self, *args, **options) -> None:
         dry_run: bool = bool(options["dry_run"])
@@ -120,10 +125,11 @@ class Command(BaseCommand):
         timeout: int = max(3, min(30, int(options["timeout"] or 10)))
         upload_cloudinary: bool = bool(options["upload_cloudinary"])
         include_non_https: bool = bool(options["include_non_https"])
+        discover_wikimedia: bool = bool(options["discover_wikimedia"])
         raw_article_id: str = str(options["article_id"] or "").strip()
         raw_workspace_id: str = str(options["workspace_id"] or "").strip()
 
-        qs = NewsArticle.objects.select_related("primary_source").all().order_by("-published_at", "-created_at")
+        qs = NewsArticle.objects.select_related("primary_source", "workspace").all().order_by("-published_at", "-created_at")
 
         if raw_article_id:
             try:
@@ -278,6 +284,21 @@ class Command(BaseCommand):
                     art.image_status = eff_img_status
                     art.image_error = str(diag.get("reason") or "")[:300]
                     art.save(update_fields=list(dict.fromkeys(update_fields)))
+                if discover_wikimedia and not dry_run and not art.text_only_approved:
+                    from apps.news.wikimedia import discover_and_apply_licensed_image
+
+                    disc = discover_and_apply_licensed_image(
+                        art,
+                        timeout=timeout,
+                        validate_remote_bytes=True,
+                    )
+                    if disc.get("status") in {"auto_approved", "discovered_pending"}:
+                        counts["found"] += 1
+                        counts["updated"] += 1
+                        self.stdout.write(
+                            f"  [wikimedia]  {art.id} -> {disc['status']} [rights={disc['rights_status']}]"
+                        )
+                        continue
                 if st == "restricted":
                     counts["restricted"] += 1
                     self.stdout.write(f"  [restricted] {art.id} | {art.title[:60]} | {diag['reason']}")

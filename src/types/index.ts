@@ -52,6 +52,8 @@ export interface Workspace {
   region: string;
   preferredLanguages?: LanguageCode[];
   preferredCategories?: string[];
+  autoDiscoverLicensedImages?: boolean;
+  autoApproveVerifiedCcImages?: boolean;
   role: 'owner' | 'admin' | 'editor' | 'viewer';
 }
 
@@ -120,6 +122,10 @@ export interface NewsArticle {
   imageRightsNote?: string;
   imageRightsApprovedByEmail?: string;
   imageRightsApprovedAt?: string;
+  imageSourcePageUrl?: string;
+  imageLicenseUrl?: string;
+  imageAutoApproved?: boolean;
+  imageVerificationEvidence?: Record<string, unknown>;
   textOnlyApproved?: boolean;
   textOnlyApprovedByEmail?: string;
   textOnlyApprovedAt?: string;

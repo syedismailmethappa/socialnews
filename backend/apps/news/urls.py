@@ -81,6 +81,10 @@ class NewsArticleSerializer(serializers.ModelSerializer):
             "image_rights_approved_by",
             "image_rights_approved_at",
             "image_permission_evidence",
+            "image_verification_evidence",
+            "image_auto_approved",
+            "image_source_page_url",
+            "image_license_url",
             "image_license_type",
             "image_rights_note",
             "text_only_approved",
@@ -751,6 +755,7 @@ class NewsArticleViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         article.image_permission_evidence = cleaned_evidence
         article.image_rights_note = note
         article.image_rights_status = NewsArticle.ImageRightsStatus.APPROVED
+        article.image_auto_approved = False
         article.image_rights_approved_by = request.user
         article.image_rights_approved_at = now
         article.image_license = f"Licensed ({license_label}) — {attribution}"[:160]
@@ -767,6 +772,7 @@ class NewsArticleViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                 "image_permission_evidence",
                 "image_rights_note",
                 "image_rights_status",
+                "image_auto_approved",
                 "image_rights_approved_by",
                 "image_rights_approved_at",
                 "image_license",
@@ -902,6 +908,40 @@ class NewsArticleViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                 "synced_video_projects": synced_projects,
                 "article": NewsArticleSerializer(article).data,
             }
+        )
+
+    @action(detail=True, methods=["post"], url_path="discover-licensed-image")
+    def discover_licensed_image(self, request, pk=None):
+        """
+        Search Wikimedia Commons for a relevant, current-event-safe photograph with a
+        verified CC0, public domain, or CC BY license. Auto-approves ONLY if the
+        workspace explicitly opted in via `auto_approve_verified_cc_images=True`.
+        """
+        from .wikimedia import discover_and_apply_licensed_image
+
+        article = self.get_object()
+        explicit_query = str(request.data.get("query") or "").strip()[:120]
+        force_replace = bool(request.data.get("force_replace", False))
+
+        result = discover_and_apply_licensed_image(
+            article,
+            actor=request.user,
+            explicit_query=explicit_query,
+            force_replace=force_replace,
+            timeout=10,
+            validate_remote_bytes=True,
+            request=request,
+        )
+        article.refresh_from_db()
+        http_status = status.HTTP_200_OK
+        if result["status"] == "error":
+            http_status = status.HTTP_502_BAD_GATEWAY
+        return Response(
+            {
+                **result,
+                "article": NewsArticleSerializer(article).data,
+            },
+            status=http_status,
         )
 
     @action(detail=True, methods=["get"], url_path="image-rights-audit")

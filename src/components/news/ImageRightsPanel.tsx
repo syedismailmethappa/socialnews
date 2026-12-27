@@ -7,6 +7,7 @@ import {
   History,
   ImagePlus,
   Loader2,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Upload,
@@ -37,6 +38,8 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   news_image_rights_rejected: 'Rejected image rights',
   news_text_only_approved: 'Approved text-only coverage',
   news_text_only_cleared: 'Cleared text-only approval',
+  news_image_discovered_wikimedia: 'Found Wikimedia Commons photo (pending review)',
+  news_image_auto_approved_licensed: 'Auto-approved verified open-license photo',
 };
 
 function isSafeHttpUrl(raw?: string): boolean {
@@ -234,6 +237,36 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
     }
   };
 
+  const handleDiscoverLicensed = async () => {
+    if (isDemoMode) {
+      toast.info('Wikimedia Commons discovery requires a connected backend session.');
+      return;
+    }
+    setBusy('discover');
+    try {
+      const resp = await newspilotApi.news.discoverLicensedImage(article.id);
+      const data = resp.data as {
+        status?: string;
+        auto_approved?: boolean;
+        reason?: string;
+        article?: Record<string, unknown>;
+      };
+      applyServerArticle(data.article);
+      if (data.status === 'auto_approved') {
+        toast.success('Verified Wikimedia Commons photo found and auto-approved with full attribution.');
+      } else if (data.status === 'discovered_pending') {
+        toast.success('Verified Wikimedia Commons photo found. Review and approve rights before publishing.');
+        setOpenSection('permission');
+      } else {
+        toast.info(data.reason || 'No suitable licensed Wikimedia Commons photo found. You can upload one or approve text-only coverage.');
+      }
+    } catch (err) {
+      toast.error(extractApiError(err, 'Wikimedia Commons lookup failed.').message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleRightsDecision = async (decision: 'approve' | 'reject') => {
     if (isDemoMode) {
       toast.info('Recording image rights requires a connected backend session.');
@@ -334,6 +367,19 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
+              disabled={busy !== null}
+              onClick={() => void handleDiscoverLicensed()}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-[#151E30] disabled:opacity-50"
+            >
+              {busy === 'discover' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#3B82F6]" />
+              ) : (
+                <Search className="w-3.5 h-3.5 text-[#3B82F6]" />
+              )}
+              <span>Find Licensed Photo</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setOpenSection(openSection === 'replace' ? 'none' : 'replace')}
               className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-[#151E30]"
             >
@@ -408,6 +454,40 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
             <span className="text-slate-400">No photo attached</span>
           )}
         </div>
+        {article.imageSourcePageUrl && isSafeHttpUrl(article.imageSourcePageUrl) && (
+          <div className="sm:col-span-2 flex items-center gap-1.5 min-w-0">
+            <span className="text-slate-500 shrink-0">Original source page:</span>
+            <a
+              href={article.imageSourcePageUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 font-mono text-[10px] text-[#3B82F6] hover:underline truncate"
+            >
+              <span className="truncate">{article.imageSourcePageUrl}</span>
+              <ExternalLink className="w-3 h-3 shrink-0" />
+            </a>
+          </div>
+        )}
+        {article.imageLicenseUrl && isSafeHttpUrl(article.imageLicenseUrl) && (
+          <div className="sm:col-span-2 flex items-center gap-1.5 min-w-0">
+            <span className="text-slate-500 shrink-0">License URL:</span>
+            <a
+              href={article.imageLicenseUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 font-mono text-[10px] text-[#3B82F6] hover:underline truncate"
+            >
+              <span className="truncate">{article.imageLicenseUrl}</span>
+              <ExternalLink className="w-3 h-3 shrink-0" />
+            </a>
+          </div>
+        )}
+        {article.imageAutoApproved && article.imageRightsApprovedAt && (
+          <div className="sm:col-span-2 text-[10px] text-emerald-700 dark:text-emerald-400">
+            Auto-approved via verified Wikimedia Commons license on {formatIstTime(article.imageRightsApprovedAt)}
+            {article.imageLicenseType ? ` · ${article.imageLicenseType.replace(/_/g, ' ').toUpperCase()}` : ''}
+          </div>
+        )}
         {article.imageRightsApprovedByEmail && article.imageRightsApprovedAt && (
           <div className="sm:col-span-2 text-[10px] text-emerald-700 dark:text-emerald-400">
             Approved by {article.imageRightsApprovedByEmail} on {formatIstTime(article.imageRightsApprovedAt)}

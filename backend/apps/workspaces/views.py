@@ -49,6 +49,62 @@ class WorkspaceViewSet(viewsets.ModelViewSet):
         workspace.save(update_fields=["automation_mode", "updated_at"])
         return Response(WorkspaceSerializer(workspace).data)
 
+    @action(detail=True, methods=["post"])
+    def set_licensed_image_policy(self, request, pk=None):
+        """
+        Owner/Admin-only opt-in for Wikimedia Commons discovery and automatic approval of
+        verified CC0, public domain, and CC BY images. Enabling auto-approval requires confirmed=true.
+        """
+        workspace = self.get_object()
+        is_privileged = WorkspaceMember.objects.filter(
+            workspace=workspace,
+            user=request.user,
+            role__in=[WorkspaceMember.Role.OWNER, WorkspaceMember.Role.ADMIN],
+        ).exists()
+        if not is_privileged:
+            return Response(
+                {"detail": "Only workspace owners or administrators can change licensed image policy."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        update_fields: list[str] = []
+        if "auto_discover_licensed_images" in request.data:
+            workspace.auto_discover_licensed_images = bool(request.data.get("auto_discover_licensed_images"))
+            update_fields.append("auto_discover_licensed_images")
+
+        if "auto_approve_verified_cc_images" in request.data:
+            enable_auto_approve = request.data.get("auto_approve_verified_cc_images") is True
+            if enable_auto_approve and request.data.get("confirmed") is not True:
+                return Response(
+                    {
+                        "detail": (
+                            "Explicit confirmation (confirmed=true) is required before enabling "
+                            "automatic approval of verified CC0, public domain, and CC BY images."
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            workspace.auto_approve_verified_cc_images = enable_auto_approve
+            update_fields.append("auto_approve_verified_cc_images")
+
+        if update_fields:
+            update_fields.append("updated_at")
+            workspace.save(update_fields=update_fields)
+            from apps.analytics.models import AuditLog
+
+            AuditLog.objects.create(
+                workspace=workspace,
+                actor=request.user,
+                action="workspace_licensed_image_policy_updated",
+                target_type="workspace",
+                target_id=str(workspace.id),
+                details={
+                    "auto_discover_licensed_images": workspace.auto_discover_licensed_images,
+                    "auto_approve_verified_cc_images": workspace.auto_approve_verified_cc_images,
+                },
+            )
+        return Response(WorkspaceSerializer(workspace, context={"request": request}).data)
+
 
 class WorkspaceMemberViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
     serializer_class = WorkspaceMemberSerializer
