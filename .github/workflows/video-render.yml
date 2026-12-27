@@ -3,7 +3,7 @@
 on:
   schedule:
     # Automatically process video jobs every 15 minutes
-    - cron: "*/15 * * * *"
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -50,5 +50,6 @@ jobs:
       - name: Clean temporary render files
         if: always()
         run: rm -rf /tmp/newspilot_vid_* /tmp/newspilot_render_*
+
 
 

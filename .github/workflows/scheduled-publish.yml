@@ -1,9 +1,9 @@
-name: Scheduled Instagram Publishing
+﻿name: Scheduled Instagram Publishing
 
 on:
   schedule:
-    # Every 5 minutes — note GitHub Actions cron may experience slight delays on free tier
-    - cron: "*/5 * * * *"
+    # Every 5 minutes â€” note GitHub Actions cron may experience slight delays on free tier
+    - cron: "2-57/5 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -37,3 +37,4 @@ jobs:
           DRY_RUN: ${{ ((github.event_name == 'schedule' && secrets.ENABLE_SCHEDULED_LIVE_PUBLISHING == 'true' && secrets.ALLOW_LIVE_PUBLISHING == 'true') || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && secrets.ALLOW_LIVE_PUBLISHING == 'true')) && 'false' || 'true' }}
           MAX_PUBLISH_PER_RUN: "2"
         run: python workers/publishing_worker.py
+
