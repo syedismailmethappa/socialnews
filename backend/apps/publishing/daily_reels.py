@@ -411,10 +411,13 @@ def select_batch_articles(
     slot_date_ist: date | None = None,
     lookback_days: int = 3,
     now: datetime | None = None,
+    require_cleared_rights: bool = False,
 ) -> list[NewsArticle]:
     """
     Select up to `limit` unique, eligible, non-repeated stories.
     Prevents duplicates and excludes stories already assigned in recent DailyReelSlots.
+    When `require_cleared_rights=True`, attempts licensed Wikimedia discovery where
+    appropriate and excludes articles whose effective publishing rights remain unresolved.
     """
     del batch
     check_now = now or timezone.now()
@@ -496,6 +499,19 @@ def select_batch_articles(
         eligible, _ = is_article_eligible_for_auto_reel(art)
         if not eligible:
             continue
+        if require_cleared_rights:
+            rights_ok, _ = check_article_rights_for_publishing(art)
+            if not rights_ok:
+                eff_rights = get_article_effective_rights_status(art)
+                if (
+                    eff_rights != "rejected"
+                    and getattr(workspace, "auto_discover_licensed_images", True)
+                    and bool(getattr(workspace, "auto_approve_verified_cc_images", False))
+                ):
+                    _discover_wikimedia_if_needed(workspace, art)
+                    rights_ok, _ = check_article_rights_for_publishing(art)
+            if not rights_ok:
+                continue
         selected.append(art)
         used_article_ids.add(art.id)
         if art.content_hash:
@@ -1040,6 +1056,7 @@ def prepare_cycle_content(
         limit=len(cycle_slots),
         slot_date_ist=target_date,
         now=check_now,
+        require_cleared_rights=True,
     )
 
     prepared_reels = 0
