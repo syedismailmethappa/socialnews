@@ -53,6 +53,34 @@ class WorkerClient:
         resp.raise_for_status()
         return resp.json().get("job")
 
+    def trigger_daily_pipeline(
+        self,
+        *,
+        dry_run: bool = True,
+        trigger_source: str = "schedule",
+        workspace_ids: list[str] | None = None,
+        scheduled_for: str | None = None,
+        language: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "dry_run": bool(dry_run),
+            "trigger_source": str(trigger_source or "schedule"),
+        }
+        if workspace_ids:
+            body["workspace_ids"] = [str(w).strip() for w in workspace_ids if str(w).strip()]
+        if scheduled_for:
+            body["scheduled_for"] = str(scheduled_for).strip()
+        if language:
+            body["language"] = str(language).strip().lower()
+        resp = requests.post(
+            f"{self.base_url}/api/v1/automation/internal/daily-cycle/",
+            headers=self.headers,
+            json=body,
+            timeout=30,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
     def inspect_publish_queue(self, scheduled_post_id: str | None = None, limit: int = 50) -> dict[str, Any]:
         params: dict[str, Any] = {"limit": max(1, min(100, int(limit)))}
         if scheduled_post_id:

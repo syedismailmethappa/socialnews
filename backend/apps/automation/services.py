@@ -4,10 +4,18 @@ Uses SELECT ... FOR UPDATE SKIP LOCKED on PostgreSQL to prevent duplicate worker
 """
 from __future__ import annotations
 
-from datetime import timedelta
-from django.db import transaction
+from datetime import datetime, timedelta, timezone as dt_timezone
+from typing import Any
+import uuid
+
+from django.conf import settings
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from apps.automation.models import AutomationJob
+from apps.instagram.client import is_dry_run_enforced
+from apps.publishing.scheduler import IST_TZ, format_ist, is_scheduled_live_env_allowed, to_utc_iso
+from apps.sources.models import NewsSource
+from apps.workspaces.models import Workspace
 
 
 def validate_workflow_dag(nodes: list[dict], edges: list[dict]) -> tuple[bool, str]:
@@ -109,3 +117,245 @@ def claim_next_job(
             )
             return job
     return None
+
+
+def _safe_parse_uuid(value: object) -> uuid.UUID | None:
+    if isinstance(value, uuid.UUID):
+        return value
+    if value is None or value == "":
+        return None
+    try:
+        return uuid.UUID(str(value).strip())
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def resolve_ist_schedule_slot(when: datetime | None = None) -> dict[str, Any]:
+    """
+    Map a UTC timestamp to the intended 6:00 AM IST or 6:00 PM IST schedule slot.
+    Handles delayed GitHub Actions runs (including runs arriving after midnight IST
+    for the previous evening's 6:00 PM IST occurrence).
+    """
+    ref = when or timezone.now()
+    if not timezone.is_aware(ref):
+        ref = timezone.make_aware(ref, dt_timezone.utc)
+    now_ist = ref.astimezone(IST_TZ)
+    if now_ist.hour >= 18:
+        slot_ist = now_ist.replace(hour=18, minute=0, second=0, microsecond=0)
+        slot_label = "1800_ist"
+    elif now_ist.hour >= 6:
+        slot_ist = now_ist.replace(hour=6, minute=0, second=0, microsecond=0)
+        slot_label = "0600_ist"
+    else:
+        prev_day = now_ist.date() - timedelta(days=1)
+        slot_ist = datetime(prev_day.year, prev_day.month, prev_day.day, 18, 0, 0, tzinfo=IST_TZ)
+        slot_label = "1800_ist"
+    slot_utc = slot_ist.astimezone(dt_timezone.utc)
+    slot_date_ist = slot_ist.strftime("%Y-%m-%d")
+    return {
+        "slot_key": f"{slot_date_ist}-{slot_label}",
+        "slot_date_ist": slot_date_ist,
+        "slot_label": slot_label,
+        "slot_hour_ist": slot_ist.hour,
+        "slot_utc": to_utc_iso(slot_utc),
+        "slot_ist": format_ist(slot_utc),
+    }
+
+
+def _compute_effective_daily_limit(workspace: Workspace) -> int:
+    env_daily = max(1, int(getattr(settings, "DAILY_NEWS_LIMIT", 10) or 10))
+    env_img_cap = max(1, int(getattr(settings, "MAX_IMAGES_DAILY", 15) or 15))
+    ws_daily = max(1, int(workspace.daily_news_limit or env_daily))
+    return max(1, min(ws_daily, env_daily, env_img_cap, 10))
+
+
+def enqueue_daily_pipeline_for_workspace(
+    workspace: Workspace,
+    *,
+    requested_dry_run: bool | None = True,
+    language: str | None = None,
+    trigger_source: str = "manual",
+    schedule_slot: dict[str, Any] | None = None,
+    now: datetime | None = None,
+) -> tuple[AutomationJob, bool, bool]:
+    """
+    Transactionally enqueue a daily collect_news -> verify_and_rank -> render_image ->
+    render_carousel -> render_video -> publishing cycle for a workspace.
+
+    Shared by both DailyPipelineTriggerView (manual user) and WorkerDailyPipelineTriggerView
+    (internal scheduled trigger). Always enforces environment DRY_RUN protections.
+    Returns (job, created, effective_dry_run).
+    """
+    run_now = now or timezone.now()
+    if not timezone.is_aware(run_now):
+        run_now = timezone.make_aware(run_now, dt_timezone.utc)
+
+    lang = str(language or (workspace.preferred_languages or ["en"])[0] or "en").strip().lower()[:8] or "en"
+    is_scheduled = trigger_source == "schedule"
+
+    # Never allow request/job payloads to override backend dry-run restrictions.
+    effective_dry_run = is_dry_run_enforced(requested_dry_run)
+    if is_scheduled and not is_scheduled_live_env_allowed():
+        effective_dry_run = True
+
+    # For scheduled runs, only AUTOMATIC workspaces may propagate schedule=True (and only when live env gates pass).
+    allow_schedule = (not effective_dry_run) and (
+        workspace.automation_mode == Workspace.AutomationMode.AUTOMATIC if is_scheduled else True
+    )
+    effective_limit = _compute_effective_daily_limit(workspace)
+
+    if schedule_slot:
+        # Omit dry/live suffix from scheduled slot key so retries for the same IST occurrence cannot duplicate jobs.
+        idem_key = f"daily_cycle:{workspace.id}:sched:{schedule_slot['slot_key']}"
+    else:
+        run_tag = run_now.astimezone(dt_timezone.utc).strftime("%Y%m%d%H%M")
+        idem_key = f"daily_cycle:{workspace.id}:{run_tag}:{'dry' if effective_dry_run else 'live'}"
+
+    payload: dict[str, Any] = {
+        "chain_pipeline": True,
+        "dry_run": effective_dry_run,
+        "language": lang,
+        "limit": effective_limit,
+        "schedule": allow_schedule,
+        "trigger_source": trigger_source,
+        "triggered_at_utc": to_utc_iso(run_now),
+        "triggered_at_ist": format_ist(run_now),
+    }
+    if schedule_slot:
+        payload["schedule_slot"] = schedule_slot["slot_key"]
+        payload["scheduled_for"] = schedule_slot["slot_utc"]
+        payload["scheduled_for_ist"] = schedule_slot["slot_ist"]
+
+    with transaction.atomic():
+        locked_ws = Workspace.objects.select_for_update().filter(id=workspace.id).first() or workspace
+        try:
+            job, created = AutomationJob.objects.get_or_create(
+                idempotency_key=idem_key,
+                defaults={
+                    "workspace": locked_ws,
+                    "job_type": AutomationJob.JobType.COLLECT_NEWS,
+                    "payload": payload,
+                    "status": AutomationJob.Status.QUEUED,
+                    "priority": 3,
+                    "run_after": run_now,
+                },
+            )
+        except IntegrityError:
+            job = AutomationJob.objects.get(idempotency_key=idem_key)
+            created = False
+    return job, created, effective_dry_run
+
+
+def trigger_scheduled_daily_pipelines(
+    *,
+    requested_dry_run: bool | None = True,
+    trigger_source: str = "schedule",
+    workspace_ids: list[str] | None = None,
+    language: str | None = None,
+    scheduled_for: datetime | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """
+    Create idempotent collect_news jobs for all eligible active workspaces for the
+    intended 6:00 AM IST or 6:00 PM IST schedule occurrence.
+    """
+    check_now = now or timezone.now()
+    if not timezone.is_aware(check_now):
+        check_now = timezone.make_aware(check_now, dt_timezone.utc)
+    slot_ref = scheduled_for or check_now
+    slot = resolve_ist_schedule_slot(slot_ref)
+
+    env_dry_run_forced = is_dry_run_enforced(requested_dry_run) or (
+        trigger_source == "schedule" and not is_scheduled_live_env_allowed()
+    )
+    if not bool(getattr(settings, "AUTOMATION_ENABLED", False)):
+        return {
+            "automation_enabled": False,
+            "triggered": False,
+            "dry_run": env_dry_run_forced,
+            "slot": slot,
+            "created_count": 0,
+            "existing_count": 0,
+            "skipped_count": 0,
+            "jobs": [],
+            "skipped": [],
+            "reason": "AUTOMATION_ENABLED is disabled in backend settings.",
+        }
+
+    # Resolve optional explicit workspace allowlist (request and/or AUTOMATION_WORKSPACE_IDS setting).
+    req_uuids: set[uuid.UUID] | None = None
+    if workspace_ids is not None:
+        req_uuids = set()
+        for raw in workspace_ids:
+            parsed = _safe_parse_uuid(raw)
+            if parsed is None:
+                raise ValueError(f"Invalid workspace UUID '{raw}'.")
+            req_uuids.add(parsed)
+
+    configured_raw = getattr(settings, "AUTOMATION_WORKSPACE_IDS", None) or []
+    cfg_uuids: set[uuid.UUID] = set()
+    for raw in configured_raw:
+        parsed = _safe_parse_uuid(raw)
+        if parsed is not None:
+            cfg_uuids.add(parsed)
+
+    qs = Workspace.objects.all().order_by("created_at", "id")
+    if cfg_uuids and req_uuids is not None:
+        target_ids = cfg_uuids & req_uuids
+        qs = qs.filter(id__in=target_ids)
+    elif cfg_uuids:
+        qs = qs.filter(id__in=cfg_uuids)
+    elif req_uuids is not None:
+        qs = qs.filter(id__in=req_uuids)
+
+    jobs_out: list[dict[str, Any]] = []
+    skipped_out: list[dict[str, Any]] = []
+    created_count = 0
+    existing_count = 0
+
+    for ws in qs:
+        if ws.automation_paused:
+            skipped_out.append({"workspace_id": str(ws.id), "workspace_name": ws.name, "reason": "workspace_paused"})
+            continue
+        if ws.automation_mode == Workspace.AutomationMode.MANUAL:
+            skipped_out.append({"workspace_id": str(ws.id), "workspace_name": ws.name, "reason": "automation_mode_manual"})
+            continue
+        if not NewsSource.objects.filter(workspace=ws, enabled=True).exists():
+            skipped_out.append({"workspace_id": str(ws.id), "workspace_name": ws.name, "reason": "no_enabled_news_sources"})
+            continue
+
+        job, created, eff_dry = enqueue_daily_pipeline_for_workspace(
+            ws,
+            requested_dry_run=requested_dry_run,
+            language=language,
+            trigger_source=trigger_source,
+            schedule_slot=slot,
+            now=check_now,
+        )
+        if created:
+            created_count += 1
+        else:
+            existing_count += 1
+        jobs_out.append(
+            {
+                "workspace_id": str(ws.id),
+                "workspace_name": ws.name,
+                "job_id": str(job.id),
+                "created": created,
+                "status": job.status,
+                "dry_run": eff_dry,
+                "schedule_slot": slot["slot_key"],
+            }
+        )
+
+    return {
+        "automation_enabled": True,
+        "triggered": created_count > 0 or existing_count > 0,
+        "dry_run": env_dry_run_forced,
+        "slot": slot,
+        "created_count": created_count,
+        "existing_count": existing_count,
+        "skipped_count": len(skipped_out),
+        "jobs": jobs_out,
+        "skipped": skipped_out,
+    }

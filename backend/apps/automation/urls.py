@@ -53,7 +53,12 @@ from apps.videos.models import VideoProject, VoiceConfiguration
 from apps.workspaces.models import BrandKit, Workspace
 from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, WorkspaceScopedQuerySetMixin
 from .models import AutomationExecution, AutomationJob, AutomationWorkflow
-from .services import claim_next_job, validate_workflow_dag
+from .services import (
+    claim_next_job,
+    enqueue_daily_pipeline_for_workspace,
+    trigger_scheduled_daily_pipelines,
+    validate_workflow_dag,
+)
 
 
 def _parse_uuid(value: object) -> uuid.UUID | None:
@@ -192,33 +197,84 @@ class DailyPipelineTriggerView(APIView):
         ws = Workspace.objects.filter(id=ws_id, members__user=request.user).first() if ws_id else None
         if not ws:
             return Response({"detail": "Workspace not found."}, status=status.HTTP_404_NOT_FOUND)
-        dry_run = bool(request.data.get("dry_run", True))
-        if ws.automation_paused and not dry_run:
+        raw_dry_run = request.data.get("dry_run", True)
+        requested_dry_run = raw_dry_run if isinstance(raw_dry_run, bool) else None
+        if ws.automation_paused and requested_dry_run is False:
             return Response({"detail": "Automation is paused. Resume or use dry_run=true."}, status=status.HTTP_409_CONFLICT)
-        language = str(request.data.get("language") or (ws.preferred_languages or ["en"])[0] or "en").lower()
-        now = timezone.now()
-        run_tag = now.strftime("%Y%m%d%H%M")
-        idem_key = f"daily_cycle:{ws.id}:{run_tag}:{'dry' if dry_run else 'live'}"
-        job, created = AutomationJob.objects.get_or_create(
-            idempotency_key=idem_key,
-            defaults={
-                "workspace": ws,
-                "job_type": AutomationJob.JobType.COLLECT_NEWS,
-                "payload": {
-                    "chain_pipeline": True,
-                    "dry_run": dry_run,
-                    "language": language,
-                    "schedule": not dry_run,
-                },
-                "status": AutomationJob.Status.QUEUED,
-                "priority": 3,
-                "run_after": now,
-            },
+        language = request.data.get("language")
+        job, created, effective_dry_run = enqueue_daily_pipeline_for_workspace(
+            ws,
+            requested_dry_run=requested_dry_run,
+            language=language,
+            trigger_source="manual",
         )
         return Response(
-            {"job_id": str(job.id), "created": created, "dry_run": dry_run, "status": job.status},
+            {"job_id": str(job.id), "created": created, "dry_run": effective_dry_run, "status": job.status},
             status=status.HTTP_202_ACCEPTED if created else status.HTTP_200_OK,
         )
+
+
+class WorkerDailyPipelineTriggerView(APIView):
+    """Internal worker endpoint to idempotently trigger scheduled 6 AM / 6 PM IST daily news pipelines."""
+
+    permission_classes = [IsInternalWorker]
+    authentication_classes = []
+
+    def post(self, request):
+        raw_dry_run = request.data.get("dry_run", True)
+        requested_dry_run = raw_dry_run if isinstance(raw_dry_run, bool) else None
+        trigger_source = str(request.data.get("trigger_source") or "schedule").strip().lower()
+        if trigger_source not in {"schedule", "workflow_dispatch"}:
+            return Response(
+                {"detail": "trigger_source must be 'schedule' or 'workflow_dispatch'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        raw_ws_ids = request.data.get("workspace_ids")
+        workspace_ids: list[str] | None = None
+        if raw_ws_ids is not None:
+            if not isinstance(raw_ws_ids, list):
+                return Response(
+                    {"detail": "workspace_ids must be a list of workspace UUID strings."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            workspace_ids = [str(w).strip() for w in raw_ws_ids if str(w).strip()]
+
+        scheduled_for_dt = None
+        raw_scheduled_for = request.data.get("scheduled_for")
+        if raw_scheduled_for not in (None, ""):
+            from django.utils.dateparse import parse_datetime
+            from datetime import timezone as dt_timezone
+
+            parsed_dt = parse_datetime(str(raw_scheduled_for).strip())
+            if parsed_dt is None:
+                return Response(
+                    {"detail": "Invalid scheduled_for ISO timestamp."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if not timezone.is_aware(parsed_dt):
+                parsed_dt = timezone.make_aware(parsed_dt, dt_timezone.utc)
+            if parsed_dt > timezone.now() + timedelta(minutes=15):
+                return Response(
+                    {"detail": "scheduled_for cannot be more than 15 minutes in the future."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            scheduled_for_dt = parsed_dt
+
+        language = str(request.data.get("language") or "").strip().lower() or None
+        try:
+            summary = trigger_scheduled_daily_pipelines(
+                requested_dry_run=requested_dry_run,
+                trigger_source=trigger_source,
+                workspace_ids=workspace_ids,
+                language=language,
+                scheduled_for=scheduled_for_dt,
+            )
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        http_status = status.HTTP_202_ACCEPTED if summary["created_count"] > 0 else status.HTTP_200_OK
+        return Response(summary, status=http_status)
 
 
 class WorkerClaimJobView(APIView):
@@ -985,7 +1041,16 @@ class WorkerExecuteJobView(APIView):
             articles = NewsArticle.objects.filter(workspace=job.workspace, is_duplicate=False)[:60]
             for art in articles:
                 verify_article(art)
-            selected = rank_daily_headlines(job.workspace, limit=job.workspace.daily_news_limit)
+            raw_limit = (job.payload or {}).get("limit") or job.workspace.daily_news_limit or settings.DAILY_NEWS_LIMIT
+            rank_limit = max(
+                1,
+                min(
+                    int(raw_limit),
+                    int(getattr(settings, "DAILY_NEWS_LIMIT", 10) or 10),
+                    int(getattr(settings, "MAX_IMAGES_DAILY", 15) or 15),
+                ),
+            )
+            selected = rank_daily_headlines(job.workspace, limit=rank_limit)
             today = timezone.now().date()
             DailyNewsSelection.objects.filter(workspace=job.workspace, selection_date=today).delete()
             for idx, art in enumerate(selected, start=1):
@@ -1190,6 +1255,7 @@ urlpatterns = [
     path("pause/", AutomationPauseView.as_view(), name="automation-pause"),
     path("resume/", AutomationResumeView.as_view(), name="automation-resume"),
     path("daily-cycle/", DailyPipelineTriggerView.as_view(), name="automation-daily-cycle"),
+    path("internal/daily-cycle/", WorkerDailyPipelineTriggerView.as_view(), name="worker-daily-cycle"),
     path("internal/claim/", WorkerClaimJobView.as_view(), name="worker-claim"),
     path("internal/publish-queue/", WorkerInspectPublishQueueView.as_view(), name="worker-publish-queue"),
     path("internal/jobs/<uuid:job_id>/context/", WorkerJobContextView.as_view(), name="worker-context"),

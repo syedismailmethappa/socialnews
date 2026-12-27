@@ -1,4 +1,4 @@
-﻿name: Daily News Collection & Graphic Rendering
+name: Daily News Collection & Graphic Rendering
 
 on:
   schedule:
@@ -38,6 +38,9 @@ jobs:
           WORKER_SERVICE_TOKEN: ${{ secrets.WORKER_SERVICE_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
+          TRIGGER_DAILY_PIPELINE: "true"
+          TRIGGER_SOURCE: ${{ github.event_name == 'schedule' && 'schedule' || 'workflow_dispatch' }}
+          AUTOMATION_WORKSPACE_IDS: ${{ secrets.AUTOMATION_WORKSPACE_IDS }}
           DRY_RUN: ${{ (secrets.ALLOW_LIVE_PUBLISHING == 'true' && ((github.event_name == 'schedule' && secrets.ENABLE_SCHEDULED_LIVE_PUBLISHING == 'true') || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false))) && 'false' || 'true' }}
         run: python workers/news_worker.py
       - name: Run branded image & carousel rendering worker

@@ -240,6 +240,7 @@ GOOGLE_TTS_CREDENTIALS_JSON = os.getenv("GOOGLE_TTS_CREDENTIALS_JSON", "")
 
 WORKER_SERVICE_TOKEN = os.getenv("WORKER_SERVICE_TOKEN", "")
 AUTOMATION_ENABLED = env_bool("AUTOMATION_ENABLED", False)
+AUTOMATION_WORKSPACE_IDS = env_list("AUTOMATION_WORKSPACE_IDS", "")
 
 # Instagram publishing safety gates (Dry Run defaults ON; live publish requires explicit opt-in)
 DRY_RUN = env_bool("DRY_RUN", True)
