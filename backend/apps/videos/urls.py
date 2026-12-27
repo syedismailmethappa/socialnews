@@ -766,13 +766,26 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
             raw_target = 30
         target_seconds = max(10, min(raw_target, settings.MAX_VIDEO_DURATION_SECONDS))
 
-        today_count = VideoProject.objects.filter(
-            workspace=workspace,
-            created_at__date=timezone.now().date(),
-        ).count()
+        from apps.publishing.daily_reels import count_video_projects_today_ist, get_overnight_render_reserve
+
+        check_now = timezone.now()
+        today_count = count_video_projects_today_ist(workspace, now=check_now)
+        overnight_reserve = get_overnight_render_reserve(workspace, now=check_now)["videos"]
+        effective_manual_cap = max(0, settings.MAX_VIDEOS_DAILY - overnight_reserve)
         if today_count >= settings.MAX_VIDEOS_DAILY:
             return Response(
                 {"detail": f"Daily free-tier video limit reached ({settings.MAX_VIDEOS_DAILY}/day)."},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+        if overnight_reserve > 0 and today_count >= effective_manual_cap:
+            return Response(
+                {
+                    "detail": (
+                        f"Daily video render capacity is reserved for overnight 24/7 rolling cycle preparation "
+                        f"({today_count}/{settings.MAX_VIDEOS_DAILY} used; {overnight_reserve} reserved). "
+                        "Retry after 00:00 IST quota reset."
+                    ),
+                },
                 status=status.HTTP_429_TOO_MANY_REQUESTS,
             )
 

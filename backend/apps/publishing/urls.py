@@ -23,7 +23,7 @@ from apps.instagram.models import InstagramAccount
 from apps.news.rights import get_article_effective_rights_status, get_article_rights_label
 from apps.workspaces.models import Workspace, WorkspaceMember
 from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, WorkspaceScopedQuerySetMixin
-from .daily_reels import get_daily_reel_dashboard, prepare_daily_batch_reels
+from .daily_reels import get_daily_reel_dashboard, prepare_daily_batch_reels, sync_slot_after_cancel
 from .models import ContentDraft, DailyReelSlot, PublishedPost, ScheduledPost
 from .scheduler import ensure_publish_job_for_scheduled_post
 
@@ -525,6 +525,7 @@ class ScheduledPostViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         if instance.reconciliation_required:
             raise ConflictAPIError("Reconcile this post before removing it to avoid losing track of an uncertain publish.")
         draft = instance.draft
+        sync_slot_after_cancel(instance, reason="Scheduled post was deleted.")
         super().perform_destroy(instance)
         _restore_draft_status_after_cancel(draft)
 
@@ -557,6 +558,7 @@ class ScheduledPostViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
             if str((job.payload or {}).get("scheduled_post_id") or "") == str(scheduled.id):
                 job.status = AutomationJob.Status.CANCELLED
                 job.save(update_fields=["status", "updated_at"])
+        sync_slot_after_cancel(scheduled, reason="Scheduled post was cancelled.")
         _restore_draft_status_after_cancel(scheduled.draft)
         return Response(ScheduledPostSerializer(scheduled).data)
 

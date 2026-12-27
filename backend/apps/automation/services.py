@@ -92,9 +92,11 @@ def claim_next_job(
                     sched = ScheduledPost.objects.filter(id=sched_id, workspace_id=job.workspace_id).first()
                     if sched:
                         if sched.status == ContentDraft.Status.CANCELLED:
+                            from apps.publishing.daily_reels import sync_slot_after_cancel
                             job.status = AutomationJob.Status.CANCELLED
                             job.last_error = "Scheduled post was cancelled."
                             job.save(update_fields=["status", "last_error", "updated_at"])
+                            sync_slot_after_cancel(sched, reason="Scheduled post was cancelled.")
                             continue
                         if sched.status == ContentDraft.Status.PUBLISHED or PublishedPost.objects.filter(draft_id=sched.draft_id).exists():
                             job.status = AutomationJob.Status.COMPLETED

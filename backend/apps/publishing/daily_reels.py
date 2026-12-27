@@ -31,7 +31,7 @@ from typing import Any
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
-from django.db.models import Avg
+from django.db.models import Avg, Q
 from django.utils import timezone
 
 from apps.automation.models import AutomationJob
@@ -506,7 +506,14 @@ def select_batch_articles(
     return selected
 
 
+def get_next_ist_reset_utc(now: datetime | None = None) -> datetime:
+    """Return the UTC timestamp for the next 00:00 IST quota reset."""
+    today_ist = get_ist_date(now)
+    return ist_day_bounds_utc(today_ist + timedelta(days=1))[0]
+
+
 def count_video_projects_today_ist(workspace: Workspace, now: datetime | None = None) -> int:
+    """Count non-cancelled VideoProject rows created during the current IST calendar day."""
     start_utc, end_utc = ist_day_bounds_utc(get_ist_date(now))
     return VideoProject.objects.filter(
         workspace=workspace,
@@ -516,6 +523,7 @@ def count_video_projects_today_ist(workspace: Workspace, now: datetime | None = 
 
 
 def count_image_assets_today_ist(workspace: Workspace, now: datetime | None = None) -> int:
+    """Count Image MediaAsset rows created during the current IST calendar day."""
     start_utc, end_utc = ist_day_bounds_utc(get_ist_date(now))
     return MediaAsset.objects.filter(
         workspace=workspace,
@@ -523,6 +531,249 @@ def count_image_assets_today_ist(workspace: Workspace, now: datetime | None = No
         created_at__gte=start_utc,
         created_at__lt=end_utc,
     ).count()
+
+
+def count_queued_image_renders_today_ist(workspace: Workspace, now: datetime | None = None) -> int:
+    """
+    Count queued/leased RENDER_IMAGE jobs scheduled to run on the current IST calendar day
+    whose linked DailyReelSlot does not yet have a rendered IMAGE MediaAsset.
+    Prevents over-booking MAX_IMAGES_DAILY before workers finish creating MediaAsset rows.
+    """
+    start_utc, end_utc = ist_day_bounds_utc(get_ist_date(now))
+    active_jobs = list(
+        AutomationJob.objects.filter(
+            workspace=workspace,
+            job_type=AutomationJob.JobType.RENDER_IMAGE,
+            status__in=[AutomationJob.Status.QUEUED, AutomationJob.Status.LEASED],
+        )
+        .filter(
+            Q(run_after__gte=start_utc, run_after__lt=end_utc)
+            | Q(run_after__isnull=True, created_at__gte=start_utc, created_at__lt=end_utc)
+        )
+        .only("id", "payload")
+    )
+    if not active_jobs:
+        return 0
+    slot_ids: list[str] = []
+    unlinked_count = 0
+    for job in active_jobs:
+        sid = str((job.payload or {}).get("daily_reel_slot_id") or "").strip()
+        if sid:
+            slot_ids.append(sid)
+        else:
+            try:
+                unlinked_count += max(1, int((job.payload or {}).get("limit") or 1))
+            except (TypeError, ValueError):
+                unlinked_count += 1
+    if not slot_ids:
+        return unlinked_count
+    slots_with_image = set(
+        str(sid)
+        for sid in DailyReelSlot.objects.filter(
+            workspace=workspace,
+            id__in=slot_ids,
+            draft__media_assets__asset_type=MediaAsset.AssetType.IMAGE,
+        ).values_list("id", flat=True)
+    )
+    pending_slot_jobs = sum(1 for sid in set(slot_ids) if sid not in slots_with_image)
+    return unlinked_count + pending_slot_jobs
+
+
+def count_video_renders_for_slot_date_ist(workspace: Workspace, slot_date_ist: date) -> int:
+    """
+    Count video renders attributed to a publishing day (`slot_date_ist`) in IST:
+    - Non-cancelled VideoProjects linked to a DailyReelSlot on `slot_date_ist`
+      (even if pre-rendered the previous night at 23:25 IST).
+    - Non-cancelled VideoProjects NOT linked to any DailyReelSlot whose `created_at`
+      falls on `slot_date_ist` IST (unless explicitly tagged for another `slot_date_ist`).
+    - Non-skipped REEL DailyReelSlots on `slot_date_ist` that already have an article
+      assigned but no VideoProject attached yet.
+    """
+    start_utc, end_utc = ist_day_bounds_utc(slot_date_ist)
+    target_date_str = slot_date_ist.isoformat()
+    all_slot_video_ids = set(
+        DailyReelSlot.objects.filter(
+            workspace=workspace,
+            video_project__isnull=False,
+        ).values_list("video_project_id", flat=True)
+    )
+    target_slot_video_ids = set(
+        DailyReelSlot.objects.filter(
+            workspace=workspace,
+            slot_date_ist=slot_date_ist,
+            video_project__isnull=False,
+        ).values_list("video_project_id", flat=True)
+    )
+    linked_count = (
+        VideoProject.objects.filter(workspace=workspace, id__in=target_slot_video_ids)
+        .exclude(status=VideoProject.Status.CANCELLED)
+        .count()
+        if target_slot_video_ids
+        else 0
+    )
+    unlinked_qs = VideoProject.objects.filter(
+        workspace=workspace,
+        created_at__gte=start_utc,
+        created_at__lt=end_utc,
+    ).exclude(status=VideoProject.Status.CANCELLED)
+    if all_slot_video_ids:
+        unlinked_qs = unlinked_qs.exclude(id__in=all_slot_video_ids)
+    unlinked_count = 0
+    for proj in unlinked_qs.only("id", "design_settings"):
+        tagged_date = str((proj.design_settings or {}).get("slot_date_ist") or "").strip()
+        if tagged_date and tagged_date != target_date_str:
+            continue
+        unlinked_count += 1
+    reserved_without_project = (
+        DailyReelSlot.objects.filter(
+            workspace=workspace,
+            slot_date_ist=slot_date_ist,
+            post_type=ContentDraft.PostType.REEL,
+            article__isnull=False,
+            video_project__isnull=True,
+        )
+        .exclude(status=DailyReelSlot.Status.SKIPPED)
+        .count()
+    )
+    return linked_count + unlinked_count + reserved_without_project
+
+
+def count_image_renders_for_slot_date_ist(workspace: Workspace, slot_date_ist: date) -> int:
+    """
+    Count image renders attributed to a publishing day (`slot_date_ist`) in IST:
+    - Image MediaAssets linked via Drafts to a DailyReelSlot on `slot_date_ist`
+      (even if pre-rendered the previous night at 23:25 IST).
+    - Image MediaAssets NOT linked to any DailyReelSlot whose `created_at` falls on `slot_date_ist` IST.
+    - Non-skipped IMAGE DailyReelSlots on `slot_date_ist` already assigned an article
+      that do not yet have a rendered IMAGE MediaAsset attached to their draft.
+    """
+    start_utc, end_utc = ist_day_bounds_utc(slot_date_ist)
+    all_slot_img_ids = set(
+        MediaAsset.objects.filter(
+            workspace=workspace,
+            asset_type=MediaAsset.AssetType.IMAGE,
+            drafts__daily_reel_slots__isnull=False,
+        ).values_list("id", flat=True)
+    )
+    target_slot_img_ids = set(
+        MediaAsset.objects.filter(
+            workspace=workspace,
+            asset_type=MediaAsset.AssetType.IMAGE,
+            drafts__daily_reel_slots__slot_date_ist=slot_date_ist,
+        ).values_list("id", flat=True)
+    )
+    unlinked_qs = MediaAsset.objects.filter(
+        workspace=workspace,
+        asset_type=MediaAsset.AssetType.IMAGE,
+        created_at__gte=start_utc,
+        created_at__lt=end_utc,
+    )
+    if all_slot_img_ids:
+        unlinked_qs = unlinked_qs.exclude(id__in=all_slot_img_ids)
+    unlinked_count = unlinked_qs.count()
+
+    assigned_image_slots = list(
+        DailyReelSlot.objects.filter(
+            workspace=workspace,
+            slot_date_ist=slot_date_ist,
+            post_type=ContentDraft.PostType.IMAGE,
+            article__isnull=False,
+        )
+        .exclude(status=DailyReelSlot.Status.SKIPPED)
+        .only("id", "draft_id")
+    )
+    draft_ids_with_img = set(
+        DailyReelSlot.objects.filter(
+            workspace=workspace,
+            slot_date_ist=slot_date_ist,
+            post_type=ContentDraft.PostType.IMAGE,
+            draft__media_assets__asset_type=MediaAsset.AssetType.IMAGE,
+        ).values_list("id", flat=True)
+    )
+    pending_assigned = sum(1 for s in assigned_image_slots if s.id not in draft_ids_with_img)
+    return len(target_slot_img_ids) + unlinked_count + pending_assigned
+
+
+def get_overnight_render_reserve(
+    workspace: Workspace,
+    *,
+    now: datetime | None = None,
+    target_date_ist: date | None = None,
+) -> dict[str, int]:
+    """
+    Reserve calendar-day render capacity for tomorrow's first rolling cycle (00:00, 00:05, 00:10 IST)
+    so daytime/manual renders cannot starve overnight pre-rendering on a rolling 24/7 workspace.
+    Returns zeros when preparing tomorrow's cycle itself or in fixed_batches mode.
+    """
+    check_now = now or timezone.now()
+    if not timezone.is_aware(check_now):
+        check_now = timezone.make_aware(check_now, dt_timezone.utc)
+    today_ist = get_ist_date(check_now)
+    mode = getattr(workspace, "schedule_mode", Workspace.ScheduleMode.ROLLING_24_7)
+    is_rolling = (
+        bool(getattr(workspace, "auto_24_7_enabled", False))
+        and mode != Workspace.ScheduleMode.FIXED_BATCHES
+    )
+    if not is_rolling:
+        return {"videos": 0, "images": 0}
+    if target_date_ist is not None and target_date_ist > today_ist:
+        return {"videos": 0, "images": 0}
+
+    tomorrow_ist = today_ist + timedelta(days=1)
+    tomorrow_c1 = list(
+        DailyReelSlot.objects.filter(
+            workspace=workspace,
+            slot_date_ist=tomorrow_ist,
+            cycle_index=1,
+        ).only("post_type", "status", "article_id", "video_project_id")
+    )
+    if not tomorrow_c1:
+        return {"videos": 1, "images": 2}
+    videos_needed = sum(
+        1
+        for s in tomorrow_c1
+        if s.post_type == ContentDraft.PostType.REEL
+        and s.status == DailyReelSlot.Status.PENDING
+        and s.article_id is None
+        and s.video_project_id is None
+    )
+    images_needed = sum(
+        1
+        for s in tomorrow_c1
+        if s.post_type == ContentDraft.PostType.IMAGE
+        and s.status == DailyReelSlot.Status.PENDING
+        and s.article_id is None
+    )
+    return {"videos": min(1, videos_needed), "images": min(2, images_needed)}
+
+
+def sync_slot_after_cancel(
+    scheduled: ScheduledPost | None,
+    *,
+    reason: str = "Scheduled post was cancelled.",
+) -> int:
+    """
+    Synchronize DailyReelSlot rows linked to a cancelled/deleted ScheduledPost so the
+    dashboard never shows a cancelled post as ready, container_ready, or remaining.
+    Never modifies slots that are already published.
+    """
+    if scheduled is None:
+        return 0
+    if scheduled.draft_id and PublishedPost.objects.filter(draft_id=scheduled.draft_id).exists():
+        return 0
+    clean_reason = (reason or "Scheduled post was cancelled.")[:500]
+    updated = 0
+    qs = DailyReelSlot.objects.filter(scheduled_post_id=scheduled.id).exclude(
+        status=DailyReelSlot.Status.PUBLISHED
+    )
+    for slot in qs:
+        if slot.status == DailyReelSlot.Status.SKIPPED and slot.skip_or_error_reason:
+            continue
+        slot.status = DailyReelSlot.Status.SKIPPED
+        slot.skip_or_error_reason = clean_reason
+        slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
+        updated += 1
+    return updated
 
 
 def _pick_tamil_voice(workspace: Workspace) -> VoiceConfiguration | None:
@@ -624,6 +875,7 @@ def _create_single_article_tamil_reel_project(
     design_settings: dict[str, Any] = {
         "text_only_approved": text_only_approved,
         "daily_reel_slot_id": str(slot.id),
+        "slot_date_ist": slot.slot_date_ist.isoformat(),
         "slot_time_ist": slot.slot_time_ist,
         "slot_batch": slot.batch,
         "cycle_index": slot.cycle_index,
@@ -746,16 +998,40 @@ def prepare_cycle_content(
             "reels_prepared": 0,
             "images_prepared": 0,
             "skipped_count": 0,
+            "deferred_count": 0,
+            "deferred": False,
+            "retry_after_utc": None,
             "slots": [],
             "reason": "No unassigned pending slots for this cycle.",
         }
 
+    today_ist = get_ist_date(check_now)
+    next_reset_utc = get_next_ist_reset_utc(check_now)
     max_videos_daily = max(1, int(getattr(settings, "MAX_VIDEOS_DAILY", 12) or 12))
     max_images_daily = max(1, int(getattr(settings, "MAX_IMAGES_DAILY", 24) or 24))
-    videos_used = count_video_projects_today_ist(workspace, now=check_now)
-    images_used = count_image_assets_today_ist(workspace, now=check_now)
-    video_quota = max(0, max_videos_daily - videos_used)
-    image_quota = max(0, max_images_daily - images_used)
+
+    # Publishing-day usage attributed strictly to `target_date` (IST slot publishing date).
+    videos_used_target = count_video_renders_for_slot_date_ist(workspace, target_date)
+    images_used_target = count_image_renders_for_slot_date_ist(workspace, target_date)
+    target_video_quota = max(0, max_videos_daily - videos_used_target)
+    target_image_quota = max(0, max_images_daily - images_used_target)
+
+    # Calendar-day actual service usage on `today_ist` (protects real daily render limits).
+    calendar_videos_today = count_video_projects_today_ist(workspace, now=check_now)
+    calendar_images_today = (
+        count_image_assets_today_ist(workspace, now=check_now)
+        + count_queued_image_renders_today_ist(workspace, now=check_now)
+    )
+    calendar_video_quota = max(0, max_videos_daily - calendar_videos_today)
+    calendar_image_quota = max(0, max_images_daily - calendar_images_today)
+    overnight_reserve = get_overnight_render_reserve(
+        workspace,
+        now=check_now,
+        target_date_ist=target_date,
+    )
+
+    video_quota = min(target_video_quota, calendar_video_quota)
+    image_quota = min(target_image_quota, calendar_image_quota)
 
     # Select distinct verified stories — 1 per slot (default 3 distinct stories per cycle)
     articles = select_batch_articles(
@@ -769,19 +1045,71 @@ def prepare_cycle_content(
     prepared_reels = 0
     prepared_images = 0
     skipped_count = 0
+    deferred_count = 0
     updated_slots: list[dict[str, Any]] = []
 
     for idx, slot in enumerate(cycle_slots):
+        slot_is_upcoming = target_date > today_ist or slot.scheduled_for >= check_now - timedelta(minutes=15)
         if slot.post_type == ContentDraft.PostType.REEL and video_quota <= 0:
+            if target_video_quota > 0 and calendar_video_quota <= 0 and slot_is_upcoming:
+                # Real calendar-day resource limit hit before midnight IST: defer and retry after reset.
+                slot.status = DailyReelSlot.Status.PENDING
+                slot.skip_or_error_reason = (
+                    f"Deferred until IST quota reset (00:00 IST): Daily video render limit reached "
+                    f"(MAX_VIDEOS_DAILY={max_videos_daily}) on {today_ist.isoformat()}; "
+                    f"will retry for publishing date {target_date.isoformat()}."
+                )
+                slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
+                deferred_count += 1
+                updated_slots.append(
+                    {
+                        "slot_id": str(slot.id),
+                        "post_type": slot.post_type,
+                        "slot_time_ist": slot.slot_time_ist,
+                        "status": slot.status,
+                        "deferred": True,
+                        "retry_after_utc": to_utc_iso(next_reset_utc),
+                        "reason": slot.skip_or_error_reason,
+                    }
+                )
+                continue
             slot.status = DailyReelSlot.Status.SKIPPED
-            slot.skip_or_error_reason = f"Daily video render limit reached (MAX_VIDEOS_DAILY={max_videos_daily})."
+            slot.skip_or_error_reason = (
+                f"Daily video render limit reached (MAX_VIDEOS_DAILY={max_videos_daily}) "
+                f"for publishing date {target_date.isoformat()}."
+            )
             slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
             skipped_count += 1
             updated_slots.append({"slot_id": str(slot.id), "post_type": slot.post_type, "slot_time_ist": slot.slot_time_ist, "status": slot.status, "reason": slot.skip_or_error_reason})
             continue
         if slot.post_type == ContentDraft.PostType.IMAGE and image_quota <= 0:
+            if target_image_quota > 0 and calendar_image_quota <= 0 and slot_is_upcoming:
+                # Real calendar-day resource limit hit before midnight IST: defer and retry after reset.
+                slot.status = DailyReelSlot.Status.PENDING
+                slot.skip_or_error_reason = (
+                    f"Deferred until IST quota reset (00:00 IST): Daily image render limit reached "
+                    f"(MAX_IMAGES_DAILY={max_images_daily}) on {today_ist.isoformat()}; "
+                    f"will retry for publishing date {target_date.isoformat()}."
+                )
+                slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
+                deferred_count += 1
+                updated_slots.append(
+                    {
+                        "slot_id": str(slot.id),
+                        "post_type": slot.post_type,
+                        "slot_time_ist": slot.slot_time_ist,
+                        "status": slot.status,
+                        "deferred": True,
+                        "retry_after_utc": to_utc_iso(next_reset_utc),
+                        "reason": slot.skip_or_error_reason,
+                    }
+                )
+                continue
             slot.status = DailyReelSlot.Status.SKIPPED
-            slot.skip_or_error_reason = f"Daily image render limit reached (MAX_IMAGES_DAILY={max_images_daily})."
+            slot.skip_or_error_reason = (
+                f"Daily image render limit reached (MAX_IMAGES_DAILY={max_images_daily}) "
+                f"for publishing date {target_date.isoformat()}."
+            )
             slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
             skipped_count += 1
             updated_slots.append({"slot_id": str(slot.id), "post_type": slot.post_type, "slot_time_ist": slot.slot_time_ist, "status": slot.status, "reason": slot.skip_or_error_reason})
@@ -821,6 +1149,8 @@ def prepare_cycle_content(
                             "dry_run": effective_dry_run,
                             "schedule": not effective_dry_run,
                             "daily_reel_slot_id": str(locked_slot.id),
+                            "slot_date_ist": target_date.isoformat(),
+                            "target_publish_date_ist": target_date.isoformat(),
                             "slot_scheduled_for": to_utc_iso(locked_slot.scheduled_for),
                         },
                         "status": AutomationJob.Status.QUEUED,
@@ -829,6 +1159,8 @@ def prepare_cycle_content(
                     },
                 )
                 video_quota -= 1
+                target_video_quota = max(0, target_video_quota - 1)
+                calendar_video_quota = max(0, calendar_video_quota - 1)
                 prepared_reels += 1
                 updated_slots.append(
                     {
@@ -861,6 +1193,8 @@ def prepare_cycle_content(
                             "dry_run": effective_dry_run,
                             "schedule": not effective_dry_run,
                             "daily_reel_slot_id": str(locked_slot.id),
+                            "slot_date_ist": target_date.isoformat(),
+                            "target_publish_date_ist": target_date.isoformat(),
                             "slot_scheduled_for": to_utc_iso(locked_slot.scheduled_for),
                             "cycle_index": locked_slot.cycle_index,
                             "date_label": target_date.strftime("%d %b %Y"),
@@ -871,6 +1205,8 @@ def prepare_cycle_content(
                     },
                 )
                 image_quota -= 1
+                target_image_quota = max(0, target_image_quota - 1)
+                calendar_image_quota = max(0, calendar_image_quota - 1)
                 prepared_images += 1
                 updated_slots.append(
                     {
@@ -892,10 +1228,19 @@ def prepare_cycle_content(
         "reels_prepared": prepared_reels,
         "images_prepared": prepared_images,
         "skipped_count": skipped_count,
+        "deferred_count": deferred_count,
+        "deferred": deferred_count > 0,
+        "retry_after_utc": to_utc_iso(next_reset_utc) if deferred_count > 0 else None,
         "max_videos_daily": max_videos_daily,
         "max_images_daily": max_images_daily,
-        "videos_created_today": videos_used + prepared_reels,
-        "images_created_today": images_used + prepared_images,
+        "videos_created_today": videos_used_target + prepared_reels,
+        "images_created_today": images_used_target + prepared_images,
+        "videos_used_for_target_date": videos_used_target + prepared_reels,
+        "images_used_for_target_date": images_used_target + prepared_images,
+        "calendar_videos_created_today": calendar_videos_today + prepared_reels,
+        "calendar_images_created_today": calendar_images_today + prepared_images,
+        "overnight_video_reserve": overnight_reserve["videos"],
+        "overnight_image_reserve": overnight_reserve["images"],
         "slots": updated_slots,
     }
 
@@ -1537,8 +1882,18 @@ def get_daily_reel_dashboard(
     max_videos_daily = int(getattr(settings, "MAX_VIDEOS_DAILY", 12) or 12)
     max_images_daily = int(getattr(settings, "MAX_IMAGES_DAILY", 24) or 24)
     max_articles_daily = int(getattr(settings, "MAX_ARTICLES_DAILY", 120) or 120)
-    videos_created_today = count_video_projects_today_ist(workspace, now=check_now)
-    images_created_today = count_image_assets_today_ist(workspace, now=check_now)
+    videos_created_today = count_video_renders_for_slot_date_ist(workspace, target_date)
+    images_created_today = count_image_renders_for_slot_date_ist(workspace, target_date)
+    calendar_videos_created_today = count_video_projects_today_ist(workspace, now=check_now)
+    calendar_images_created_today = (
+        count_image_assets_today_ist(workspace, now=check_now)
+        + count_queued_image_renders_today_ist(workspace, now=check_now)
+    )
+    overnight_reserve = get_overnight_render_reserve(
+        workspace,
+        now=check_now,
+        target_date_ist=target_date,
+    )
 
     if include_live_ig_quota:
         ig_quota = _fetch_ig_quota_safe(workspace, posts_published_total)
@@ -1551,25 +1906,52 @@ def get_daily_reel_dashboard(
             "source": "local_estimate",
         }
 
-    rendering_count = sum(1 for s in slots if s.status in {DailyReelSlot.Status.PREPARING, DailyReelSlot.Status.RENDERING})
-    pending_count = sum(1 for s in slots if s.status == DailyReelSlot.Status.PENDING)
-    ready_count = sum(1 for s in slots if s.status in {DailyReelSlot.Status.READY, DailyReelSlot.Status.CONTAINER_READY})
-    container_ready_count = sum(1 for s in slots if s.status == DailyReelSlot.Status.CONTAINER_READY)
-    awaiting_review_count = sum(1 for s in slots if s.status == DailyReelSlot.Status.AWAITING_REVIEW)
-    published_slots_count = sum(1 for s in slots if s.status == DailyReelSlot.Status.PUBLISHED)
-    failed_count = sum(1 for s in slots if s.status == DailyReelSlot.Status.FAILED)
-    skipped_count = sum(1 for s in slots if s.status == DailyReelSlot.Status.SKIPPED)
+    def _effective_slot_status(s: DailyReelSlot) -> tuple[str, bool, bool, str]:
+        sched_cancelled = bool(
+            s.scheduled_post_id
+            and s.scheduled_post
+            and s.scheduled_post.status == ContentDraft.Status.CANCELLED
+        )
+        is_deferred = (
+            s.status == DailyReelSlot.Status.PENDING
+            and (s.skip_or_error_reason or "").lower().startswith("deferred")
+        )
+        if sched_cancelled and s.status not in {
+            DailyReelSlot.Status.PUBLISHED,
+            DailyReelSlot.Status.FAILED,
+            DailyReelSlot.Status.SKIPPED,
+        }:
+            return (
+                DailyReelSlot.Status.SKIPPED,
+                True,
+                False,
+                s.skip_or_error_reason or "Scheduled post was cancelled.",
+            )
+        return s.status, sched_cancelled, is_deferred, s.skip_or_error_reason
+
+    enriched_slots = [(s, *_effective_slot_status(s)) for s in slots]
+
+    rendering_count = sum(1 for _, eff, _, _, _ in enriched_slots if eff in {DailyReelSlot.Status.PREPARING, DailyReelSlot.Status.RENDERING})
+    pending_count = sum(1 for _, eff, _, _, _ in enriched_slots if eff == DailyReelSlot.Status.PENDING)
+    deferred_count = sum(1 for _, _, _, is_def, _ in enriched_slots if is_def)
+    ready_count = sum(1 for _, eff, _, _, _ in enriched_slots if eff in {DailyReelSlot.Status.READY, DailyReelSlot.Status.CONTAINER_READY})
+    container_ready_count = sum(1 for _, eff, _, _, _ in enriched_slots if eff == DailyReelSlot.Status.CONTAINER_READY)
+    awaiting_review_count = sum(1 for _, eff, _, _, _ in enriched_slots if eff == DailyReelSlot.Status.AWAITING_REVIEW)
+    published_slots_count = sum(1 for _, eff, _, _, _ in enriched_slots if eff == DailyReelSlot.Status.PUBLISHED)
+    failed_count = sum(1 for _, eff, _, _, _ in enriched_slots if eff == DailyReelSlot.Status.FAILED)
+    skipped_count = sum(1 for _, eff, _, _, _ in enriched_slots if eff == DailyReelSlot.Status.SKIPPED)
+    cancelled_count = sum(1 for _, _, is_canc, _, _ in enriched_slots if is_canc)
     blocked_count = awaiting_review_count + skipped_count
     remaining_slots = sum(
         1
-        for s in slots
-        if s.status not in {DailyReelSlot.Status.PUBLISHED, DailyReelSlot.Status.FAILED, DailyReelSlot.Status.SKIPPED}
+        for _, eff, _, _, _ in enriched_slots
+        if eff not in {DailyReelSlot.Status.PUBLISHED, DailyReelSlot.Status.FAILED, DailyReelSlot.Status.SKIPPED}
     )
 
     upcoming = [
         s
-        for s in slots
-        if s.status
+        for s, eff, _, _, _ in enriched_slots
+        if eff
         in {
             DailyReelSlot.Status.READY,
             DailyReelSlot.Status.CONTAINER_READY,
@@ -1608,7 +1990,10 @@ def get_daily_reel_dashboard(
             "slot_time_ist": s.slot_time_ist,
             "scheduled_for": to_utc_iso(s.scheduled_for),
             "scheduled_for_ist": format_ist(s.scheduled_for),
-            "status": s.status,
+            "status": eff_status,
+            "scheduled_post_status": s.scheduled_post.status if s.scheduled_post_id and s.scheduled_post else None,
+            "is_cancelled": is_cancelled,
+            "is_deferred": is_deferred,
             "article_id": str(s.article_id) if s.article_id else None,
             "article_title": s.article.title if s.article_id and s.article else "",
             "video_project_id": str(s.video_project_id) if s.video_project_id else None,
@@ -1622,9 +2007,9 @@ def get_daily_reel_dashboard(
             ),
             "actual_published_at": to_utc_iso(s.actual_published_at),
             "publish_delay_seconds": s.publish_delay_seconds,
-            "reason": s.skip_or_error_reason,
+            "reason": eff_reason,
         }
-        for s in slots
+        for s, eff_status, is_cancelled, is_deferred, eff_reason in enriched_slots
     ]
 
     return {
@@ -1653,10 +2038,12 @@ def get_daily_reel_dashboard(
         "images_published": images_published_total,
         "total_published": max(posts_published_total, published_slots_count),
         "pending_slots": pending_count,
+        "deferred_slots": deferred_count,
         "blocked_slots": blocked_count,
         "remaining_slots": remaining_slots,
         "failed_slots": failed_count,
         "skipped_slots": skipped_count,
+        "cancelled_slots": cancelled_count,
         "next_scheduled_at_utc": to_utc_iso(next_slot.scheduled_for) if next_slot else None,
         "next_scheduled_at_ist": format_ist(next_slot.scheduled_for) if next_slot else "",
         "next_slot_time_ist": next_slot.slot_time_ist if next_slot else "",
@@ -1679,6 +2066,10 @@ def get_daily_reel_dashboard(
             "max_videos_daily": max_videos_daily,
             "images_created_today": images_created_today,
             "max_images_daily": max_images_daily,
+            "calendar_videos_created_today": calendar_videos_created_today,
+            "calendar_images_created_today": calendar_images_created_today,
+            "overnight_video_reserve": overnight_reserve["videos"],
+            "overnight_image_reserve": overnight_reserve["images"],
             "articles_collected_today": news_collected,
             "max_articles_daily": max_articles_daily,
         },

@@ -3,6 +3,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { AlertCircle, ArrowRight, Eye, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAppStore } from '../stores/useAppStore';
+import { playNewsBroadcastIntro, unlockBroadcastAudio } from '../utils/broadcastAudio';
 
 export function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
   const [email, setEmail] = useState('');
@@ -28,6 +29,8 @@ export function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
+    // Unlock audio context synchronously inside the user submit gesture.
+    unlockBroadcastAudio();
 
     setFormError(null);
     setFieldErrors({});
@@ -74,6 +77,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
         return;
       }
 
+      playNewsBroadcastIntro();
       navigate(redirectTarget, { replace: true });
     } finally {
       setSubmitting(false);
@@ -89,8 +93,16 @@ export function AuthPage({ mode }: { mode: 'login' | 'signup' }) {
     <div className="min-h-screen flex items-center justify-center bg-[#F8FAFC] dark:bg-[#090D16] px-4 py-12">
       <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-8 space-y-6">
         <div>
-          <Link to="/" className="font-display font-bold text-lg text-slate-900 dark:text-white">
-            IsmaNews
+          <Link to="/" className="inline-flex items-center gap-2.5 group">
+            <img
+              src="/assets/aistudio/IsmaNEWS_global_broadcast_logo_c12937e7.png"
+              alt="IsmaNEWS"
+              referrerPolicy="no-referrer"
+              className="w-8 h-8 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-white/15 shrink-0"
+            />
+            <span className="font-display font-bold text-lg tracking-tight text-slate-900 dark:text-white group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors">
+              IsmaNews
+            </span>
           </Link>
           <h1 className="font-display text-2xl font-bold mt-4 text-slate-900 dark:text-white">
             {mode === 'login' ? 'Sign in to your newsroom' : 'Create your workspace'}
