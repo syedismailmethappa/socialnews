@@ -56,6 +56,7 @@ from .models import AutomationExecution, AutomationJob, AutomationWorkflow
 from .services import (
     claim_next_job,
     enqueue_daily_pipeline_for_workspace,
+    get_queue_readiness,
     trigger_scheduled_daily_pipelines,
     validate_workflow_dag,
 )
@@ -323,6 +324,27 @@ class WorkerClaimJobView(APIView):
                 **scheduled_meta,
             }
         })
+
+
+class WorkerQueueReadinessView(APIView):
+    """
+    Strictly read-only queue readiness check for external schedulers (e.g. Cloudflare Worker).
+    Never creates, claims, leases, mutates, or completes jobs. Never leaks secrets or tokens.
+    """
+
+    permission_classes = [IsInternalWorker]
+    authentication_classes = []
+
+    def get(self, request):
+        raw_ws_ids = str(request.query_params.get("workspace_ids") or "").strip()
+        workspace_ids: list[str] | None = None
+        if raw_ws_ids:
+            workspace_ids = [part.strip() for part in raw_ws_ids.split(",") if part.strip()]
+        try:
+            readiness = get_queue_readiness(workspace_ids=workspace_ids)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(readiness, status=status.HTTP_200_OK)
 
 
 class WorkerInspectPublishQueueView(APIView):
@@ -1257,6 +1279,7 @@ urlpatterns = [
     path("daily-cycle/", DailyPipelineTriggerView.as_view(), name="automation-daily-cycle"),
     path("internal/daily-cycle/", WorkerDailyPipelineTriggerView.as_view(), name="worker-daily-cycle"),
     path("internal/claim/", WorkerClaimJobView.as_view(), name="worker-claim"),
+    path("internal/queue-readiness/", WorkerQueueReadinessView.as_view(), name="worker-queue-readiness"),
     path("internal/publish-queue/", WorkerInspectPublishQueueView.as_view(), name="worker-publish-queue"),
     path("internal/jobs/<uuid:job_id>/context/", WorkerJobContextView.as_view(), name="worker-context"),
     path("internal/jobs/<uuid:job_id>/register-media/", WorkerRegisterMediaView.as_view(), name="worker-register-media"),

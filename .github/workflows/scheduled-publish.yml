@@ -1,4 +1,4 @@
-﻿name: Scheduled Instagram Publishing
+name: Scheduled Instagram Publishing
 
 on:
   schedule:
@@ -11,6 +11,14 @@ on:
         required: false
         type: boolean
         default: true
+      trigger_source:
+        description: "Dispatch origin: manual (user) or external_schedule (Cloudflare scheduler)"
+        required: false
+        type: choice
+        options:
+          - manual
+          - external_schedule
+        default: manual
 
 concurrency:
   group: newspilot-scheduled-publish
@@ -31,10 +39,10 @@ jobs:
         env:
           BACKEND_API_URL: ${{ secrets.BACKEND_API_URL }}
           WORKER_SERVICE_TOKEN: ${{ secrets.WORKER_SERVICE_TOKEN }}
-          PUBLISH_EVENT_SOURCE: ${{ github.event_name }}
+          PUBLISH_EVENT_SOURCE: ${{ (github.event_name == 'schedule' || inputs.trigger_source == 'external_schedule') && 'schedule' || 'manual' }}
           ENABLE_SCHEDULED_LIVE_PUBLISHING: ${{ secrets.ENABLE_SCHEDULED_LIVE_PUBLISHING || 'false' }}
           ALLOW_LIVE_PUBLISHING: ${{ secrets.ALLOW_LIVE_PUBLISHING || 'false' }}
-          DRY_RUN: ${{ ((github.event_name == 'schedule' && secrets.ENABLE_SCHEDULED_LIVE_PUBLISHING == 'true' && secrets.ALLOW_LIVE_PUBLISHING == 'true') || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && secrets.ALLOW_LIVE_PUBLISHING == 'true')) && 'false' || 'true' }}
+          DRY_RUN: ${{ (((github.event_name == 'schedule' && secrets.ENABLE_SCHEDULED_LIVE_PUBLISHING == 'true' && secrets.ALLOW_LIVE_PUBLISHING == 'true') || (github.event_name == 'workflow_dispatch' && inputs.trigger_source == 'external_schedule' && inputs.dry_run == false && secrets.ENABLE_SCHEDULED_LIVE_PUBLISHING == 'true' && secrets.ALLOW_LIVE_PUBLISHING == 'true') || (github.event_name == 'workflow_dispatch' && inputs.trigger_source != 'external_schedule' && inputs.dry_run == false && secrets.ALLOW_LIVE_PUBLISHING == 'true'))) && 'false' || 'true' }}
           MAX_PUBLISH_PER_RUN: "2"
         run: python workers/publishing_worker.py
 

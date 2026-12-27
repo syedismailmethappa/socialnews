@@ -1,0 +1,63 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ismanews-scheduler",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-26",
+  "observability": {
+    "enabled": true
+  },
+  // Independent scheduler Worker for IsmaNEWS. Does NOT modify the frontend "socialnews" Worker.
+  "triggers": {
+    "crons": [
+      // Check due publishing jobs every 5 minutes
+      "*/5 * * * *",
+      // Check pending video render jobs (and missed daily news/image work) every 15 minutes
+      "*/15 * * * *",
+      // Twice-daily news collection: 00:30 UTC (06:00 AM IST) and 12:30 UTC (06:00 PM IST)
+      "30 0,12 * * *"
+    ]
+  },
+  // Strongly consistent atomic reservation & cooldown lock (works on Cloudflare Free & Paid plans).
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SCHEDULER_LOCK",
+        "class_name": "SchedulerLock"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["SchedulerLock"]
+    }
+  ],
+  // Safe default variables (NO secrets here — set secrets via `wrangler secret put`):
+  //   wrangler secret put WORKER_SERVICE_TOKEN
+  //   wrangler secret put GITHUB_ACTIONS_TOKEN
+  "vars": {
+    // Default to safe test mode. Change to "live" only after staged dry-run verification.
+    "SCHEDULER_MODE": "test",
+    // In "test" mode, false = log decisions only (no GitHub workflow_dispatch).
+    // Set to "true" to test dispatching workflows with dry_run="true".
+    "DISPATCH_IN_TEST_MODE": "false",
+    // Dual-gate live publishing authorization (BOTH must be "true" AND backend must report scheduled_live_ready=true).
+    "ALLOW_LIVE_PUBLISHING": "false",
+    "ENABLE_SCHEDULED_LIVE_PUBLISHING": "false",
+    // Minimum cooldowns (seconds) preventing duplicate workflow dispatches for each queue.
+    "PUBLISH_COOLDOWN_SECONDS": "240",
+    "VIDEO_COOLDOWN_SECONDS": "840",
+    "NEWS_COOLDOWN_SECONDS": "1800",
+    "DISPATCH_LEASE_SECONDS": "120",
+    "FAILURE_BACKOFF_SECONDS": "120",
+    // Replace these non-secret deployment targets with your production values before deploying.
+    "BACKEND_API_URL": "https://REPLACE_WITH_BACKEND_DOMAIN",
+    "GITHUB_REPO_OWNER": "REPLACE_WITH_GITHUB_OWNER",
+    "GITHUB_REPO_NAME": "REPLACE_WITH_GITHUB_REPO",
+    "GITHUB_REF": "main",
+    // Existing GitHub Actions workflow filenames.
+    "WORKFLOW_PUBLISH": "scheduled-publish.yml",
+    "WORKFLOW_VIDEO": "video-render.yml",
+    "WORKFLOW_NEWS": "daily-news.yml"
+  }
+}

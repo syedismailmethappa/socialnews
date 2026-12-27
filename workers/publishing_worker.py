@@ -165,8 +165,8 @@ def run_worker(client: Any | None = None, environ: Mapping[str, str] | None = No
             stats=stats,
         )
 
-    # Gate 2: Scheduled runs explicitly require ENABLE_SCHEDULED_LIVE_PUBLISHING=true.
-    if event_source == "schedule" and not env_allow_scheduled_live:
+    # Gate 2: Scheduled runs (native or external Cloudflare trigger) explicitly require ENABLE_SCHEDULED_LIVE_PUBLISHING=true.
+    if event_source in {"schedule", "external_schedule"} and not env_allow_scheduled_live:
         return _inspect_queue_without_mutating(
             active_client,
             only_scheduled_id=only_scheduled_id,

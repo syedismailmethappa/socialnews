@@ -1,0 +1,19 @@
+{
+  "name": "ismanews-scheduler",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "External Cloudflare Cron scheduler for IsmaNEWS GitHub Actions workflows",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/scheduler.test.ts",
+    "deploy:dry-run": "wrangler deploy --dry-run",
+    "deploy": "wrangler deploy",
+    "tail": "wrangler tail ismanews-scheduler"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250401.0",
+    "typescript": "^5.8.2",
+    "wrangler": "^4.10.0"
+  }
+}

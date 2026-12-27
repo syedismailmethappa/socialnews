@@ -12,6 +12,14 @@ on:
         required: false
         type: boolean
         default: true
+      trigger_source:
+        description: "Dispatch origin: manual (user) or external_schedule (Cloudflare scheduler)"
+        required: false
+        type: choice
+        options:
+          - manual
+          - external_schedule
+        default: manual
 
 concurrency:
   group: newspilot-daily-news
@@ -39,9 +47,9 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
           TRIGGER_DAILY_PIPELINE: "true"
-          TRIGGER_SOURCE: ${{ github.event_name == 'schedule' && 'schedule' || 'workflow_dispatch' }}
+          TRIGGER_SOURCE: ${{ (github.event_name == 'schedule' || inputs.trigger_source == 'external_schedule') && 'schedule' || 'workflow_dispatch' }}
           AUTOMATION_WORKSPACE_IDS: ${{ secrets.AUTOMATION_WORKSPACE_IDS }}
-          DRY_RUN: ${{ (secrets.ALLOW_LIVE_PUBLISHING == 'true' && ((github.event_name == 'schedule' && secrets.ENABLE_SCHEDULED_LIVE_PUBLISHING == 'true') || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false))) && 'false' || 'true' }}
+          DRY_RUN: ${{ (secrets.ALLOW_LIVE_PUBLISHING == 'true' && ((github.event_name == 'schedule' && secrets.ENABLE_SCHEDULED_LIVE_PUBLISHING == 'true') || (github.event_name == 'workflow_dispatch' && inputs.trigger_source == 'external_schedule' && inputs.dry_run == false && secrets.ENABLE_SCHEDULED_LIVE_PUBLISHING == 'true') || (github.event_name == 'workflow_dispatch' && inputs.trigger_source != 'external_schedule' && inputs.dry_run == false))) && 'false' || 'true' }}
         run: python workers/news_worker.py
       - name: Run branded image & carousel rendering worker
         env:
@@ -50,7 +58,7 @@ jobs:
           CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
           CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
           CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
-          DRY_RUN: ${{ (secrets.ALLOW_LIVE_PUBLISHING == 'true' && ((github.event_name == 'schedule' && secrets.ENABLE_SCHEDULED_LIVE_PUBLISHING == 'true') || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false))) && 'false' || 'true' }}
+          DRY_RUN: ${{ (secrets.ALLOW_LIVE_PUBLISHING == 'true' && ((github.event_name == 'schedule' && secrets.ENABLE_SCHEDULED_LIVE_PUBLISHING == 'true') || (github.event_name == 'workflow_dispatch' && inputs.trigger_source == 'external_schedule' && inputs.dry_run == false && secrets.ENABLE_SCHEDULED_LIVE_PUBLISHING == 'true') || (github.event_name == 'workflow_dispatch' && inputs.trigger_source != 'external_schedule' && inputs.dry_run == false))) && 'false' || 'true' }}
         run: python workers/image_worker.py
       - name: Clean temporary render files
         if: always()

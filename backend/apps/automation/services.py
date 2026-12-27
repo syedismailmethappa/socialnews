@@ -10,10 +10,17 @@ import uuid
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
+from django.db.models import F, Q
 from django.utils import timezone
 from apps.automation.models import AutomationJob
 from apps.instagram.client import is_dry_run_enforced
-from apps.publishing.scheduler import IST_TZ, format_ist, is_scheduled_live_env_allowed, to_utc_iso
+from apps.publishing.scheduler import (
+    IST_TZ,
+    format_ist,
+    inspect_publish_queue,
+    is_scheduled_live_env_allowed,
+    to_utc_iso,
+)
 from apps.sources.models import NewsSource
 from apps.workspaces.models import Workspace
 
@@ -359,3 +366,192 @@ def trigger_scheduled_daily_pipelines(
         "jobs": jobs_out,
         "skipped": skipped_out,
     }
+
+
+def _count_job_readiness(
+    job_types: list[str],
+    now: datetime,
+    *,
+    workspace_uuids: set[uuid.UUID] | None = None,
+) -> dict[str, int]:
+    """Read-only counts for queued, stale-leased (retryable), and actively leased jobs."""
+    base_qs = AutomationJob.objects.filter(job_type__in=job_types)
+    if workspace_uuids is not None:
+        base_qs = base_qs.filter(workspace_id__in=workspace_uuids)
+
+    queued_ready = base_qs.filter(
+        status=AutomationJob.Status.QUEUED,
+        run_after__lte=now,
+        attempts__lt=F("max_attempts"),
+    ).count()
+    stale_leased = base_qs.filter(
+        status=AutomationJob.Status.LEASED,
+        run_after__lte=now,
+        attempts__lt=F("max_attempts"),
+    ).filter(
+        Q(lease_expires_at__isnull=True) | Q(lease_expires_at__lte=now)
+    ).count()
+    active_leased = base_qs.filter(
+        status=AutomationJob.Status.LEASED,
+        lease_expires_at__gt=now,
+    ).count()
+    return {
+        "queued_ready": queued_ready,
+        "stale_leased": stale_leased,
+        "active_leased": active_leased,
+    }
+
+
+def get_queue_readiness(
+    *,
+    now: datetime | None = None,
+    workspace_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """
+    Strictly read-only queue readiness snapshot for external schedulers (e.g. Cloudflare Worker).
+
+    Never creates, claims, leases, mutates, or completes jobs or scheduled posts.
+    Never exposes credentials, tokens, or private account data.
+    """
+    check_now = now or timezone.now()
+    if not timezone.is_aware(check_now):
+        check_now = timezone.make_aware(check_now, dt_timezone.utc)
+    else:
+        check_now = check_now.astimezone(dt_timezone.utc)
+
+    req_uuids: set[uuid.UUID] | None = None
+    if workspace_ids is not None:
+        req_uuids = set()
+        for raw in workspace_ids:
+            parsed = _safe_parse_uuid(raw)
+            if parsed is None:
+                raise ValueError(f"Invalid workspace UUID '{raw}'.")
+            req_uuids.add(parsed)
+
+    configured_raw = getattr(settings, "AUTOMATION_WORKSPACE_IDS", None) or []
+    cfg_uuids: set[uuid.UUID] = set()
+    for raw in configured_raw:
+        parsed = _safe_parse_uuid(raw)
+        if parsed is not None:
+            cfg_uuids.add(parsed)
+
+    effective_ws_filter: set[uuid.UUID] | None
+    if cfg_uuids and req_uuids is not None:
+        effective_ws_filter = cfg_uuids & req_uuids
+    elif cfg_uuids:
+        effective_ws_filter = cfg_uuids
+    elif req_uuids is not None:
+        effective_ws_filter = req_uuids
+    else:
+        effective_ws_filter = None
+
+    automation_enabled = bool(getattr(settings, "AUTOMATION_ENABLED", False))
+    env_dry_run = bool(getattr(settings, "DRY_RUN", True))
+    allow_live_publishing = bool(getattr(settings, "ALLOW_LIVE_PUBLISHING", False))
+    enable_scheduled_live = bool(getattr(settings, "ENABLE_SCHEDULED_LIVE_PUBLISHING", False))
+    scheduled_live_ready = bool(is_scheduled_live_env_allowed())
+
+    # 1. Publishing queue readiness (strictly read-only inspection; no sync_due_scheduled_publish_jobs).
+    pub_report = inspect_publish_queue(now=check_now, limit=50)
+    pub_counts = pub_report.get("counts") or {}
+    pub_items = pub_report.get("items") or []
+    due_live_ready = sum(1 for item in pub_items if item.get("due") and item.get("eligible_for_live"))
+    due_content_ready = int(pub_counts.get("content_ready") or 0)
+    pub_jobs = _count_job_readiness(
+        [AutomationJob.JobType.PUBLISH_POST],
+        check_now,
+        workspace_uuids=req_uuids,
+    )
+    publishing_has_due = (
+        due_content_ready > 0 or pub_jobs["queued_ready"] > 0 or pub_jobs["stale_leased"] > 0
+    )
+
+    # 2. Video & image rendering readiness.
+    video_jobs = _count_job_readiness(
+        [AutomationJob.JobType.RENDER_VIDEO],
+        check_now,
+        workspace_uuids=req_uuids,
+    )
+    image_jobs = _count_job_readiness(
+        [AutomationJob.JobType.RENDER_IMAGE, AutomationJob.JobType.RENDER_CAROUSEL],
+        check_now,
+        workspace_uuids=req_uuids,
+    )
+
+    # 3. News queue + twice-daily IST slot readiness.
+    news_jobs = _count_job_readiness(
+        [AutomationJob.JobType.COLLECT_NEWS, AutomationJob.JobType.VERIFY_AND_RANK],
+        check_now,
+        workspace_uuids=req_uuids,
+    )
+    slot = resolve_ist_schedule_slot(check_now)
+    eligible_workspace_count = 0
+    pending_slot_workspaces = 0
+    if automation_enabled:
+        ws_qs = Workspace.objects.filter(automation_paused=False).exclude(
+            automation_mode=Workspace.AutomationMode.MANUAL
+        )
+        if effective_ws_filter is not None:
+            ws_qs = ws_qs.filter(id__in=effective_ws_filter)
+        eligible_ws_ids: list[uuid.UUID] = []
+        for ws_id in ws_qs.values_list("id", flat=True):
+            if NewsSource.objects.filter(workspace_id=ws_id, enabled=True).exists():
+                eligible_ws_ids.append(ws_id)
+        eligible_workspace_count = len(eligible_ws_ids)
+        if eligible_ws_ids:
+            slot_keys = [f"daily_cycle:{ws_id}:sched:{slot['slot_key']}" for ws_id in eligible_ws_ids]
+            existing_keys = set(
+                AutomationJob.objects.filter(idempotency_key__in=slot_keys).values_list(
+                    "idempotency_key", flat=True
+                )
+            )
+            pending_slot_workspaces = sum(1 for key in slot_keys if key not in existing_keys)
+
+    slot_needs_trigger = automation_enabled and pending_slot_workspaces > 0
+    news_has_work = (
+        news_jobs["queued_ready"] > 0 or news_jobs["stale_leased"] > 0 or slot_needs_trigger
+    )
+
+    return {
+        "checked_at_utc": to_utc_iso(check_now),
+        "checked_at_ist": format_ist(check_now),
+        "env_dry_run": env_dry_run,
+        "allow_live_publishing": allow_live_publishing,
+        "enable_scheduled_live_publishing": enable_scheduled_live,
+        "scheduled_live_ready": scheduled_live_ready,
+        "automation_enabled": automation_enabled,
+        "max_publish_per_run": int(getattr(settings, "MAX_PUBLISH_PER_RUN", 2) or 2),
+        "daily_news_limit": int(getattr(settings, "DAILY_NEWS_LIMIT", 10) or 10),
+        "max_videos_daily": int(getattr(settings, "MAX_VIDEOS_DAILY", 5) or 5),
+        "publishing": {
+            "due_total": int(pub_counts.get("due") or 0),
+            "due_content_ready": due_content_ready,
+            "due_live_ready": due_live_ready,
+            "blocked": int(pub_counts.get("blocked") or 0),
+            "future": int(pub_counts.get("future") or 0),
+            "queued_ready": pub_jobs["queued_ready"],
+            "stale_leased": pub_jobs["stale_leased"],
+            "active_leased": pub_jobs["active_leased"],
+            "has_due_work": publishing_has_due,
+            "has_live_work": due_live_ready > 0,
+        },
+        "video": {
+            **video_jobs,
+            "has_work": video_jobs["queued_ready"] > 0 or video_jobs["stale_leased"] > 0,
+        },
+        "image": {
+            **image_jobs,
+            "has_work": image_jobs["queued_ready"] > 0 or image_jobs["stale_leased"] > 0,
+        },
+        "news": {
+            **news_jobs,
+            "slot_key": slot["slot_key"],
+            "slot_label": slot["slot_label"],
+            "slot_ist": slot["slot_ist"],
+            "eligible_workspace_count": eligible_workspace_count,
+            "pending_slot_workspaces": pending_slot_workspaces,
+            "slot_needs_trigger": slot_needs_trigger,
+            "has_work": news_has_work,
+        },
+    }
+
