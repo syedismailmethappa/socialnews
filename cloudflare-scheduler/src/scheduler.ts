@@ -222,7 +222,11 @@ function buildPublishDecision(readiness: QueueReadiness, env: Env): DispatchDeci
   const workflowFile = env.WORKFLOW_PUBLISH?.trim() || "scheduled-publish.yml";
   const cooldownSeconds = parsePositiveInt(env.PUBLISH_COOLDOWN_SECONDS, 240);
 
-  const hasContainersToPrep = (readiness.publishing.containers_to_prepare ?? 0) > 0;
+  const hasContainersToPrep =
+    Math.max(
+      readiness.publishing.containers_to_prepare ?? 0,
+      readiness.daily_reels?.containers_to_prepare ?? 0
+    ) > 0;
   const capRemaining = readiness.daily_reels?.cap_remaining;
   const hasDue = readiness.publishing.has_due_work;
 
@@ -374,6 +378,14 @@ function buildNewsDecision(readiness: QueueReadiness, env: Env): DispatchDecisio
   const slotNeedsTrigger =
     readiness.automation_enabled && readiness.news.slot_needs_trigger;
 
+  const isRolling247 = Boolean(
+    readiness.news.rolling_24_7_active || readiness.daily_reels?.rolling_24_7_active
+  );
+  const activeSlotKey =
+    isRolling247 && readiness.news.rolling_slot_key
+      ? readiness.news.rolling_slot_key
+      : readiness.news.slot_key;
+
   if (!hasNewsJobs && !hasImageJobs && !slotNeedsTrigger) {
     return {
       target: "news",
@@ -384,15 +396,10 @@ function buildNewsDecision(readiness: QueueReadiness, env: Env): DispatchDecisio
       cooldownSeconds,
       simulateOnly: false,
       reason: readiness.automation_enabled
-        ? `No pending news/image jobs and slot ${readiness.news.slot_key} already handled or has no eligible workspaces.`
+        ? `No pending news/image jobs and slot ${activeSlotKey} already handled or has no eligible workspaces.`
         : "Backend AUTOMATION_ENABLED is false and no news/image jobs are queued.",
     };
   }
-
-  const activeSlotKey =
-    readiness.news.rolling_24_7_active && readiness.news.rolling_slot_key
-      ? readiness.news.rolling_slot_key
-      : readiness.news.slot_key;
 
   // Only enforce IST slot dedupe when triggering solely for the scheduled slot (so retries of queued/stale jobs use standard cooldown).
   const slotKey =
@@ -453,7 +460,7 @@ export function evaluateDecisions(
 
   if (normalizedCron === "*/5 * * * *") {
     decisions.push(buildVideoDecision(readiness, env));
-    // Also act as a reliable recovery sweep for missed twice-daily news slots or queued image jobs.
+    // Also act as a reliable recovery sweep for missed rolling news/cycle prep slots or queued image jobs.
     const newsDecision = buildNewsDecision(readiness, env);
     if (newsDecision.shouldDispatch) {
       decisions.push(newsDecision);
@@ -571,7 +578,7 @@ export async function runScheduledTick(
 
     // Precision path: for LIVE minute-level publishing, call Django's direct endpoint
     // first so we avoid GitHub Actions startup latency while sharing the same DB locks,
-    // idempotency, reconciliation, and 10/IST-day cap.
+    // idempotency, reconciliation, and 36/IST-day cap (12 Reels + 24 Images).
     if (decision.target === "publish" && !decision.dryRun) {
       const reservationId = (deps.idGenerator ?? (() => generateReservationId(decision.target, nowMs)))();
       const reservation = await lockClient.reserve({
