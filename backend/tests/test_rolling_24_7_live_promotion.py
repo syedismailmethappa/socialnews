@@ -105,6 +105,8 @@ def _make_workspace_setup(*, auto_24_7_enabled: bool = True, auto_approve: bool 
         status=InstagramAccount.Status.CONNECTED,
         token_expires_at=None,
     )
+    account.set_access_token("EAABsbCS1iHgBA999888777TESTSYSTEMUSERTOKEN123456")
+    account.save(update_fields=["encrypted_access_token", "updated_at"])
     return owner, ws, src, account
 
 
@@ -538,23 +540,69 @@ def test_explicit_dry_run_preserved_prefix_slot_recovers_and_english_legacy_bloc
         idempotency_key=f"legacy_en_{uuid.uuid4().hex}",
     )
 
+    # Case D: Ambiguous non-slot dry-run job lacking explicit_dry_run AND deferred_until_due MUST NOT promote.
+    ambig_draft = ContentDraft.objects.create(
+        workspace=ws,
+        title="Ambiguous Non-Slot Manual Draft",
+        post_type=ContentDraft.PostType.IMAGE,
+        language="ta",
+        caption="Manual post #IsmaNEWS",
+        status=ContentDraft.Status.SCHEDULED,
+        approved_by=owner,
+        approved_at=due_now - timedelta(minutes=20),
+    )
+    ambig_asset = MediaAsset.objects.create(
+        workspace=ws,
+        title="Ambiguous Asset",
+        asset_type=MediaAsset.AssetType.IMAGE,
+        url=f"https://res.cloudinary.com/demo/image/upload/v1/ambig_{uuid.uuid4().hex[:8]}.jpg",
+        storage_provider="cloudinary",
+        mime_type="image/jpeg",
+        license_name="Original Graphic Render",
+    )
+    ambig_draft.media_assets.add(ambig_asset)
+    ambig_sched = ScheduledPost.objects.create(
+        workspace=ws,
+        draft=ambig_draft,
+        instagram_account=account,
+        scheduled_for=img_slot_1.scheduled_for,
+        status=ContentDraft.Status.SCHEDULED,
+        idempotency_key=f"ambig_sched_{uuid.uuid4().hex}",
+    )
+    ambig_job = AutomationJob.objects.create(
+        workspace=ws,
+        job_type=AutomationJob.JobType.PUBLISH_POST,
+        idempotency_key=f"pub:{ambig_sched.id}",
+        payload={
+            "scheduled_post_id": str(ambig_sched.id),
+            "dry_run": True,
+            "live_publish_authorized": False,
+        },
+        status=AutomationJob.Status.QUEUED,
+        run_after=img_slot_1.scheduled_for,
+    )
+
     with patch("apps.instagram.client.validate_external_url", side_effect=lambda u, allow_http=False: u):
         q_report = inspect_publish_queue(now=due_now)
         by_id = {item["scheduled_post_id"]: item for item in q_report["items"]}
         assert by_id[str(sched1.id)]["needs_live_promotion"] is True
         assert by_id[str(sched2.id)]["needs_live_promotion"] is False
         assert by_id[str(sched2.id)]["explicit_dry_run"] is True
+        assert by_id[str(ambig_sched.id)]["needs_live_promotion"] is False
         assert by_id[str(en_sched.id)]["eligible_for_live"] is False
 
         stats = sync_due_scheduled_publish_jobs(now=due_now)
 
     prefix_job.refresh_from_db()
     expdry_job.refresh_from_db()
+    ambig_job.refresh_from_db()
     assert stats["jobs_promoted"] == 1
     assert prefix_job.payload["dry_run"] is False
     assert prefix_job.payload["live_publish_authorized"] is True
     assert expdry_job.payload["dry_run"] is True
     assert expdry_job.payload["live_publish_authorized"] is False
+    assert ambig_job.payload["dry_run"] is True
+    assert ambig_job.payload["live_publish_authorized"] is False
 
     # WorkerEnqueueNextView blocks legacy English render_image in rolling 24/7 mode.
     api = APIClient()

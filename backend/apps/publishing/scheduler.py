@@ -91,7 +91,7 @@ def _can_promote_existing_dry_run_job(scheduled: ScheduledPost, existing_payload
     """
     Determine whether an existing QUEUED dry-run publish_post job is eligible to be
     promoted to live once scheduled_for arrives.
-    NEVER promotes explicitly requested dry-run jobs.
+    NEVER promotes explicitly requested dry-run jobs or ambiguous non-slot jobs.
     """
     if existing_payload.get("explicit_dry_run") is True:
         return False
@@ -99,14 +99,22 @@ def _can_promote_existing_dry_run_job(scheduled: ScheduledPost, existing_payload
         return True
     if existing_payload.get("deferred_until_due") is True:
         return True
-    # Safe recovery for pre-existing automated DailyReelSlot jobs created before deferred_until_due
-    # tracking existed: promote only when workspace opted into automatic + auto_approve_verified_content
-    # and the job was not explicitly flagged dry-run.
+    # Safe recovery ONLY for unambiguous pre-fix automated DailyReelSlot jobs created
+    # before deferred_until_due tracking existed: must carry dry_run=True and
+    # live_publish_authorized=False, must not come from manual/dry-run-test triggers,
+    # workspace must opt into AUTOMATIC + auto_approve_verified_content, and the linked
+    # DailyReelSlot must be READY or CONTAINER_READY.
     if (
         existing_payload.get("explicit_dry_run") is not True
+        and existing_payload.get("dry_run") is True
+        and existing_payload.get("live_publish_authorized") is False
+        and str(existing_payload.get("trigger_source") or "").strip().lower() not in {"manual", "dry_run_test"}
         and scheduled.workspace.automation_mode == Workspace.AutomationMode.AUTOMATIC
         and bool(getattr(scheduled.workspace, "auto_approve_verified_content", False))
-        and DailyReelSlot.objects.filter(scheduled_post=scheduled).exists()
+        and DailyReelSlot.objects.filter(
+            scheduled_post=scheduled,
+            status__in=[DailyReelSlot.Status.READY, DailyReelSlot.Status.CONTAINER_READY],
+        ).exists()
     ):
         return True
     return False

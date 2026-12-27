@@ -102,6 +102,8 @@ def _make_workspace(
         status=InstagramAccount.Status.CONNECTED,
         token_expires_at=None,
     )
+    account.set_access_token("EAABsbCS1iHgBA999888777TESTSYSTEMUSERTOKEN123456")
+    account.save(update_fields=["encrypted_access_token", "updated_at"])
     return owner, ws, src, account
 
 
@@ -458,14 +460,16 @@ def test_image_and_video_workers_skip_legacy_carousel_nonslot_and_english_in_rol
         client = MagicMock()
         client.fetch_job_context.return_value = rolling_ctx
         with patch.object(video_worker, "_require_cloudinary_config", return_value={}), patch.object(
-            video_worker, "_upload_video_to_cloudinary", side_effect=AssertionError("Must not upload")
-        ):
+            video_worker, "upload_to_cloudinary", side_effect=AssertionError("Must not upload")
+        ) as mock_vid_upload:
             video_worker._process_video_job(
                 client,
                 {"id": "job-vid", "job_type": "render_video", "payload": payload},
             )
+        assert mock_vid_upload.call_count == 0
         assert client.register_media_asset.call_count == 0
         assert client.create_draft_and_schedule.call_count == 0
+        assert client.enqueue_downstream_job.call_count == 0
         assert client.complete.call_count == 1
         assert client.complete.call_args.kwargs["succeeded"] is True
         assert client.complete.call_args.kwargs["result"]["skipped"] is True
@@ -492,6 +496,7 @@ def test_worker_endpoints_block_legacy_carousel_nonslot_english_and_duplicate_st
         idempotency_key=f"parent_{uuid.uuid4().hex}",
         payload={"dry_run": True},
         status=AutomationJob.Status.LEASED,
+        run_after=now_utc,
     )
     api = APIClient()
     auth = {"HTTP_AUTHORIZATION": f"Bearer {WORKER_TOKEN}"}
@@ -645,14 +650,15 @@ def test_select_batch_articles_and_publish_safeguards_prevent_duplicates_and_leg
     assert ok is False
     assert "legacy pipeline" in reason.lower()
 
-    preflight = preflight_scheduled_publish(
-        legacy_sched,
-        payload_dry_run=False,
-        live_publish_authorized=True,
-        check_schedule_time=True,
-        now=now_utc,
-    )
-    assert preflight["ready"] is False
+    with patch("apps.instagram.client.validate_external_url", side_effect=lambda u, allow_http=False: u):
+        preflight = preflight_scheduled_publish(
+            legacy_sched,
+            payload_dry_run=False,
+            live_publish_authorized=True,
+            check_schedule_time=True,
+            now=now_utc,
+        )
+    assert preflight["ready_for_live_publish"] is False
     assert any("legacy pipeline" in b.lower() for b in preflight["blockers"])
 
     with patch("apps.instagram.client.InstagramGraphClient", side_effect=AssertionError("Must not call Meta API")):
