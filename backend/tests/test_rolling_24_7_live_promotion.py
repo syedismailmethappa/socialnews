@@ -63,6 +63,7 @@ def _make_response(
     resp.status_code = status_code
     resp.headers["Content-Type"] = content_type
     resp._content = json.dumps(payload or {}).encode("utf-8") if content_type == "application/json" else b""
+    resp._content_consumed = True
     return resp
 
 
