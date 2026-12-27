@@ -115,31 +115,73 @@ def _make_article(
 
 
 def _fake_tamil_summary(article: NewsArticle) -> NewsSummary:
-    return NewsSummary.objects.create(
+    summary, _ = NewsSummary.objects.get_or_create(
         article=article,
         language="ta",
-        headline=f"தமிழ் தலைப்பு: {article.title[:80]}",
-        short_summary="சுருக்கம்",
-        caption="தமிழ் செய்தி",
-        hashtags=["#TamilNews"],
+        defaults={
+            "headline": f"தமிழ் தலைப்பு: {article.title}"[:200],
+            "summary": article.excerpt or "சரிபார்க்கப்பட்ட தமிழ் செய்தி சுருக்கம்.",
+            "instagram_description": "சரிபார்க்கப்பட்ட செய்தி சுருக்கம்.",
+            "key_facts": ["முக்கிய தகவல் ஒன்று", "முக்கிய தகவல் இரண்டு"],
+            "caption": "தமிழ் செய்தி சுருக்கம் #IsmaNEWS",
+            "hashtags": ["#IsmaNEWS", "#TamilNews"],
+            "source_urls": [article.canonical_url],
+            "requires_review": False,
+            "ai_model": "mock-gemini",
+        },
     )
+    return summary
 
 
-def _fake_tamil_script(ws: Workspace, articles: list[NewsArticle], language: str = "ta", target_seconds: int = 35):
+def _fake_tamil_script(
+    ws: Workspace,
+    articles: list[NewsArticle],
+    language: str = "ta",
+    target_seconds: int = 35,
+) -> VideoScriptSchema:
     art = articles[0]
+    credit = art.publisher_name or "Verified Wire"
     return VideoScriptSchema(
-        opening_hook="முக்கிய செய்தி",
-        narration_script="முழு தமிழ் செய்தி விவரம்",
+        opening_hook="முக்கிய தமிழ் செய்தி",
+        narration_script="இன்றைய சரிபார்க்கப்பட்ட முக்கிய தமிழ் செய்தியின் முழு சுருக்கம்.",
+        closing_message="மேலும் செய்திகளுக்கு IsmaNEWS ஐ பின்தொடரவும்.",
         scenes=[
             VideoScriptSceneSchema(
-                headline=art.title[:120],
+                article_id=str(art.id),
+                headline="தமிழ் முக்கிய செய்தி",
+                on_screen_text="முக்கிய தகவல்",
+                narration_text="சரிபார்க்கப்பட்ட முதன்மை செய்தி விவரம்.",
+                visual_instruction="Original Tamil Nadu category graphic background",
+                duration_seconds=7.0,
+                source_credit=credit,
+            ),
+            VideoScriptSceneSchema(
+                article_id=str(art.id),
+                headline="முக்கிய அம்சங்கள்",
                 on_screen_text="செய்தி சுருக்கம்",
-                narration_text="செய்தி விவரம்",
-                visual_instruction="News graphic",
-                duration_seconds=8.0,
-                source_credit=art.publisher_name,
-            )
-            for _ in range(4)
+                narration_text="சம்பந்தப்பட்ட அதிகாரப்பூர்வ தகவல்கள் வெளியிடப்பட்டுள்ளன.",
+                visual_instruction="Headline card with Tamil subtitles",
+                duration_seconds=7.0,
+                source_credit=credit,
+            ),
+            VideoScriptSceneSchema(
+                article_id=str(art.id),
+                headline="பின்னணி விவரம்",
+                on_screen_text="முழு அறிக்கை",
+                narration_text="இந்த விவகாரத்தின் முக்கிய பின்னணி இங்கே.",
+                visual_instruction="Branded lower-third graphic panel",
+                duration_seconds=7.0,
+                source_credit=credit,
+            ),
+            VideoScriptSceneSchema(
+                article_id=str(art.id),
+                headline="IsmaNEWS சுருக்கம்",
+                on_screen_text="IsmaNEWS",
+                narration_text="நம்பகமான தமிழ் செய்திகளுக்கு இணைந்திருங்கள்.",
+                visual_instruction="ISMA TAMIL NEWS outro card",
+                duration_seconds=7.0,
+                source_credit="IsmaNEWS",
+            ),
         ],
     )
 
