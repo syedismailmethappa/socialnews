@@ -819,16 +819,9 @@ def sync_slot_after_cancel(
 
 
 def _pick_tamil_voice(workspace: Workspace) -> VoiceConfiguration | None:
-    preferred = VoiceConfiguration.objects.filter(
-        workspace=workspace, language="ta", voice_id="ta-IN-PallaviNeural"
-    ).first()
-    if preferred:
-        return preferred
-    return (
-        VoiceConfiguration.objects.filter(workspace=workspace, language="ta")
-        .order_by("created_at", "name")
-        .first()
-    )
+    from apps.videos.voice_defaults import pick_workspace_default_voice_config
+
+    return pick_workspace_default_voice_config(workspace, "ta", ensure_seeded=True)
 
 
 def _discover_wikimedia_if_needed(workspace: Workspace, article: NewsArticle) -> None:
@@ -1194,6 +1187,13 @@ def prepare_cycle_content(
                 locked_slot.skip_or_error_reason = ""
                 locked_slot.save(update_fields=["article", "video_project", "status", "skip_or_error_reason", "updated_at"])
 
+                from apps.videos.voice_defaults import resolve_workspace_default_voice_id
+
+                resolved_voice_id = (
+                    project.voice_config.voice_id
+                    if project.voice_config_id and project.voice_config
+                    else resolve_workspace_default_voice_id(workspace, "ta")
+                )
                 AutomationJob.objects.get_or_create(
                     idempotency_key=f"reel_render:{locked_slot.id}",
                     defaults={
@@ -1204,6 +1204,7 @@ def prepare_cycle_content(
                             "article_ids": [str(article.id)],
                             "template_id": project.template_id,
                             "language": "ta",
+                            "voice_id": resolved_voice_id,
                             "dry_run": effective_dry_run,
                             "schedule": not effective_dry_run,
                             "daily_reel_slot_id": str(locked_slot.id),
@@ -1399,6 +1400,13 @@ def prepare_daily_batch_reels(
             locked_slot.skip_or_error_reason = ""
             locked_slot.save(update_fields=["article", "video_project", "status", "skip_or_error_reason", "updated_at"])
 
+            from apps.videos.voice_defaults import resolve_workspace_default_voice_id
+
+            resolved_voice_id = (
+                project.voice_config.voice_id
+                if project.voice_config_id and project.voice_config
+                else resolve_workspace_default_voice_id(workspace, "ta")
+            )
             AutomationJob.objects.get_or_create(
                 idempotency_key=f"reel_render:{locked_slot.id}",
                 defaults={
@@ -1409,6 +1417,7 @@ def prepare_daily_batch_reels(
                         "article_ids": [str(article.id)],
                         "template_id": project.template_id,
                         "language": "ta",
+                        "voice_id": resolved_voice_id,
                         "dry_run": effective_dry_run,
                         "schedule": not effective_dry_run,
                         "daily_reel_slot_id": str(locked_slot.id),

@@ -328,6 +328,60 @@ class WorkspaceViewSet(viewsets.ModelViewSet):
             )
         return _apply_no_store(Response(WorkspaceSerializer(workspace, context={"request": request}).data))
 
+    @action(detail=True, methods=["post"])
+    def set_default_automation_voice(self, request, pk=None):
+        """
+        Owner/Admin-only endpoint to persist the workspace's default TTS voice ID
+        for future automated Reels without modifying existing VideoProject records.
+        """
+        from apps.videos.voice_defaults import (
+            ensure_workspace_default_voices,
+            validate_workspace_automation_voice_id,
+        )
+
+        workspace = self.get_object()
+        is_privileged = WorkspaceMember.objects.filter(
+            workspace=workspace,
+            user=request.user,
+            role__in=[WorkspaceMember.Role.OWNER, WorkspaceMember.Role.ADMIN],
+        ).exists()
+        if not is_privileged:
+            return Response(
+                {"detail": "Only workspace owners or administrators can change the default automation voice."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        raw_voice_id = str(request.data.get("default_automation_voice_id") or "").strip()
+        if len(raw_voice_id) > 120:
+            return Response(
+                {"detail": "default_automation_voice_id must be 120 characters or fewer."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        is_valid, err_msg = validate_workspace_automation_voice_id(workspace, raw_voice_id)
+        if not is_valid:
+            return Response({"detail": err_msg}, status=status.HTTP_400_BAD_REQUEST)
+
+        previous_voice_id = workspace.default_automation_voice_id
+        workspace.default_automation_voice_id = raw_voice_id
+        workspace.save(update_fields=["default_automation_voice_id", "updated_at"])
+        if raw_voice_id:
+            ensure_workspace_default_voices(workspace)
+
+        from apps.analytics.models import AuditLog
+
+        AuditLog.objects.create(
+            workspace=workspace,
+            actor=request.user,
+            action="workspace_default_automation_voice_updated",
+            target_type="workspace",
+            target_id=str(workspace.id),
+            details={
+                "previous_voice_id": previous_voice_id,
+                "default_automation_voice_id": workspace.default_automation_voice_id,
+            },
+        )
+        return _apply_no_store(Response(WorkspaceSerializer(workspace, context={"request": request}).data))
+
 
 class WorkspaceMemberViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
     serializer_class = WorkspaceMemberSerializer

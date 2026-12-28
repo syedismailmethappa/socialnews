@@ -3,7 +3,8 @@ import { useNavigate } from 'react-router-dom';
 import { LogOut, Plus, Save } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAppStore } from '../stores/useAppStore';
-import { extractApiError, newspilotApi } from '../services/api';
+import { extractApiError, newspilotApi, unwrapList } from '../services/api';
+import { DEFAULT_VOICE_OPTIONS, getVoiceLabelById, type VoiceOption } from '../data/voices';
 import type { AutomationMode, LanguageCode, MediaProviderStatusResponse } from '../types';
 
 export function SettingsPage() {
@@ -13,6 +14,7 @@ export function SettingsPage() {
     setAutomationMode,
     setLicensedImagePolicy,
     setDailyReelPolicy,
+    setDefaultAutomationVoice,
     backendConnected,
     authStatus,
     isDemoMode,
@@ -45,6 +47,9 @@ export function SettingsPage() {
   const [eveningSlots, setEveningSlots] = useState<string[]>(['19:30', '20:15', '21:00', '21:45', '22:30']);
   const [newWorkspaceName, setNewWorkspaceName] = useState('');
   const [creatingWorkspace, setCreatingWorkspace] = useState(false);
+  const [availableVoices, setAvailableVoices] = useState<VoiceOption[]>(DEFAULT_VOICE_OPTIONS);
+  const [defaultVoiceId, setDefaultVoiceId] = useState<string>(activeWorkspace?.defaultAutomationVoiceId || '');
+  const [savingVoice, setSavingVoice] = useState(false);
 
   // User profile preferences state
   const [fullName, setFullName] = useState(user?.fullName || '');
@@ -115,7 +120,65 @@ export function SettingsPage() {
         ? activeWorkspace.eveningReelSlots
         : ['19:30', '20:15', '21:00', '21:45', '22:30']
     );
+    setDefaultVoiceId(activeWorkspace?.defaultAutomationVoiceId || '');
   }, [activeWorkspace]);
+
+  useEffect(() => {
+    if (authStatus !== 'authenticated' || !activeWorkspace?.id) {
+      setAvailableVoices(DEFAULT_VOICE_OPTIONS);
+      return;
+    }
+    let cancelled = false;
+    void newspilotApi.videos
+      .voices()
+      .then((resp) => {
+        if (cancelled) return;
+        const list = unwrapList<Record<string, unknown>>(resp.data).map((v) => ({
+          id: String(v.id || ''),
+          name: String(v.name || v.voice_id || 'Voice'),
+          provider: String(v.provider || 'edge_tts'),
+          language: String(v.language || 'en') as LanguageCode,
+          voice_id: String(v.voice_id || ''),
+          gender: v.gender ? String(v.gender) : undefined,
+        }));
+        if (list.length > 0) setAvailableVoices(list);
+      })
+      .catch(() => {
+        if (!cancelled) setAvailableVoices(DEFAULT_VOICE_OPTIONS);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authStatus, activeWorkspace?.id]);
+
+  const canManageWorkspacePolicy =
+    !activeWorkspace || activeWorkspace.role === 'owner' || activeWorkspace.role === 'admin' || isDemoMode;
+
+  const handleSaveDefaultAutomationVoice = async () => {
+    if (!activeWorkspace || savingVoice) return;
+    if (authStatus === 'authenticated') {
+      setSavingVoice(true);
+      try {
+        const resp = await newspilotApi.workspaces.setDefaultAutomationVoice(activeWorkspace.id, defaultVoiceId);
+        if (resp.data && typeof resp.data === 'object' && 'id' in (resp.data as Record<string, unknown>)) {
+          syncWorkspaceFromApi(resp.data as Record<string, unknown>);
+        }
+        await loadUserWorkspaces();
+      } catch (err) {
+        toast.error(extractApiError(err, 'Failed to save default automation voice.').message);
+        return;
+      } finally {
+        setSavingVoice(false);
+      }
+    } else {
+      setDefaultAutomationVoice(defaultVoiceId);
+    }
+    toast.success(
+      defaultVoiceId
+        ? `Default automation voice saved: ${getVoiceLabelById(availableVoices, defaultVoiceId)}. Applies to future automated Reels only.`
+        : 'Default automation voice reset to language default.'
+    );
+  };
 
   const applyModeChange = async (mode: AutomationMode, confirmed = false) => {
     if (!activeWorkspace || updatingMode) return;
@@ -784,6 +847,63 @@ export function SettingsPage() {
               </label>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Default Automation Voice */}
+      {activeWorkspace && (
+        <div className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-display font-semibold text-base">Default Automation Voice</h2>
+            <span className="text-xs font-mono text-slate-500">
+              {getVoiceLabelById(availableVoices, activeWorkspace.defaultAutomationVoiceId)}
+            </span>
+          </div>
+          <p className="text-xs text-slate-500">
+            Sets the default narration voice for future automated Reels in this workspace. Existing Reels and manual per-video voice selections in Video Studio remain independent.
+          </p>
+          <div className="flex flex-col sm:flex-row sm:items-end gap-3">
+            <label className="flex-1 space-y-1">
+              <span className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+                Default Automation Voice
+              </span>
+              <select
+                name="default_automation_voice_id"
+                aria-label="Default Automation Voice"
+                value={defaultVoiceId}
+                disabled={savingVoice || !canManageWorkspacePolicy}
+                onChange={(e) => setDefaultVoiceId(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-white dark:bg-[#081225] px-3 py-2 text-sm disabled:opacity-60"
+              >
+                <option value="">Use language default (Pallavi — Tamil Female)</option>
+                {[...availableVoices]
+                  .sort((a, b) => {
+                    if (a.language === 'ta' && b.language !== 'ta') return -1;
+                    if (b.language === 'ta' && a.language !== 'ta') return 1;
+                    return a.name.localeCompare(b.name);
+                  })
+                  .map((v) => (
+                    <option key={v.voice_id} value={v.voice_id}>
+                      [{v.language.toUpperCase()}] {v.name} ({v.voice_id})
+                    </option>
+                  ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              disabled={savingVoice || !canManageWorkspacePolicy}
+              onClick={() => void handleSaveDefaultAutomationVoice()}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[#1259E8] text-white text-xs font-semibold hover:bg-[#0F49BD] disabled:opacity-60"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>{savingVoice ? 'Saving…' : 'Save default voice'}</span>
+            </button>
+          </div>
+          {!canManageWorkspacePolicy && (
+            <p className="text-[11px] text-amber-600 dark:text-amber-400">
+              Only workspace owners or administrators can change the default automation voice.
+            </p>
+          )}
         </div>
       )}
 

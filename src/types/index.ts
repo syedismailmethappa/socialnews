@@ -77,6 +77,7 @@ export interface Workspace {
   autoApproveVerifiedContent?: boolean;
   autoPrepareIgContainers?: boolean;
   maxMissedCyclesPerTick?: number;
+  defaultAutomationVoiceId?: string;
   role: 'owner' | 'admin' | 'editor' | 'viewer';
 }
 

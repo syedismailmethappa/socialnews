@@ -141,61 +141,23 @@ def _build_article_image_status(project: VideoProject) -> list[dict]:
         })
     return items
 
-DEFAULT_EDGE_VOICE_PRESETS = [
-    {"name": "Neerja — English Female (Edge TTS)", "language": "en", "voice_id": "en-IN-NeerjaNeural", "gender": "female"},
-    {"name": "Prabhat — English Male (Edge TTS)", "language": "en", "voice_id": "en-IN-PrabhatNeural", "gender": "male"},
-    {"name": "Pallavi — Tamil Female (Edge TTS)", "language": "ta", "voice_id": "ta-IN-PallaviNeural", "gender": "female"},
-    {"name": "Valluvar — Tamil Male (Edge TTS)", "language": "ta", "voice_id": "ta-IN-ValluvarNeural", "gender": "male"},
-    {"name": "Swara — Hindi Female (Edge TTS)", "language": "hi", "voice_id": "hi-IN-SwaraNeural", "gender": "female"},
-    {"name": "Madhur — Hindi Male (Edge TTS)", "language": "hi", "voice_id": "hi-IN-MadhurNeural", "gender": "male"},
-]
-
-DEFAULT_VOICE_IDS_BY_LANG = {
-    "en": "en-IN-NeerjaNeural",
-    "ta": "ta-IN-PallaviNeural",
-    "hi": "hi-IN-SwaraNeural",
-}
-
-ALLOWED_LANGUAGES = {"en", "ta", "hi"}
+from .voice_defaults import (
+    ALLOWED_LANGUAGES,
+    DEFAULT_EDGE_VOICE_PRESETS,
+    DEFAULT_VOICE_IDS_BY_LANG,
+    ensure_workspace_default_voices,
+    pick_workspace_default_voice_config,
+)
 
 
 def _pick_default_voice_config(workspace, language: str) -> VoiceConfiguration | None:
-    """Deterministically select the preferred default voice for a language."""
-    preferred_id = DEFAULT_VOICE_IDS_BY_LANG.get(language, "")
-    if preferred_id:
-        preferred = VoiceConfiguration.objects.filter(
-            workspace=workspace, language=language, voice_id=preferred_id
-        ).first()
-        if preferred:
-            return preferred
-    return (
-        VoiceConfiguration.objects.filter(workspace=workspace, language=language)
-        .order_by("created_at", "name")
-        .first()
-    )
+    """Deterministically select the workspace's preferred default voice for a language."""
+    return pick_workspace_default_voice_config(workspace, language)
 
 
 def _ensure_workspace_default_voices(workspace) -> None:
     """Idempotently seed standard Edge TTS voice presets for a workspace."""
-    existing_ids = set(
-        VoiceConfiguration.objects.filter(workspace=workspace).values_list("voice_id", flat=True)
-    )
-    to_create = [
-        VoiceConfiguration(
-            workspace=workspace,
-            name=preset["name"],
-            provider="edge_tts",
-            language=preset["language"],
-            voice_id=preset["voice_id"],
-            gender=preset["gender"],
-            speed=1.0,
-            pitch="+0Hz",
-        )
-        for preset in DEFAULT_EDGE_VOICE_PRESETS
-        if preset["voice_id"] not in existing_ids
-    ]
-    if to_create:
-        VoiceConfiguration.objects.bulk_create(to_create)
+    ensure_workspace_default_voices(workspace)
 
 
 def _find_latest_render_job(project: VideoProject) -> AutomationJob | None:

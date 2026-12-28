@@ -172,6 +172,7 @@ export function mapApiWorkspace(raw: Record<string, unknown>): Workspace {
     autoApproveVerifiedContent: Boolean(raw.auto_approve_verified_content),
     autoPrepareIgContainers: raw.auto_prepare_ig_containers !== undefined ? Boolean(raw.auto_prepare_ig_containers) : true,
     maxMissedCyclesPerTick: Number(raw.max_missed_cycles_per_tick || 1),
+    defaultAutomationVoiceId: raw.default_automation_voice_id ? String(raw.default_automation_voice_id) : '',
     role: (raw.role as Workspace['role']) || 'viewer',
   };
 }
@@ -831,6 +832,7 @@ interface AppState {
     autoApproveVerifiedContent?: boolean;
     autoPrepareIgContainers?: boolean;
   }) => void;
+  setDefaultAutomationVoice: (voiceId: string) => void;
 
   // Real backend-backed mutations (demo isolated)
   saveBrandKit: (patch: Partial<BrandKit>) => Promise<ActionResult<BrandKit>>;
@@ -1445,6 +1447,13 @@ export const useAppStore = create<AppState>((set, get) => {
       set((state) => ({
         workspaces: state.workspaces.map((ws) =>
           ws.id === state.activeWorkspaceId ? { ...ws, ...patch } : ws
+        ),
+      })),
+
+    setDefaultAutomationVoice: (voiceId) =>
+      set((state) => ({
+        workspaces: state.workspaces.map((ws) =>
+          ws.id === state.activeWorkspaceId ? { ...ws, defaultAutomationVoiceId: voiceId } : ws
         ),
       })),
 

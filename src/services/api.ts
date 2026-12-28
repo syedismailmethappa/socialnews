@@ -297,6 +297,8 @@ export const newspilotApi = {
         confirmed?: boolean;
       }
     ) => apiClient.post(`/workspaces/${id}/set_daily_reel_policy/`, payload),
+    setDefaultAutomationVoice: (id: string, default_automation_voice_id: string) =>
+      apiClient.post(`/workspaces/${id}/set_default_automation_voice/`, { default_automation_voice_id }),
   },
   sources: {
     list: () => apiClient.get('/news/sources/'),

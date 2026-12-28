@@ -696,29 +696,52 @@ class WorkerJobContextView(APIView):
                 }
 
         if not voice_data:
-            preferred_voice_ids = {
-                "en": "en-IN-NeerjaNeural",
-                "ta": "ta-IN-PallaviNeural",
-                "hi": "hi-IN-SwaraNeural",
-            }
-            pref_id = preferred_voice_ids.get(language, "")
-            vc = (
-                VoiceConfiguration.objects.filter(workspace=ws, language=language, voice_id=pref_id).first()
-                if pref_id
-                else None
-            ) or (
-                VoiceConfiguration.objects.filter(workspace=ws, language=language)
-                .order_by("created_at", "name")
-                .first()
+            from apps.videos.voice_defaults import (
+                ALLOWED_AUTOMATION_VOICES_BY_ID,
+                pick_workspace_default_voice_config,
             )
-            if vc:
-                voice_data = {
-                    "provider": vc.provider,
-                    "language": vc.language,
-                    "voice_id": vc.voice_id,
-                    "speed": vc.speed,
-                    "pitch": vc.pitch,
-                }
+
+            payload_voice_id = str(payload.get("voice_id") or "").strip()
+            vc = None
+            if payload_voice_id:
+                vc = VoiceConfiguration.objects.filter(
+                    workspace=ws,
+                    language=language,
+                    voice_id=payload_voice_id,
+                ).first()
+                if not vc:
+                    preset = ALLOWED_AUTOMATION_VOICES_BY_ID.get(payload_voice_id)
+                    if preset and preset["language"] == language:
+                        voice_data = {
+                            "provider": "edge_tts",
+                            "language": preset["language"],
+                            "voice_id": preset["voice_id"],
+                            "speed": 1.0,
+                            "pitch": "+0Hz",
+                        }
+            if not voice_data:
+                if not vc:
+                    vc = pick_workspace_default_voice_config(ws, language)
+                if vc:
+                    voice_data = {
+                        "provider": vc.provider,
+                        "language": vc.language,
+                        "voice_id": vc.voice_id,
+                        "speed": vc.speed,
+                        "pitch": vc.pitch,
+                    }
+                else:
+                    from apps.videos.voice_defaults import resolve_workspace_default_voice_id
+
+                    fallback_voice_id = resolve_workspace_default_voice_id(ws, language)
+                    if fallback_voice_id:
+                        voice_data = {
+                            "provider": "edge_tts",
+                            "language": language,
+                            "voice_id": fallback_voice_id,
+                            "speed": 1.0,
+                            "pitch": "+0Hz",
+                        }
 
         return Response(
             {
@@ -732,6 +755,7 @@ class WorkerJobContextView(APIView):
                     "rolling_24_7": rolling_24_7,
                     "preferred_languages": ws.preferred_languages,
                     "daily_news_limit": ws.daily_news_limit,
+                    "default_automation_voice_id": str(getattr(ws, "default_automation_voice_id", "") or ""),
                 },
                 "brand_kit": brand_data,
                 "template": template_data,

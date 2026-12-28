@@ -1157,6 +1157,15 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
         # Synthesize required narration via configured TTS provider
         client.heartbeat(job_id, progress_percent=24, status_label="generating_voice")
         provider_name = voice_cfg.get("provider") or os.getenv("TTS_PROVIDER", "edge_tts")
+        ctx_voice_id = str(voice_cfg.get("voice_id") or "").strip()
+        payload_voice_id = str(payload.get("voice_id") or "").strip()
+        ws_default_voice_id = str(workspace.get("default_automation_voice_id") or "").strip()
+        ws_voice_for_lang = (
+            ws_default_voice_id
+            if ws_default_voice_id and ws_default_voice_id.lower().startswith(f"{language}-")
+            else ""
+        )
+        effective_voice_id = ctx_voice_id or payload_voice_id or ws_voice_for_lang or None
         tts = get_tts_provider(provider_name)
         narration_mp3 = work_dir / "narration.mp3"
         try:
@@ -1164,7 +1173,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 text=full_script,
                 language=language,
                 output_path=narration_mp3,
-                voice_id=voice_cfg.get("voice_id") or None,
+                voice_id=effective_voice_id,
                 speed=float(design.get("narration_speed") or voice_cfg.get("speed") or 1.0),
                 pitch=str(voice_cfg.get("pitch") or "+0Hz"),
             )

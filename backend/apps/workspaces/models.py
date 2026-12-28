@@ -165,6 +165,16 @@ class Workspace(UUIDTimeStampedModel):
             "text-only branded graphics when no licensed visual is available."
         ),
     )
+    default_automation_voice_id = models.CharField(
+        max_length=120,
+        blank=True,
+        default="",
+        help_text=(
+            "Per-workspace default TTS voice ID for future automated Reels "
+            "(e.g., ta-IN-ValluvarNeural or ta-IN-PallaviNeural). "
+            "Applies to future Reels only; manual per-video voice selections remain independent."
+        ),
+    )
 
     class Meta:
         db_table = "np_workspaces"

@@ -43,24 +43,14 @@ import type {
   VideoProject,
   VideoScene,
 } from '../types';
+import {
+  DEFAULT_VOICE_OPTIONS,
+  getVoiceLabelById,
+  pickPreferredVoiceForLanguage,
+  type VoiceOption,
+} from '../data/voices';
 
-interface VoiceOption {
-  id: string;
-  name: string;
-  provider: string;
-  language: LanguageCode;
-  voice_id: string;
-  gender?: string;
-}
-
-const FALLBACK_VOICES: VoiceOption[] = [
-  { id: 'edge-en-f', name: 'Neerja — English Female (Edge TTS)', provider: 'edge_tts', language: 'en', voice_id: 'en-IN-NeerjaNeural' },
-  { id: 'edge-en-m', name: 'Prabhat — English Male (Edge TTS)', provider: 'edge_tts', language: 'en', voice_id: 'en-IN-PrabhatNeural' },
-  { id: 'edge-ta-f', name: 'Pallavi — Tamil Female (Edge TTS)', provider: 'edge_tts', language: 'ta', voice_id: 'ta-IN-PallaviNeural' },
-  { id: 'edge-ta-m', name: 'Valluvar — Tamil Male (Edge TTS)', provider: 'edge_tts', language: 'ta', voice_id: 'ta-IN-ValluvarNeural' },
-  { id: 'edge-hi-f', name: 'Swara — Hindi Female (Edge TTS)', provider: 'edge_tts', language: 'hi', voice_id: 'hi-IN-SwaraNeural' },
-  { id: 'edge-hi-m', name: 'Madhur — Hindi Male (Edge TTS)', provider: 'edge_tts', language: 'hi', voice_id: 'hi-IN-MadhurNeural' },
-];
+const FALLBACK_VOICES: VoiceOption[] = DEFAULT_VOICE_OPTIONS;
 
 const FALLBACK_TEMPLATES: VideoBroadcastTemplate[] = [
   {
@@ -283,13 +273,20 @@ const ACTIVE_RENDER_STATUSES = new Set<string>([
 export function VideoStudioPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const {
+    workspaces,
+    activeWorkspaceId,
     videoProjects,
     articles,
     brandKit,
     backendConnected,
     isDemoMode,
     upsertVideoProject,
+    syncWorkspaceFromApi,
+    setDefaultAutomationVoice,
   } = useAppStore();
+  const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0];
+  const canSetDefaultAutomationVoice =
+    !activeWorkspace || activeWorkspace.role === 'owner' || activeWorkspace.role === 'admin' || isDemoMode;
 
   const requestedProjectId = searchParams.get('projectId') || '';
   const requestedArticleId = searchParams.get('articleId') || '';
@@ -416,6 +413,7 @@ export function VideoStudioPage() {
     project?.id,
     project?.language,
     project?.voiceConfigId,
+    project?.voiceId,
     project?.narrationScript,
     project?.scenes,
     project?.templateId,
@@ -423,13 +421,30 @@ export function VideoStudioPage() {
     project?.outputMediaUrl,
   ]);
 
-  // Ensure default voice matches active language when project has no saved voiceConfigId
+  // Remap fallback edge-* IDs to real persisted VoiceConfiguration UUIDs once voices load,
+  // and default to workspace automation voice when project has no saved voiceConfigId.
   useEffect(() => {
-    if (!selectedVoiceId && voices.length > 0) {
-      const match = voices.find((v) => v.language === language) ?? voices[0];
+    if (voices.length === 0) return;
+    if (selectedVoiceId && selectedVoiceId.startsWith('edge-')) {
+      const fallback = FALLBACK_VOICES.find((v) => v.id === selectedVoiceId);
+      const realMatch = fallback
+        ? voices.find((v) => v.voice_id === fallback.voice_id && !v.id.startsWith('edge-'))
+        : undefined;
+      if (realMatch) {
+        setSelectedVoiceId(realMatch.id);
+        return;
+      }
+    }
+    if (!selectedVoiceId) {
+      const projectVoiceMatch = project?.voiceId
+        ? voices.find((v) => v.voice_id === project.voiceId)
+        : undefined;
+      const match =
+        projectVoiceMatch ??
+        pickPreferredVoiceForLanguage(voices, language, activeWorkspace?.defaultAutomationVoiceId);
       if (match) setSelectedVoiceId(match.id);
     }
-  }, [language, voices, selectedVoiceId]);
+  }, [language, voices, selectedVoiceId, project?.voiceId, activeWorkspace?.defaultAutomationVoiceId]);
 
   // Cycle scene preview when "Preview overlay" is playing
   useEffect(() => {
@@ -607,6 +622,43 @@ export function VideoStudioPage() {
     }
   };
 
+  const resolveSelectedVoiceOption = (): VoiceOption | undefined => {
+    if (!selectedVoiceId) return undefined;
+    const direct = voices.find((v) => v.id === selectedVoiceId);
+    if (direct) return direct;
+    const fallback = FALLBACK_VOICES.find((v) => v.id === selectedVoiceId);
+    if (fallback) {
+      return voices.find((v) => v.voice_id === fallback.voice_id) ?? fallback;
+    }
+    return voices.find((v) => v.voice_id === selectedVoiceId);
+  };
+
+  const handleSetAsDefaultAutomationVoice = async () => {
+    if (!activeWorkspace) return;
+    const chosen = resolveSelectedVoiceOption();
+    if (!chosen?.voice_id) {
+      toast.error('Select a voice first.');
+      return;
+    }
+    if (isDemoMode || !backendConnected) {
+      setDefaultAutomationVoice(chosen.voice_id);
+      toast.success(`Default automation voice set to ${chosen.name} (demo mode).`);
+      return;
+    }
+    setBusy('default-voice');
+    try {
+      const resp = await newspilotApi.workspaces.setDefaultAutomationVoice(activeWorkspace.id, chosen.voice_id);
+      if (resp.data && typeof resp.data === 'object' && 'id' in (resp.data as Record<string, unknown>)) {
+        syncWorkspaceFromApi(resp.data as Record<string, unknown>);
+      }
+      toast.success(`Default automation voice saved: ${chosen.name}. Applies to future automated Reels only.`);
+    } catch (err) {
+      toast.error(extractApiError(err, 'Failed to update default automation voice.').message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleSaveProjectSettings = async () => {
     if (!project) return;
     if (isDemoMode) {
@@ -621,11 +673,16 @@ export function VideoStudioPage() {
         template_id: templateId,
         design_settings: design,
       };
-      if (selectedVoiceId && !selectedVoiceId.startsWith('edge-')) {
-        payload.voice_config = selectedVoiceId;
+      const chosenVoice = resolveSelectedVoiceOption();
+      if (chosenVoice && !chosenVoice.id.startsWith('edge-')) {
+        payload.voice_config = chosenVoice.id;
       }
       const resp = await newspilotApi.videos.update(project.id, payload);
-      upsertVideoProject(mapApiVideoProject(resp.data as Record<string, unknown>));
+      const saved = mapApiVideoProject(resp.data as Record<string, unknown>);
+      upsertVideoProject(saved);
+      if (saved.voiceConfigId) {
+        setSelectedVoiceId(saved.voiceConfigId);
+      }
       toast.success('Broadcast template, design settings, and script saved.');
     } catch (err) {
       toast.error(extractApiError(err, 'Failed to save design settings.').message);
@@ -730,13 +787,15 @@ export function VideoStudioPage() {
     setBusy('render');
     try {
       // Auto-persist latest design settings right before queueing render so MP4 matches preview
-      await newspilotApi.videos.update(project.id, {
+      const chosenVoice = resolveSelectedVoiceOption();
+      const updateResp = await newspilotApi.videos.update(project.id, {
         language,
         narration_script: narrationScript,
         template_id: templateId,
         design_settings: design,
-        ...(selectedVoiceId && !selectedVoiceId.startsWith('edge-') ? { voice_config: selectedVoiceId } : {}),
+        ...(chosenVoice && !chosenVoice.id.startsWith('edge-') ? { voice_config: chosenVoice.id } : {}),
       });
+      const updatedProj = mapApiVideoProject(updateResp.data as Record<string, unknown>);
 
       const resp = isRetry
         ? await newspilotApi.videos.retry(project.id, { dry_run: dryRun })
@@ -745,7 +804,7 @@ export function VideoStudioPage() {
       const rawJob = data.job && typeof data.job === 'object' ? (data.job as Record<string, unknown>) : null;
       lastFetchedMediaForRef.current = null;
       upsertVideoProject({
-        ...project,
+        ...updatedProj,
         templateId,
         designSettings: design,
         language,
@@ -2315,7 +2374,11 @@ export function VideoStudioPage() {
                         onChange={(e) => {
                           const nextLang = e.target.value as LanguageCode;
                           setLanguage(nextLang);
-                          const match = voices.find((v) => v.language === nextLang);
+                          const match = pickPreferredVoiceForLanguage(
+                            voices,
+                            nextLang,
+                            activeWorkspace?.defaultAutomationVoiceId
+                          );
                           if (match) setSelectedVoiceId(match.id);
                         }}
                         className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-white dark:bg-[#081225] px-3 py-2 text-xs"
@@ -2326,7 +2389,7 @@ export function VideoStudioPage() {
                       </select>
                     </div>
                     <div>
-                      <label className="block text-xs font-medium text-slate-500 mb-1.5">AI Voice</label>
+                      <label className="block text-xs font-medium text-slate-500 mb-1.5">AI Voice (this video)</label>
                       <select
                         value={selectedVoiceId}
                         onChange={(e) => setSelectedVoiceId(e.target.value)}
@@ -2338,6 +2401,24 @@ export function VideoStudioPage() {
                           </option>
                         ))}
                       </select>
+                      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                        <span>
+                          Workspace default:{' '}
+                          <span className="font-mono text-slate-700 dark:text-slate-300">
+                            {getVoiceLabelById(voices, activeWorkspace?.defaultAutomationVoiceId)}
+                          </span>
+                        </span>
+                        {canSetDefaultAutomationVoice && (
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => void handleSetAsDefaultAutomationVoice()}
+                            className="text-[#1259E8] font-medium hover:underline disabled:opacity-45"
+                          >
+                            {busy === 'default-voice' ? 'Saving default…' : 'Set as default automation voice'}
+                          </button>
+                        )}
+                      </div>
                     </div>
                     <div>
                       <label className="block text-[11px] font-medium text-slate-500 mb-1">

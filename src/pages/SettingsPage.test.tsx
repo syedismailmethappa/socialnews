@@ -320,3 +320,82 @@ test('SettingsPage renders all 8 Media Discovery Providers toggles and reflects 
   }
 });
 
+test('SettingsPage renders persisted Default Automation Voice and pickPreferredVoiceForLanguage respects Valluvar', async () => {
+  const { SettingsPage } = await import('./SettingsPage');
+  const { useAppStore, mapApiWorkspace } = await import('../stores/useAppStore');
+  const { DEFAULT_VOICE_OPTIONS, pickPreferredVoiceForLanguage } = await import('../data/voices');
+
+  const mapped = mapApiWorkspace({
+    ...sampleWorkspacePayload,
+    default_automation_voice_id: 'ta-IN-ValluvarNeural',
+  });
+  assert.equal(mapped.defaultAutomationVoiceId, 'ta-IN-ValluvarNeural');
+
+  // Helper prefers persisted workspace default (Valluvar) over alphabetical Pallavi for Tamil,
+  // while keeping English default unaffected.
+  assert.equal(
+    pickPreferredVoiceForLanguage(DEFAULT_VOICE_OPTIONS, 'ta', mapped.defaultAutomationVoiceId)?.voice_id,
+    'ta-IN-ValluvarNeural'
+  );
+  assert.equal(
+    pickPreferredVoiceForLanguage(DEFAULT_VOICE_OPTIONS, 'en', mapped.defaultAutomationVoiceId)?.voice_id,
+    'en-IN-NeerjaNeural'
+  );
+  assert.equal(
+    pickPreferredVoiceForLanguage(DEFAULT_VOICE_OPTIONS, 'ta', '')?.voice_id,
+    'ta-IN-PallaviNeural'
+  );
+
+  const origUseSyncExternalStore = React.useSyncExternalStore;
+  const origWindow = globalWithMeta.window;
+  useAppStore.setState({
+    authStatus: 'authenticated',
+    isDemoMode: false,
+    backendConnected: true,
+    workspaces: [mapped],
+    activeWorkspaceId: mapped.id,
+  });
+  React.useSyncExternalStore = ((subscribe, getSnapshot) =>
+    origUseSyncExternalStore(subscribe, getSnapshot, getSnapshot)) as typeof React.useSyncExternalStore;
+  globalWithMeta.window = {
+    innerWidth: 1440,
+    innerHeight: 900,
+    localStorage: {
+      getItem: () => mapped.id,
+      setItem: () => {},
+      removeItem: () => {},
+      clear: () => {},
+      key: () => null,
+      length: 1,
+    } satisfies Storage,
+    matchMedia: () =>
+      ({
+        matches: false,
+        media: '',
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      }) as MediaQueryList,
+  } as unknown as typeof globalWithMeta.window;
+
+  try {
+    const html = renderToStaticMarkup(
+      React.createElement(MemoryRouter, { initialEntries: ['/settings'] }, React.createElement(SettingsPage))
+    );
+    assert.ok(html.includes('Default Automation Voice'), 'Expected Default Automation Voice heading/label');
+    assert.ok(
+      /<select[^>]*name="default_automation_voice_id"[^>]*>/i.test(html),
+      'Expected select[name="default_automation_voice_id"] dropdown'
+    );
+    assert.ok(
+      /<option[^>]*value="ta-IN-ValluvarNeural"[^>]*selected(?:=""|(?:\s|>))/i.test(html),
+      'Expected ta-IN-ValluvarNeural option to be selected from persisted workspace state'
+    );
+  } finally {
+    React.useSyncExternalStore = origUseSyncExternalStore;
+    globalWithMeta.window = origWindow;
+  }
+});
