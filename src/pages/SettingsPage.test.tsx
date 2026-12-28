@@ -238,3 +238,85 @@ test('stale loadUserWorkspaces response cannot overwrite a newer syncWorkspaceFr
     apiMod.apiClient.get = origGet;
   }
 });
+
+test('SettingsPage renders all 8 Media Discovery Providers toggles and reflects persisted boolean state', async () => {
+  const { SettingsPage } = await import('./SettingsPage');
+  const { useAppStore, mapApiWorkspace } = await import('../stores/useAppStore');
+
+  // Defaults keep optional providers and text-only fallback OFF while Wikimedia stays ON
+  const defaultMapped = mapApiWorkspace(sampleWorkspacePayload);
+  assert.equal(defaultMapped.enableWikimediaCommons, true);
+  assert.equal(defaultMapped.enablePexels, false);
+  assert.equal(defaultMapped.enableUnsplash, false);
+  assert.equal(defaultMapped.enableNasaMedia, false);
+  assert.equal(defaultMapped.enableStockVideoFallback, false);
+  assert.equal(defaultMapped.enableIllustrativePhotoFallback, false);
+  assert.equal(defaultMapped.enableAiIllustrationFallback, false);
+  assert.equal(defaultMapped.enableTextOnlyFallback, false);
+
+  const customMapped = mapApiWorkspace({
+    ...sampleWorkspacePayload,
+    enable_wikimedia_commons: true,
+    enable_pexels: true,
+    enable_unsplash: false,
+    enable_nasa_media: true,
+    enable_stock_video_fallback: true,
+    enable_illustrative_photo_fallback: true,
+    enable_ai_illustration_fallback: false,
+    enable_text_only_fallback: false,
+  });
+
+  const origUseSyncExternalStore = React.useSyncExternalStore;
+  const origWindow = globalWithMeta.window;
+  useAppStore.setState({
+    authStatus: 'authenticated',
+    isDemoMode: false,
+    backendConnected: true,
+    workspaces: [customMapped],
+    activeWorkspaceId: customMapped.id,
+  });
+  React.useSyncExternalStore = ((subscribe, getSnapshot) =>
+    origUseSyncExternalStore(subscribe, getSnapshot, getSnapshot)) as typeof React.useSyncExternalStore;
+  globalWithMeta.window = {
+    innerWidth: 1440,
+    innerHeight: 900,
+    localStorage: {
+      getItem: () => customMapped.id,
+      setItem: () => {},
+      removeItem: () => {},
+      clear: () => {},
+      key: () => null,
+      length: 1,
+    } satisfies Storage,
+    matchMedia: () =>
+      ({
+        matches: false,
+        media: '',
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      }) as MediaQueryList,
+  } as unknown as typeof globalWithMeta.window;
+
+  try {
+    const html = renderToStaticMarkup(
+      React.createElement(MemoryRouter, { initialEntries: ['/settings'] }, React.createElement(SettingsPage))
+    );
+    assert.ok(html.includes('Media Discovery Providers'), 'Expected Media Discovery Providers heading');
+    assertCheckboxChecked(html, 'enable_wikimedia_commons', true, 'media-providers');
+    assertCheckboxChecked(html, 'enable_pexels', true, 'media-providers');
+    assertCheckboxChecked(html, 'enable_unsplash', false, 'media-providers');
+    assertCheckboxChecked(html, 'enable_nasa_media', true, 'media-providers');
+    assertCheckboxChecked(html, 'enable_stock_video_fallback', true, 'media-providers');
+    assertCheckboxChecked(html, 'enable_illustrative_photo_fallback', true, 'media-providers');
+    assertCheckboxChecked(html, 'enable_ai_illustration_fallback', false, 'media-providers');
+    assertCheckboxChecked(html, 'enable_text_only_fallback', false, 'media-providers');
+  } finally {
+    React.useSyncExternalStore = origUseSyncExternalStore;
+    globalWithMeta.window = origWindow;
+  }
+});
+

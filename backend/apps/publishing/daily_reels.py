@@ -412,11 +412,12 @@ def select_batch_articles(
     lookback_days: int = 3,
     now: datetime | None = None,
     require_cleared_rights: bool = False,
+    selection_stats: dict[str, Any] | None = None,
 ) -> list[NewsArticle]:
     """
     Select up to `limit` unique, eligible, non-repeated stories.
     Prevents duplicates and excludes stories already assigned in recent DailyReelSlots.
-    When `require_cleared_rights=True`, attempts licensed Wikimedia discovery where
+    When `require_cleared_rights=True`, attempts licensed visual discovery where
     appropriate and excludes articles whose effective publishing rights remain unresolved.
     """
     del batch
@@ -496,11 +497,15 @@ def select_batch_articles(
             continue
         if art.canonical_url and art.canonical_url in used_urls:
             continue
-        eligible, _ = is_article_eligible_for_auto_reel(art)
+        eligible, elig_reason = is_article_eligible_for_auto_reel(art)
         if not eligible:
+            if selection_stats is not None:
+                selection_stats.setdefault("skipped", []).append(
+                    {"article_id": str(art.id), "title": art.title[:80], "reason": elig_reason}
+                )
             continue
         if require_cleared_rights:
-            rights_ok, _ = check_article_rights_for_publishing(art)
+            rights_ok, rights_reason = check_article_rights_for_publishing(art)
             if not rights_ok:
                 eff_rights = get_article_effective_rights_status(art)
                 if (
@@ -509,9 +514,30 @@ def select_batch_articles(
                     and bool(getattr(workspace, "auto_approve_verified_cc_images", False))
                 ):
                     _discover_wikimedia_if_needed(workspace, art)
-                    rights_ok, _ = check_article_rights_for_publishing(art)
+                    rights_ok, rights_reason = check_article_rights_for_publishing(art)
             if not rights_ok:
-                continue
+                # Only allow automatic text-only fallback when the workspace owner explicitly enabled it.
+                if bool(getattr(workspace, "enable_text_only_fallback", False)) and get_article_effective_rights_status(art) != "rejected":
+                    art.text_only_approved = True
+                    art.text_only_reason = "Workspace owner enabled automatic text-only fallback when no licensed visual was available."
+                    art.image_visual_type = "text_only"
+                    art.image_rights_status = "text_only_approved"
+                    art.save(
+                        update_fields=[
+                            "text_only_approved",
+                            "text_only_reason",
+                            "image_visual_type",
+                            "image_rights_status",
+                            "updated_at",
+                        ]
+                    )
+                    rights_ok = True
+                else:
+                    if selection_stats is not None:
+                        selection_stats.setdefault("skipped", []).append(
+                            {"article_id": str(art.id), "title": art.title[:80], "reason": rights_reason}
+                        )
+                    continue
         selected.append(art)
         used_article_ids.add(art.id)
         if art.content_hash:
@@ -806,6 +832,8 @@ def _pick_tamil_voice(workspace: Workspace) -> VoiceConfiguration | None:
 
 
 def _discover_wikimedia_if_needed(workspace: Workspace, article: NewsArticle) -> None:
+    from apps.news.media_providers import discover_multi_source_visual, has_extra_media_providers_enabled
+
     rights_status = get_article_effective_rights_status(article)
     if (
         getattr(workspace, "auto_discover_licensed_images", True)
@@ -813,10 +841,13 @@ def _discover_wikimedia_if_needed(workspace: Workspace, article: NewsArticle) ->
         and rights_status not in {"authorized", "text_only_approved"}
     ):
         try:
-            discover_and_apply_licensed_image(article, timeout=8, validate_remote_bytes=True)
+            if has_extra_media_providers_enabled(workspace):
+                discover_multi_source_visual(article, timeout=8, validate_remote_bytes=True)
+            else:
+                discover_and_apply_licensed_image(article, timeout=8, validate_remote_bytes=True)
             article.refresh_from_db()
         except Exception as exc:
-            logger.warning("Wikimedia discovery skipped for article %s: %s", article.id, exc)
+            logger.warning("Licensed media discovery skipped for article %s: %s", article.id, exc)
 
 
 def _ensure_tamil_summary(article: NewsArticle) -> NewsSummary | None:
@@ -1050,6 +1081,7 @@ def prepare_cycle_content(
     image_quota = min(target_image_quota, calendar_image_quota)
 
     # Select distinct verified stories — 1 per slot (default 3 distinct stories per cycle)
+    selection_stats: dict[str, Any] = {"skipped": []}
     articles = select_batch_articles(
         workspace,
         DailyReelSlot.Batch.ROLLING,
@@ -1057,6 +1089,7 @@ def prepare_cycle_content(
         slot_date_ist=target_date,
         now=check_now,
         require_cleared_rights=True,
+        selection_stats=selection_stats,
     )
 
     prepared_reels = 0
@@ -1132,8 +1165,16 @@ def prepare_cycle_content(
             updated_slots.append({"slot_id": str(slot.id), "post_type": slot.post_type, "slot_time_ist": slot.slot_time_ist, "status": slot.status, "reason": slot.skip_or_error_reason})
             continue
         if idx >= len(articles):
+            skipped_items = selection_stats.get("skipped") or []
+            if skipped_items:
+                top_reason = str(skipped_items[0].get("reason") or "")[:160]
+                slot.skip_or_error_reason = (
+                    f"No eligible unique verified article with cleared visual rights "
+                    f"({len(skipped_items)} candidate(s) skipped; e.g., {top_reason})."
+                )[:300]
+            else:
+                slot.skip_or_error_reason = "No eligible unique verified article available for this cycle slot."
             slot.status = DailyReelSlot.Status.SKIPPED
-            slot.skip_or_error_reason = "No eligible unique verified article available for this cycle slot."
             slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
             skipped_count += 1
             updated_slots.append({"slot_id": str(slot.id), "post_type": slot.post_type, "slot_time_ist": slot.slot_time_ist, "status": slot.status, "reason": slot.skip_or_error_reason})

@@ -43,6 +43,7 @@ class DownloadedAsset:
 
 
 _ALLOWED_IMAGE_MIMES = {"image/jpeg", "image/jpg", "image/png", "image/webp"}
+_ALLOWED_VIDEO_MIMES = {"video/mp4", "application/octet-stream"}
 _MIN_IMAGE_WIDTH = 200
 _MIN_IMAGE_HEIGHT = 120
 _MAX_IMAGE_PIXELS = 40_000_000
@@ -142,13 +143,18 @@ def download_secure_asset(
                 )
 
         # Pin resolved IP check via response peer socket check after connecting
+        accept_header = (
+            "image/webp,image/png,image/jpeg,image/*;q=0.9,*/*;q=0.5"
+            if (allowed_formats & {"png", "jpg", "webp"})
+            else (
+                "video/mp4,video/*;q=0.9,*/*;q=0.5"
+                if "mp4" in allowed_formats
+                else "audio/*,*/*;q=0.8"
+            )
+        )
         req_headers = {
             "User-Agent": "Mozilla/5.0 (compatible; NewsPilotAI-Worker/1.0; +https://newspilot.ai)",
-            "Accept": (
-                "image/webp,image/png,image/jpeg,image/*;q=0.9,*/*;q=0.5"
-                if allowed_formats & {"png", "jpg", "webp"}
-                else "audio/*,*/*;q=0.8"
-            ),
+            "Accept": accept_header,
         }
         with requests.get(
             current_url,
@@ -187,6 +193,8 @@ def download_secure_asset(
             content_type = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             if (allowed_formats & {"png", "jpg", "webp"}) and content_type and content_type not in _ALLOWED_IMAGE_MIMES:
                 raise UnsafeMediaError(f"Unsupported image Content-Type '{content_type}'.")
+            if ("mp4" in allowed_formats) and not (allowed_formats & {"png", "jpg", "webp"}) and content_type and content_type not in _ALLOWED_VIDEO_MIMES:
+                raise UnsafeMediaError(f"Unsupported video Content-Type '{content_type}'.")
 
             chunks: list[bytes] = []
             total = 0

@@ -111,9 +111,13 @@ def _build_caption(article: dict[str, Any], brand_name: str, default_hashtags: l
     source_line = f"Source: {article.get('publisher_name', 'Verified news desk')}"
     credit = (article.get("image_credit") or "").strip()
     lic_type = (article.get("image_license_type") or "").strip()
+    visual_label_ta = (article.get("visual_label_ta") or "").strip()
     attr_line = ""
     if not article.get("text_only_approved") and credit:
-        attr_line = f"Photo: {credit}" + (f" ({lic_type})" if lic_type else "")
+        attr_prefix = "" if credit.lower().startswith(("photo", "video", "image", "ai ")) else "Photo: "
+        attr_line = f"{attr_prefix}{credit}" + (f" ({lic_type})" if lic_type else "")
+        if visual_label_ta:
+            attr_line = f"{visual_label_ta} • {attr_line}"
     if not caption:
         parts = [
             article.get("headline", "").strip(),
@@ -218,6 +222,7 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                     warnings.append(bg_warn)
 
                 out_png = work_dir / f"carousel_slide_{idx:02d}.png"
+                is_ill = (bg_path is None) or (str(art.get("image_visual_type") or "actual").lower() not in {"actual", ""})
                 render_news_graphic(
                     out_png,
                     width=width,
@@ -234,7 +239,9 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                     brand_accent=brand_accent,
                     background_image_path=bg_path,
                     logo_path=logo_path,
-                    is_illustrative=bg_path is None,
+                    is_illustrative=is_ill,
+                    visual_label_ta="" if bg_path is None else str(art.get("visual_label_ta") or ""),
+                    image_credit="" if bg_path is None else str(art.get("image_credit") or ""),
                 )
 
                 pub_id = f"{job_id}_slide_{idx:02d}"
@@ -308,8 +315,8 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 art_lang = "ta" if is_rolling_24_7 else (art.get("language") or language)
                 photo_credit = "" if (is_text_only or bg_path is None) else (art.get("image_credit") or "").strip()
                 src_label = art.get("publisher_name") or "Verified Source"
-                if photo_credit:
-                    src_label = f"{src_label}  |  Photo: {photo_credit[:38]}"
+                visual_label_ta = "" if (is_text_only or bg_path is None) else str(art.get("visual_label_ta") or "").strip()
+                is_ill = (bg_path is None) or (str(art.get("image_visual_type") or "actual").lower() not in {"actual", ""})
 
                 render_news_graphic(
                     out_png,
@@ -327,7 +334,9 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                     brand_accent=brand_accent,
                     background_image_path=bg_path,
                     logo_path=logo_path,
-                    is_illustrative=bg_path is None,
+                    is_illustrative=is_ill,
+                    visual_label_ta=visual_label_ta,
+                    image_credit=photo_credit,
                 )
 
                 pub_id = f"{job_id}_img_{idx:02d}"

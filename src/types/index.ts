@@ -54,6 +54,14 @@ export interface Workspace {
   preferredCategories?: string[];
   autoDiscoverLicensedImages?: boolean;
   autoApproveVerifiedCcImages?: boolean;
+  enableWikimediaCommons?: boolean;
+  enablePexels?: boolean;
+  enableUnsplash?: boolean;
+  enableNasaMedia?: boolean;
+  enableStockVideoFallback?: boolean;
+  enableIllustrativePhotoFallback?: boolean;
+  enableAiIllustrationFallback?: boolean;
+  enableTextOnlyFallback?: boolean;
   scheduleMode?: 'rolling_24_7' | 'fixed_batches';
   cycleIntervalMinutes?: number;
   cycleStartTimeIst?: string;
@@ -70,6 +78,33 @@ export interface Workspace {
   autoPrepareIgContainers?: boolean;
   maxMissedCyclesPerTick?: number;
   role: 'owner' | 'admin' | 'editor' | 'viewer';
+}
+
+export interface MediaProviderStatusItem {
+  id: string;
+  name: string;
+  enabled: boolean;
+  configured: boolean;
+  available: boolean;
+  requires_key: boolean;
+  required_env: string[];
+  visual_kind: 'actual' | 'illustrative' | 'ai_illustration';
+  license_summary: string;
+  attribution_required: boolean;
+}
+
+export interface MediaProviderStatusResponse {
+  workspace_id: string;
+  auto_discover_licensed_images: boolean;
+  auto_approve_verified_cc_images: boolean;
+  fallbacks: {
+    enable_illustrative_photo_fallback: boolean;
+    enable_stock_video_fallback: boolean;
+    enable_ai_illustration_fallback: boolean;
+    enable_text_only_fallback: boolean;
+  };
+  gemini_search_metadata_available: boolean;
+  providers: MediaProviderStatusItem[];
 }
 
 export interface BrandKit {

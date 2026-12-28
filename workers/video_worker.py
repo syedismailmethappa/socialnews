@@ -44,6 +44,7 @@ if __package__:
     from .safe_media import (
         MAX_AUDIO_BYTES,
         MAX_IMAGE_BYTES,
+        MAX_VIDEO_BYTES,
         UnsafeMediaError,
         download_secure_asset,
         fetch_og_image_candidates,
@@ -79,6 +80,7 @@ else:
     from safe_media import (
         MAX_AUDIO_BYTES,
         MAX_IMAGE_BYTES,
+        MAX_VIDEO_BYTES,
         UnsafeMediaError,
         download_secure_asset,
         fetch_og_image_candidates,
@@ -580,6 +582,7 @@ def _build_scene_clip_filter_graph(
     scene_idx: int,
     stage_idx: int | None = None,
     badge_idx: int | None = None,
+    stage_is_video: bool = False,
     transition_style: str = "crossfade",
     is_closing: bool = False,
 ) -> tuple[str, float, int]:
@@ -591,28 +594,32 @@ def _build_scene_clip_filter_graph(
     frames = max(60, int(round(dur * TARGET_FPS)))
     fade_out_start = max(0.25, dur - 0.35)
 
-    # Alternate 4 subtle Ken Burns motion curves so consecutive scenes feel dynamic
+    # Alternate 4 subtle Ken Burns zoom/pan/parallax motion curves for dynamic visuals
     mode = scene_idx % 4
     if is_closing:
         zoom_expr = "min(zoom+0.00045,1.045)"
         x_expr = "iw/2-(iw/zoom/2)"
         y_expr = "ih/2-(ih/zoom/2)"
     elif mode == 1:
-        zoom_expr = "min(zoom+0.00070,1.085)"
+        # Smooth zoom-in with slight upward drift
+        zoom_expr = "min(zoom+0.00072,1.09)"
         x_expr = "iw/2-(iw/zoom/2)"
-        y_expr = "ih/2-(ih/zoom/2)"
+        y_expr = f"(ih-ih/zoom)*(0.52-0.18*(on/{frames}))"
     elif mode == 2:
-        zoom_expr = "if(lte(zoom,1.0),1.085,max(1.001,zoom-0.00065))"
-        x_expr = f"(iw-iw/zoom)*0.22+(iw-iw/zoom)*0.56*(on/{frames})"
+        # Smooth zoom-out with horizontal pan left->right
+        zoom_expr = "if(lte(zoom,1.0),1.09,max(1.001,zoom-0.00068))"
+        x_expr = f"(iw-iw/zoom)*0.20+(iw-iw/zoom)*0.60*(on/{frames})"
         y_expr = "ih/2-(ih/zoom/2)"
     elif mode == 3:
-        zoom_expr = "min(zoom+0.00060,1.075)"
-        x_expr = f"(iw-iw/zoom)*0.78-(iw-iw/zoom)*0.56*(on/{frames})"
-        y_expr = "ih/2-(ih/zoom/2)"
+        # Smooth zoom-in with horizontal pan right->left
+        zoom_expr = "min(zoom+0.00062,1.08)"
+        x_expr = f"(iw-iw/zoom)*0.80-(iw-iw/zoom)*0.60*(on/{frames})"
+        y_expr = f"(ih-ih/zoom)*(0.38+0.14*(on/{frames}))"
     else:
-        zoom_expr = "min(zoom+0.00055,1.065)"
+        # Gentle parallax zoom-out from upper third
+        zoom_expr = "if(lte(zoom,1.0),1.075,max(1.001,zoom-0.00050))"
         x_expr = "iw/2-(iw/zoom/2)"
-        y_expr = "(ih-ih/zoom)*0.36"
+        y_expr = f"(ih-ih/zoom)*(0.32+0.20*(on/{frames}))"
 
     sy0, sy1 = ZONE_MEDIA_STAGE
     stage_w = CONTENT_WIDTH
@@ -635,18 +642,33 @@ def _build_scene_clip_filter_graph(
 
     cur = "[bg]"
     if stage_idx is not None:
-        chains.append(
-            _build_filter_chain(
-                f"[{stage_idx}:v]",
-                [
-                    f"scale={stage_w * 2}:{stage_h * 2}",
-                    f"zoompan=z='{zoom_expr}':d={frames}:x='{x_expr}':y='{y_expr}':"
-                    f"s={stage_w}x{stage_h}:fps={TARGET_FPS}",
-                    "format=rgba",
-                ],
-                "[stg]",
+        if stage_is_video:
+            chains.append(
+                _build_filter_chain(
+                    f"[{stage_idx}:v]",
+                    [
+                        f"scale={stage_w}:{stage_h}:force_original_aspect_ratio=increase",
+                        f"crop={stage_w}:{stage_h}",
+                        f"fps={TARGET_FPS}",
+                        "setpts=PTS-STARTPTS",
+                        "format=rgba",
+                    ],
+                    "[stg]",
+                )
             )
-        )
+        else:
+            chains.append(
+                _build_filter_chain(
+                    f"[{stage_idx}:v]",
+                    [
+                        f"scale={stage_w * 2}:{stage_h * 2}",
+                        f"zoompan=z='{zoom_expr}':d={frames}:x='{x_expr}':y='{y_expr}':"
+                        f"s={stage_w}x{stage_h}:fps={TARGET_FPS}",
+                        "format=rgba",
+                    ],
+                    "[stg]",
+                )
+            )
         chains.append(
             _build_filter_chain(
                 [cur, "[stg]"],
@@ -730,12 +752,13 @@ def _render_animated_scene_clip(
     scene_idx: int,
     badge_png: Path | None = None,
     stage_png: Path | None = None,
+    stage_is_video: bool = False,
     transition_style: str = "crossfade",
     is_closing: bool = False,
 ) -> None:
     """
     Compose a single broadcast scene clip (1080x1920 @ 30 FPS) with:
-      - Smooth Ken Burns zoom & gentle pan inside the dedicated 952x690 visual media stage
+      - Smooth Ken Burns zoom/pan/parallax OR looped portrait stock footage (-an) inside 952x690 stage
       - Subtle ambient studio background motion
       - Sliding localized category badge entrance (cubic ease-out from left)
       - Smooth fade-in headline/lower-third overlay (and gentle upward glide on closing CTA card)
@@ -747,7 +770,10 @@ def _render_animated_scene_clip(
     stage_idx = None
     badge_idx = None
     if stage_png and stage_png.exists():
-        inputs.extend(["-i", str(stage_png)])
+        if stage_is_video:
+            inputs.extend(["-stream_loop", "-1", "-t", f"{dur:.3f}", "-i", str(stage_png)])
+        else:
+            inputs.extend(["-i", str(stage_png)])
         stage_idx = next_in
         next_in += 1
     if badge_png and badge_png.exists():
@@ -760,6 +786,7 @@ def _render_animated_scene_clip(
         scene_idx=scene_idx,
         stage_idx=stage_idx,
         badge_idx=badge_idx,
+        stage_is_video=stage_is_video,
         transition_style=transition_style,
         is_closing=is_closing,
     )
@@ -1260,9 +1287,17 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 ).strip()
                 raw_lic = str(scene.get("image_license") or (linked_art.get("image_license") if linked_art else "") or "").strip()
                 photo_credit = verified_credit or raw_lic
-                bg_photo_path, bg_warn, diag_status, diag_reason = _try_download_diag(
-                    chosen_url, cache_dir, IMAGE_FORMATS, MAX_IMAGE_BYTES
+                is_stock_video_scene = (
+                    str(scene.get("image_media_type") or (linked_art.get("image_media_type") if linked_art else "") or "image").lower() == "video"
+                    and chosen_url.startswith("https://")
+                    and str(scene.get("image_rights_status") or "").lower() == "authorized"
                 )
+                if is_stock_video_scene:
+                    bg_photo_path, bg_warn, diag_status, diag_reason = None, "", "video_pending", ""
+                else:
+                    bg_photo_path, bg_warn, diag_status, diag_reason = _try_download_diag(
+                        chosen_url, cache_dir, IMAGE_FORMATS, MAX_IMAGE_BYTES
+                    )
                 if bg_warn:
                     warnings.append(bg_warn)
 
@@ -1339,15 +1374,43 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                     raw_badge_cat = "sports"
             badge_label = str(raw_badge_cat or design["default_badge"]).replace("_", " ")
 
-            stage_path, used_real_photo, src_dims = render_media_stage_layer(
-                stage_png,
-                design=design,
-                scene_index=idx,
-                background_image_path=None if scene_text_only else render_photo_path,
-                category_label=badge_label,
-                language=language,
-            )
-            if not scene_text_only and render_photo_path and not used_real_photo:
+            sc_media_type = str(scene.get("image_media_type") or (linked_art.get("image_media_type") if linked_art else "") or "image").lower()
+            sc_visual_label_ta = "" if scene_text_only else str(scene.get("visual_label_ta") or (linked_art.get("visual_label_ta") if linked_art else "") or "").strip()
+            stage_is_video = False
+            stock_video_path: Path | None = None
+            if (
+                not scene_text_only
+                and sc_media_type == "video"
+                and chosen_url.startswith("https://")
+                and str(scene.get("image_rights_status") or "").lower() == "authorized"
+            ):
+                stock_vid, sv_warn, _sv_status, sv_reason = _try_download_diag(
+                    chosen_url, cache_dir, {"mp4"}, MAX_VIDEO_BYTES
+                )
+                if stock_vid and stock_vid.exists():
+                    stock_video_path = stock_vid
+                    stage_path = stock_vid
+                    stage_is_video = True
+                    used_real_photo = True
+                    downloaded_ok = True
+                    diag_status = "rendered"
+                    diag_reason = ""
+                elif sv_warn:
+                    warnings.append(sv_warn)
+                    diag_reason = sv_reason
+
+            if not stage_is_video:
+                stage_path, used_real_photo, src_dims = render_media_stage_layer(
+                    stage_png,
+                    design=design,
+                    scene_index=idx,
+                    background_image_path=None if scene_text_only else render_photo_path,
+                    category_label=badge_label,
+                    language=language,
+                )
+            else:
+                src_dims = (1080, 1920)
+            if not scene_text_only and not stage_is_video and render_photo_path and not used_real_photo:
                 diag_status = "download_failed"
                 diag_reason = "Downloaded image could not be rendered onto the media stage; fell back to broadcast graphic."
 
@@ -1390,6 +1453,8 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                     "source_article_id": sc_article_id,
                     "origin": origin,
                     "image_source": sc_image_source,
+                    "media_type": "video" if stage_is_video else "image",
+                    "visual_label_ta": sc_visual_label_ta if used_real_photo else "",
                     "source_url": "" if scene_text_only else chosen_url,
                     "source_page_url": sc_source_page if used_real_photo else "",
                     "license_url": sc_license_url if used_real_photo else "",
@@ -1405,7 +1470,11 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                         else ("" if used_real_photo else (diag_reason or "No licensed image available."))
                     ),
                     "photo_credit": "" if scene_text_only else (photo_credit if used_real_photo else ""),
-                    "file_bytes": 0 if scene_text_only else (bg_photo_path.stat().st_size if (bg_photo_path and bg_photo_path.exists()) else 0),
+                    "file_bytes": 0 if scene_text_only else (
+                        stock_video_path.stat().st_size
+                        if (stage_is_video and stock_video_path and stock_video_path.exists())
+                        else (bg_photo_path.stat().st_size if (bg_photo_path and bg_photo_path.exists()) else 0)
+                    ),
                     "dimensions": "" if scene_text_only else (f"{final_dims[0]}x{final_dims[1]}" if final_dims[0] and final_dims[1] else ""),
                 }
             )
@@ -1414,7 +1483,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 bg_png,
                 design=design,
                 scene_index=idx,
-                background_image_path=render_photo_path if used_real_photo else None,
+                background_image_path=(render_photo_path if (used_real_photo and not stage_is_video) else None),
             )
             render_scene_badge_layer(
                 badge_png,
@@ -1439,6 +1508,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 is_hook=(idx == 1),
                 logo_path=logo_path,
                 photo_credit=photo_credit if used_real_photo else "",
+                visual_label_ta=sc_visual_label_ta if used_real_photo else "",
                 has_media_stage_cutout=True,
             )
 
@@ -1451,6 +1521,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 scene_idx=idx,
                 badge_png=badge_png,
                 stage_png=stage_path,
+                stage_is_video=stage_is_video,
                 transition_style=transition_style,
                 is_closing=False,
             )

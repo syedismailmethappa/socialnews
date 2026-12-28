@@ -4,7 +4,7 @@ import { LogOut, Plus, Save } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAppStore } from '../stores/useAppStore';
 import { extractApiError, newspilotApi } from '../services/api';
-import type { AutomationMode, LanguageCode } from '../types';
+import type { AutomationMode, LanguageCode, MediaProviderStatusResponse } from '../types';
 
 export function SettingsPage() {
   const {
@@ -27,11 +27,13 @@ export function SettingsPage() {
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0];
   const [confirmAutoOpen, setConfirmAutoOpen] = useState(false);
   const [confirmAutoCcOpen, setConfirmAutoCcOpen] = useState(false);
+  const [confirmTextOnlyFallbackOpen, setConfirmTextOnlyFallbackOpen] = useState(false);
   const [confirmReelPipelineOpen, setConfirmReelPipelineOpen] = useState(false);
   const [confirm247Open, setConfirm247Open] = useState(false);
   const [confirmReelAutoApproveOpen, setConfirmReelAutoApproveOpen] = useState(false);
   const [updatingMode, setUpdatingMode] = useState(false);
   const [updatingImagePolicy, setUpdatingImagePolicy] = useState(false);
+  const [providerStatus, setProviderStatus] = useState<MediaProviderStatusResponse | null>(null);
   const [updatingReelPolicy, setUpdatingReelPolicy] = useState(false);
   const [scheduleMode, setScheduleMode] = useState<'rolling_24_7' | 'fixed_batches'>('rolling_24_7');
   const [cycleIntervalMinutes, setCycleIntervalMinutes] = useState(120);
@@ -70,6 +72,27 @@ export function SettingsPage() {
       void loadUserWorkspaces();
     }
   }, [authStatus, loadUserWorkspaces]);
+
+  useEffect(() => {
+    if (authStatus !== 'authenticated' || !activeWorkspace?.id) {
+      setProviderStatus(null);
+      return;
+    }
+    let cancelled = false;
+    void newspilotApi.workspaces
+      .mediaProviderStatus(activeWorkspace.id)
+      .then((resp) => {
+        if (!cancelled && resp.data && typeof resp.data === 'object') {
+          setProviderStatus(resp.data as MediaProviderStatusResponse);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setProviderStatus(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authStatus, activeWorkspace?.id]);
 
   useEffect(() => {
     setWsName(activeWorkspace?.name || '');
@@ -129,7 +152,18 @@ export function SettingsPage() {
   };
 
   const applyLicensedImagePolicy = async (
-    patch: { auto_discover_licensed_images?: boolean; auto_approve_verified_cc_images?: boolean },
+    patch: {
+      auto_discover_licensed_images?: boolean;
+      auto_approve_verified_cc_images?: boolean;
+      enable_wikimedia_commons?: boolean;
+      enable_pexels?: boolean;
+      enable_unsplash?: boolean;
+      enable_nasa_media?: boolean;
+      enable_stock_video_fallback?: boolean;
+      enable_illustrative_photo_fallback?: boolean;
+      enable_ai_illustration_fallback?: boolean;
+      enable_text_only_fallback?: boolean;
+    },
     confirmed = false
   ) => {
     if (!activeWorkspace || updatingImagePolicy) return;
@@ -144,8 +178,16 @@ export function SettingsPage() {
           syncWorkspaceFromApi(resp.data as Record<string, unknown>);
         }
         await loadUserWorkspaces();
+        void newspilotApi.workspaces
+          .mediaProviderStatus(activeWorkspace.id)
+          .then((st) => {
+            if (st.data && typeof st.data === 'object') {
+              setProviderStatus(st.data as MediaProviderStatusResponse);
+            }
+          })
+          .catch(() => {});
       } catch (err) {
-        toast.error(extractApiError(err, 'Failed to update licensed image policy.').message);
+        toast.error(extractApiError(err, 'Failed to update media discovery settings.').message);
         return;
       } finally {
         setUpdatingImagePolicy(false);
@@ -158,9 +200,27 @@ export function SettingsPage() {
         ...(patch.auto_approve_verified_cc_images !== undefined
           ? { autoApproveVerifiedCcImages: patch.auto_approve_verified_cc_images }
           : {}),
+        ...(patch.enable_wikimedia_commons !== undefined
+          ? { enableWikimediaCommons: patch.enable_wikimedia_commons }
+          : {}),
+        ...(patch.enable_pexels !== undefined ? { enablePexels: patch.enable_pexels } : {}),
+        ...(patch.enable_unsplash !== undefined ? { enableUnsplash: patch.enable_unsplash } : {}),
+        ...(patch.enable_nasa_media !== undefined ? { enableNasaMedia: patch.enable_nasa_media } : {}),
+        ...(patch.enable_stock_video_fallback !== undefined
+          ? { enableStockVideoFallback: patch.enable_stock_video_fallback }
+          : {}),
+        ...(patch.enable_illustrative_photo_fallback !== undefined
+          ? { enableIllustrativePhotoFallback: patch.enable_illustrative_photo_fallback }
+          : {}),
+        ...(patch.enable_ai_illustration_fallback !== undefined
+          ? { enableAiIllustrationFallback: patch.enable_ai_illustration_fallback }
+          : {}),
+        ...(patch.enable_text_only_fallback !== undefined
+          ? { enableTextOnlyFallback: patch.enable_text_only_fallback }
+          : {}),
       });
     }
-    toast.success('Licensed image policy updated.');
+    toast.success('Media discovery settings updated.');
   };
 
   const applyDailyReelPolicy = async (
@@ -495,22 +555,67 @@ export function SettingsPage() {
       {activeWorkspace && (
         <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="font-display font-semibold text-base">Licensed news image discovery</h2>
-            <span className="text-xs font-mono text-slate-500">Wikimedia Commons (free)</span>
+            <h2 className="font-display font-semibold text-base">Media Discovery Providers</h2>
+            <span className="text-xs font-mono text-slate-500">
+              {providerStatus?.gemini_search_metadata_available
+                ? 'Gemini search metadata ready'
+                : 'Priority: Actual → Person/Place → Stock → Video → AI'}
+            </span>
           </div>
           <p className="text-xs text-slate-500">
-            Searches Wikimedia Commons using article titles, people, places, and events, verifying individual license metadata before attaching. BBC, Reuters, AP, Google Images, and unverified publisher photos are never auto-approved.
+            Configure licensed visual providers and fallback priority for Tamil Reels and 1080×1350 image posts. Optional providers remain disabled until enabled and configured with server-side API keys. BBC, Reuters, AP, Getty, Google Images, and unverified publisher photos are never auto-approved.
           </p>
+
+          {providerStatus?.providers?.length ? (
+            <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {providerStatus.providers.map((p) => {
+                const statusLabel = !p.enabled
+                  ? 'Disabled'
+                  : p.available
+                  ? 'Ready'
+                  : p.requires_key && !p.configured
+                  ? 'Key missing'
+                  : 'Unavailable';
+                const statusTone =
+                  statusLabel === 'Ready'
+                    ? 'text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30'
+                    : statusLabel === 'Key missing'
+                    ? 'text-amber-600 dark:text-amber-400 border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30'
+                    : 'text-slate-500 border-slate-200 dark:border-[#1F2A40] bg-slate-50/60 dark:bg-[#0B111E]';
+                return (
+                  <div
+                    key={p.id}
+                    className="rounded-lg border border-slate-200 dark:border-[#1F2A40] p-3 space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold truncate">{p.name}</span>
+                      <span className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${statusTone}`}>
+                        {statusLabel}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 leading-snug">{p.license_summary}</p>
+                    {p.requires_key && !p.configured && p.required_env.length > 0 && (
+                      <p className="text-[10px] font-mono text-amber-600 dark:text-amber-400">
+                        Set {p.required_env.join(' & ')} on backend
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
+
           <div className="space-y-3">
             <label className="flex items-start justify-between gap-4 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
               <div className="space-y-0.5">
-                <div className="text-sm font-semibold">Auto-discover Wikimedia Commons photos</div>
+                <div className="text-sm font-semibold">Auto-discover licensed news visuals</div>
                 <p className="text-xs text-slate-500">
-                  Find relevant CC0, public domain, and CC BY photographs automatically during news collection.
+                  Run automatic multi-source licensed discovery during news collection and rolling cycle prep.
                 </p>
               </div>
               <input
                 type="checkbox"
+                name="auto_discover_licensed_images"
                 disabled={updatingImagePolicy}
                 checked={activeWorkspace.autoDiscoverLicensedImages ?? true}
                 onChange={(e) =>
@@ -524,11 +629,12 @@ export function SettingsPage() {
               <div className="space-y-0.5">
                 <div className="text-sm font-semibold">Auto-approve verified CC0, public domain &amp; CC BY images</div>
                 <p className="text-xs text-slate-500">
-                  Opt-in only. Automatically approves Wikimedia Commons photos with verified license URL, photographer attribution, relevance, and current-event checks, and includes them in rendered Reels.
+                  Opt-in only. Automatically approves verified open-license visuals with license URL, photographer attribution, relevance, and current-event checks.
                 </p>
               </div>
               <input
                 type="checkbox"
+                name="auto_approve_verified_cc_images"
                 disabled={updatingImagePolicy}
                 checked={Boolean(activeWorkspace.autoApproveVerifiedCcImages)}
                 onChange={(e) => {
@@ -541,6 +647,142 @@ export function SettingsPage() {
                 className="mt-1 h-4 w-4 accent-[#3B82F6]"
               />
             </label>
+
+            <div className="grid sm:grid-cols-2 gap-3 pt-1">
+              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+                <div className="space-y-0.5">
+                  <div className="text-sm font-semibold">Enable Wikimedia Commons</div>
+                  <p className="text-xs text-slate-500">Free CC0, Public Domain &amp; CC BY photos (default ON).</p>
+                </div>
+                <input
+                  type="checkbox"
+                  name="enable_wikimedia_commons"
+                  disabled={updatingImagePolicy}
+                  checked={activeWorkspace.enableWikimediaCommons ?? true}
+                  onChange={(e) =>
+                    void applyLicensedImagePolicy({ enable_wikimedia_commons: e.target.checked })
+                  }
+                  className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                />
+              </label>
+
+              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+                <div className="space-y-0.5">
+                  <div className="text-sm font-semibold">Enable Pexels</div>
+                  <p className="text-xs text-slate-500">Illustrative photos &amp; portrait video (requires PEXELS_API_KEY).</p>
+                </div>
+                <input
+                  type="checkbox"
+                  name="enable_pexels"
+                  disabled={updatingImagePolicy}
+                  checked={Boolean(activeWorkspace.enablePexels)}
+                  onChange={(e) => void applyLicensedImagePolicy({ enable_pexels: e.target.checked })}
+                  className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                />
+              </label>
+
+              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+                <div className="space-y-0.5">
+                  <div className="text-sm font-semibold">Enable Unsplash</div>
+                  <p className="text-xs text-slate-500">Hotlinked illustrative photos with UTM attribution (requires UNSPLASH_ACCESS_KEY).</p>
+                </div>
+                <input
+                  type="checkbox"
+                  name="enable_unsplash"
+                  disabled={updatingImagePolicy}
+                  checked={Boolean(activeWorkspace.enableUnsplash)}
+                  onChange={(e) => void applyLicensedImagePolicy({ enable_unsplash: e.target.checked })}
+                  className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                />
+              </label>
+
+              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+                <div className="space-y-0.5">
+                  <div className="text-sm font-semibold">Enable public-domain specialist collections</div>
+                  <p className="text-xs text-slate-500">NASA Image Library for space/astronomy news only (logos &amp; 3rd-party © filtered).</p>
+                </div>
+                <input
+                  type="checkbox"
+                  name="enable_nasa_media"
+                  disabled={updatingImagePolicy}
+                  checked={Boolean(activeWorkspace.enableNasaMedia)}
+                  onChange={(e) => void applyLicensedImagePolicy({ enable_nasa_media: e.target.checked })}
+                  className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                />
+              </label>
+
+              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+                <div className="space-y-0.5">
+                  <div className="text-sm font-semibold">Enable illustrative stock photo fallback</div>
+                  <p className="text-xs text-slate-500">Labeled clearly in Tamil (&ldquo;விளக்கப் படம்&rdquo;) when actual photos are unavailable.</p>
+                </div>
+                <input
+                  type="checkbox"
+                  name="enable_illustrative_photo_fallback"
+                  disabled={updatingImagePolicy}
+                  checked={Boolean(activeWorkspace.enableIllustrativePhotoFallback)}
+                  onChange={(e) =>
+                    void applyLicensedImagePolicy({ enable_illustrative_photo_fallback: e.target.checked })
+                  }
+                  className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                />
+              </label>
+
+              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+                <div className="space-y-0.5">
+                  <div className="text-sm font-semibold">Enable licensed stock footage fallback</div>
+                  <p className="text-xs text-slate-500">Portrait HD MP4 clips from Pexels (audio stripped, labeled &ldquo;விளக்கக் காட்சி&rdquo;).</p>
+                </div>
+                <input
+                  type="checkbox"
+                  name="enable_stock_video_fallback"
+                  disabled={updatingImagePolicy}
+                  checked={Boolean(activeWorkspace.enableStockVideoFallback)}
+                  onChange={(e) =>
+                    void applyLicensedImagePolicy({ enable_stock_video_fallback: e.target.checked })
+                  }
+                  className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                />
+              </label>
+
+              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+                <div className="space-y-0.5">
+                  <div className="text-sm font-semibold">Enable AI illustration fallback</div>
+                  <p className="text-xs text-slate-500">Original concept art labeled &ldquo;AI விளக்கப் படம்&rdquo; (requires Gemini &amp; Cloudinary).</p>
+                </div>
+                <input
+                  type="checkbox"
+                  name="enable_ai_illustration_fallback"
+                  disabled={updatingImagePolicy}
+                  checked={Boolean(activeWorkspace.enableAiIllustrationFallback)}
+                  onChange={(e) =>
+                    void applyLicensedImagePolicy({ enable_ai_illustration_fallback: e.target.checked })
+                  }
+                  className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                />
+              </label>
+
+              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+                <div className="space-y-0.5">
+                  <div className="text-sm font-semibold">Enable text-only graphics fallback</div>
+                  <p className="text-xs text-slate-500">Off by default. Only turn on to allow plain text-only Reels when no visual exists.</p>
+                </div>
+                <input
+                  type="checkbox"
+                  name="enable_text_only_fallback"
+                  disabled={updatingImagePolicy}
+                  checked={Boolean(activeWorkspace.enableTextOnlyFallback)}
+                  onChange={(e) => {
+                    if (e.target.checked) {
+                      setConfirmTextOnlyFallbackOpen(true);
+                    } else {
+                      void applyLicensedImagePolicy({ enable_text_only_fallback: false }, false);
+                    }
+                  }}
+                  className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                />
+              </label>
+            </div>
           </div>
         </div>
       )}
@@ -1047,6 +1289,36 @@ export function SettingsPage() {
                 className="px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold disabled:opacity-60"
               >
                 Enable Reel auto-approval
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Dialog for Automatic Text-Only Video Fallback */}
+      {confirmTextOnlyFallbackOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div className="max-w-md w-full rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-4">
+            <h3 className="font-display font-bold text-lg">Confirm Automatic Text-Only Fallback</h3>
+            <p className="text-sm text-slate-600 dark:text-slate-400">
+              When disabled (recommended), articles with no suitable licensed photo, stock clip, or AI illustration are skipped in favor of another verified story. Enabling this allows automatic plain text-only Reels when every enabled visual provider returns no match.
+            </p>
+            <div className="flex items-center justify-end gap-3 pt-2">
+              <button
+                onClick={() => setConfirmTextOnlyFallbackOpen(false)}
+                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-[#1F2A40] text-xs font-medium"
+              >
+                Cancel
+              </button>
+              <button
+                disabled={updatingImagePolicy}
+                onClick={() => {
+                  setConfirmTextOnlyFallbackOpen(false);
+                  void applyLicensedImagePolicy({ enable_text_only_fallback: true }, true);
+                }}
+                className="px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold disabled:opacity-60"
+              >
+                Enable text-only fallback
               </button>
             </div>
           </div>

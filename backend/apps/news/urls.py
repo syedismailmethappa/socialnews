@@ -70,6 +70,7 @@ class NewsArticleSerializer(serializers.ModelSerializer):
     image_rights_approved_by_email = serializers.SerializerMethodField()
     text_only_approved_by_email = serializers.SerializerMethodField()
     image_rights_audit = serializers.SerializerMethodField()
+    visual_label_ta = serializers.SerializerMethodField()
 
     class Meta:
         model = NewsArticle
@@ -83,6 +84,11 @@ class NewsArticleSerializer(serializers.ModelSerializer):
             "image_permission_evidence",
             "image_verification_evidence",
             "image_auto_approved",
+            "image_visual_type",
+            "image_media_type",
+            "image_download_tracking_url",
+            "image_attribution_url",
+            "image_search_metadata",
             "image_source_page_url",
             "image_license_url",
             "image_license_type",
@@ -96,6 +102,11 @@ class NewsArticleSerializer(serializers.ModelSerializer):
             "updated_at",
         )
         extra_kwargs = {"workspace": {"required": False}}
+
+    def get_visual_label_ta(self, obj: NewsArticle) -> str:
+        from .rights import get_visual_label_ta
+
+        return get_visual_label_ta(getattr(obj, "image_visual_type", "actual"))
 
     def get_effective_image_status(self, obj: NewsArticle) -> str:
         eff_rights = get_article_effective_rights_status(obj)
@@ -913,25 +924,38 @@ class NewsArticleViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="discover-licensed-image")
     def discover_licensed_image(self, request, pk=None):
         """
-        Search Wikimedia Commons for a relevant, current-event-safe photograph with a
-        verified CC0, public domain, or CC BY license. Auto-approves ONLY if the
-        workspace explicitly opted in via `auto_approve_verified_cc_images=True`.
+        Discover a licensed, relevant visual for this article. Uses the multi-source
+        provider pipeline (Wikimedia, workspace library, NASA for space news, and
+        configured Pexels/Unsplash/AI fallbacks) when additional providers are enabled;
+        preserves the Wikimedia-only path by default.
         """
+        from .media_providers import discover_multi_source_visual, has_extra_media_providers_enabled
         from .wikimedia import discover_and_apply_licensed_image
 
         article = self.get_object()
         explicit_query = str(request.data.get("query") or "").strip()[:120]
         force_replace = bool(request.data.get("force_replace", False))
 
-        result = discover_and_apply_licensed_image(
-            article,
-            actor=request.user,
-            explicit_query=explicit_query,
-            force_replace=force_replace,
-            timeout=10,
-            validate_remote_bytes=True,
-            request=request,
-        )
+        if has_extra_media_providers_enabled(article.workspace):
+            result = discover_multi_source_visual(
+                article,
+                actor=request.user,
+                explicit_query=explicit_query,
+                force_replace=force_replace,
+                timeout=10,
+                validate_remote_bytes=True,
+                request=request,
+            )
+        else:
+            result = discover_and_apply_licensed_image(
+                article,
+                actor=request.user,
+                explicit_query=explicit_query,
+                force_replace=force_replace,
+                timeout=10,
+                validate_remote_bytes=True,
+                request=request,
+            )
         article.refresh_from_db()
         http_status = status.HTTP_200_OK
         if result["status"] == "error":

@@ -846,6 +846,7 @@ def render_scene_overlay_layer(
     is_hook: bool = False,
     logo_path: Path | None = None,
     photo_credit: str = "",
+    visual_label_ta: str = "",
     has_media_stage_cutout: bool = False,
     width: int = TARGET_WIDTH,
     height: int = TARGET_HEIGHT,
@@ -928,10 +929,17 @@ def render_scene_overlay_layer(
     # Crisp bottom accent bar grounding the photo stage into the headline
     draw.rounded_rectangle([sx0, sy1 - 6, sx1, sy1 + 2], radius=3, fill=accent + (255,))
     if photo_credit:
-        pc_text = f"Photo: {photo_credit[:36]}"
+        pc_text = photo_credit[:42] if photo_credit.lower().startswith(("photo", "video", "image", "ai ")) else f"Photo: {photo_credit[:36]}"
         pc_w = int(_measure_text_width(draw, pc_text, "en", 20, False)) + 26
-        draw.rounded_rectangle([sx0 + 16, sy1 - 52, sx0 + 16 + pc_w, sy1 - 14], radius=8, fill=(0, 0, 0, 175))
+        draw.rounded_rectangle([sx0 + 16, sy1 - 52, min(sx1 - 16, sx0 + 16 + pc_w), sy1 - 14], radius=8, fill=(0, 0, 0, 185))
         _draw_text(layer, draw, (sx0 + 29, sy1 - 44), pc_text, language="en", size=20, bold=False, fill=(241, 245, 249, 245))
+    if visual_label_ta:
+        vl_text = visual_label_ta.strip()[:28]
+        vl_lang = "ta" if any("\u0B80" <= ch <= "\u0BFF" for ch in vl_text) else "en"
+        vl_w = int(_measure_text_width(draw, vl_text, vl_lang, 20, True)) + 28
+        bx0 = max(sx0 + 16, sx1 - 16 - vl_w)
+        draw.rounded_rectangle([bx0, sy0 + 16, sx1 - 16, sy0 + 54], radius=8, fill=(15, 23, 42, 210), outline=accent + (210,), width=2)
+        _draw_text(layer, draw, (bx0 + 14, sy0 + 24), vl_text, language=vl_lang, size=20, bold=True, fill=(248, 250, 252, 255))
 
     # Subtle rounded corner masks for crisp studio framing when FFmpeg overlays the photo behind this PNG
     if has_media_stage_cutout:
@@ -1152,6 +1160,8 @@ def render_news_graphic(
     background_image_path: Path | None = None,
     logo_path: Path | None = None,
     is_illustrative: bool = False,
+    visual_label_ta: str = "",
+    image_credit: str = "",
 ) -> Path:
     """Backwards-compatible branded Instagram card renderer used by workers/image_worker.py."""
     design = resolve_effective_design(
@@ -1214,11 +1224,28 @@ def render_news_graphic(
         _draw_text(base, draw, (margin, y), line, language=language, size=s_size, bold=False, fill=(203, 213, 225, 255))
         y += s_step
 
-    footer_y = height - 128
+    if visual_label_ta:
+        vl_text = visual_label_ta.strip()[:28]
+        vl_lang = "ta" if any("\u0B80" <= ch <= "\u0BFF" for ch in vl_text) else "en"
+        vl_w = int(_measure_text_width(draw, vl_text, vl_lang, 22, True)) + 30
+        bx0 = max(margin, width - margin - vl_w)
+        draw.rounded_rectangle([bx0, kicker_y - 4, width - margin, kicker_y + 42], radius=8, fill=(15, 23, 42, 215), outline=accent_rgb + (210,), width=2)
+        _draw_text(base, draw, (bx0 + 15, kicker_y + 6), vl_text, language=vl_lang, size=22, bold=True, fill=(248, 250, 252, 255))
+
+    footer_y = height - 134
     draw.line([(margin, footer_y - 24), (width - margin, footer_y - 24)], fill=(148, 163, 184, 90), width=2)
-    label_suffix = " (Editorial card)" if is_illustrative else ""
-    _draw_text(base, draw, (margin, footer_y), f"Source: {source_label}{label_suffix}", language=language, size=24, bold=False, fill=(148, 163, 184, 255))
     bw = _measure_text_width(draw, brand_name, "en", 26, True)
+    footer_max_w = max(240, int(width - margin * 2 - bw - 28))
+    label_suffix = ""
+    if is_illustrative and not visual_label_ta:
+        label_suffix = " (விளக்கப் படம்)" if language == "ta" else " (Editorial card)"
+    src_line = f"Source: {source_label}{label_suffix}"
+    if image_credit and image_credit.strip() not in src_line:
+        _draw_text(base, draw, (margin, footer_y - 4), src_line[:48], language=language, size=22, bold=False, fill=(203, 213, 225, 255))
+        _draw_text(base, draw, (margin, footer_y + 28), f"Credit: {image_credit.strip()[:54]}", language="en", size=19, bold=False, fill=(148, 163, 184, 240))
+    else:
+        max_chars = max(24, min(60, int(footer_max_w / 12)))
+        _draw_text(base, draw, (margin, footer_y), src_line[:max_chars], language=language, size=23, bold=False, fill=(148, 163, 184, 255))
     _draw_text(base, draw, (int(width - margin - bw), footer_y), brand_name, language="en", size=26, bold=True, fill=accent_rgb + (255,))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)

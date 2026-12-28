@@ -265,9 +265,19 @@ export const newspilotApi = {
       payload: {
         auto_discover_licensed_images?: boolean;
         auto_approve_verified_cc_images?: boolean;
+        enable_wikimedia_commons?: boolean;
+        enable_pexels?: boolean;
+        enable_unsplash?: boolean;
+        enable_nasa_media?: boolean;
+        enable_stock_video_fallback?: boolean;
+        enable_illustrative_photo_fallback?: boolean;
+        enable_ai_illustration_fallback?: boolean;
+        enable_text_only_fallback?: boolean;
         confirmed?: boolean;
       }
     ) => apiClient.post(`/workspaces/${id}/set_licensed_image_policy/`, payload),
+    mediaProviderStatus: (id: string) =>
+      apiClient.get(`/workspaces/${id}/media_provider_status/`),
     setDailyReelPolicy: (
       id: string,
       payload: {

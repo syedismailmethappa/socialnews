@@ -143,6 +143,14 @@ export function mapApiWorkspace(raw: Record<string, unknown>): Workspace {
       : [],
     autoDiscoverLicensedImages: raw.auto_discover_licensed_images !== undefined ? Boolean(raw.auto_discover_licensed_images) : true,
     autoApproveVerifiedCcImages: Boolean(raw.auto_approve_verified_cc_images),
+    enableWikimediaCommons: raw.enable_wikimedia_commons !== undefined ? Boolean(raw.enable_wikimedia_commons) : true,
+    enablePexels: Boolean(raw.enable_pexels),
+    enableUnsplash: Boolean(raw.enable_unsplash),
+    enableNasaMedia: Boolean(raw.enable_nasa_media),
+    enableStockVideoFallback: Boolean(raw.enable_stock_video_fallback),
+    enableIllustrativePhotoFallback: Boolean(raw.enable_illustrative_photo_fallback),
+    enableAiIllustrationFallback: Boolean(raw.enable_ai_illustration_fallback),
+    enableTextOnlyFallback: Boolean(raw.enable_text_only_fallback),
     scheduleMode: (raw.schedule_mode as 'rolling_24_7' | 'fixed_batches') || 'rolling_24_7',
     cycleIntervalMinutes: Number(raw.cycle_interval_minutes || 120),
     cycleStartTimeIst: String(raw.cycle_start_time_ist || '00:00'),
@@ -773,7 +781,18 @@ interface AppState {
   setActiveWorkspace: (id: string) => Promise<void>;
   toggleAutomationPaused: () => void;
   setAutomationMode: (mode: AutomationMode) => void;
-  setLicensedImagePolicy: (patch: { autoDiscoverLicensedImages?: boolean; autoApproveVerifiedCcImages?: boolean }) => void;
+  setLicensedImagePolicy: (patch: {
+    autoDiscoverLicensedImages?: boolean;
+    autoApproveVerifiedCcImages?: boolean;
+    enableWikimediaCommons?: boolean;
+    enablePexels?: boolean;
+    enableUnsplash?: boolean;
+    enableNasaMedia?: boolean;
+    enableStockVideoFallback?: boolean;
+    enableIllustrativePhotoFallback?: boolean;
+    enableAiIllustrationFallback?: boolean;
+    enableTextOnlyFallback?: boolean;
+  }) => void;
   setDailyReelPolicy: (patch: {
     scheduleMode?: 'rolling_24_7' | 'fixed_batches';
     cycleIntervalMinutes?: number;

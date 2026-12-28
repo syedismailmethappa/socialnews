@@ -26,6 +26,13 @@ class NewsArticle(UUIDTimeStampedModel):
         TEXT_ONLY_APPROVED = "text_only_approved", "Text-only approved"
         REJECTED = "rejected", "Rights rejected"
 
+    class VisualType(models.TextChoices):
+        ACTUAL = "actual", "Actual news photograph"
+        ILLUSTRATIVE = "illustrative", "Illustrative stock photograph"
+        STOCK_VIDEO = "stock_video", "Illustrative stock video footage"
+        AI_ILLUSTRATION = "ai_illustration", "AI-generated illustration"
+        TEXT_ONLY = "text_only", "Text-only graphic"
+
     workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE, related_name="articles")
     primary_source = models.ForeignKey(NewsSource, on_delete=models.SET_NULL, null=True, related_name="articles")
     title = models.CharField(max_length=320)
@@ -47,6 +54,15 @@ class NewsArticle(UUIDTimeStampedModel):
     image_permission_evidence = models.TextField(blank=True)
     image_verification_evidence = models.JSONField(default=dict, blank=True)
     image_auto_approved = models.BooleanField(default=False)
+    image_visual_type = models.CharField(
+        max_length=24,
+        choices=VisualType.choices,
+        default=VisualType.ACTUAL,
+    )
+    image_media_type = models.CharField(max_length=16, default="image")
+    image_download_tracking_url = models.URLField(max_length=700, blank=True)
+    image_attribution_url = models.URLField(max_length=700, blank=True)
+    image_search_metadata = models.JSONField(default=dict, blank=True)
     image_rights_status = models.CharField(
         max_length=24,
         choices=ImageRightsStatus.choices,

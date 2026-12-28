@@ -17,7 +17,24 @@ IMAGE_LICENSE_TYPES: dict[str, str] = {
     "cc0": "CC0 / Public domain dedication",
     "public_domain": "Public domain",
     "editorial_handout": "Official press / handout",
+    "pexels_license": "Pexels License (attribution required)",
+    "unsplash_license": "Unsplash License (hotlink & attribution required)",
+    "ai_generated_original": "Original AI-generated illustration",
 }
+
+VISUAL_LABELS_TA: dict[str, str] = {
+    "actual": "",
+    "illustrative": "விளக்கப் படம்",
+    "stock_video": "விளக்கக் காட்சி",
+    "ai_illustration": "AI விளக்கப் படம்",
+    "text_only": "",
+}
+
+
+def get_visual_label_ta(visual_type: str | None) -> str:
+    """Return the clear Tamil disclosure label for non-actual news visuals."""
+    key = str(visual_type or "actual").strip().lower()
+    return VISUAL_LABELS_TA.get(key, "விளக்கப் படம்" if key and key != "actual" else "")
 
 IMAGE_RIGHTS_STATUS_LABELS: dict[str, str] = {
     "missing": "Missing photo",
@@ -83,7 +100,7 @@ def get_article_effective_rights_status(article: Any) -> str:
         # Human editorial approval
         if getattr(article, "image_rights_approved_by_id", None):
             return "authorized"
-        # Strictly verified automated Wikimedia Commons open-license approval ONLY
+        # Strictly verified automated open-license / configured provider approval ONLY
         if bool(getattr(article, "image_auto_approved", False)):
             src = str(getattr(article, "image_source", "") or "").strip().lower()
             lic_type = str(getattr(article, "image_license_type", "") or "").strip().lower()
@@ -91,25 +108,100 @@ def get_article_effective_rights_status(article: Any) -> str:
             lic_url = str(getattr(article, "image_license_url", "") or "").strip()
             ev = getattr(article, "image_verification_evidence", None)
             ev_dict = ev if isinstance(ev, dict) else {}
-            if (
-                src == "wikimedia_commons"
-                and lic_type in {"cc0", "public_domain", "cc_by"}
-                and src_page.startswith("https://commons.wikimedia.org/")
-                and lic_url.startswith("https://")
-                and ev_dict.get("provider") == "wikimedia_commons"
+            flags_ok = (
+                ev_dict.get("provider") == src
                 and ev_dict.get("license_verified") is True
                 and ev_dict.get("relevance_verified") is True
-                and ev_dict.get("current_event_safe") is True
                 and ev_dict.get("attribution_verified") is True
-            ):
-                if lic_type == "cc_by":
-                    lic_url_low = lic_url.lower()
-                    if (
-                        not lic_url_low.startswith("https://creativecommons.org/licenses/by/")
-                        or any(seg in lic_url_low for seg in ("-nc", "-nd", "-sa"))
-                    ):
-                        return "rights_pending"
-                return "authorized"
+            )
+            if not flags_ok:
+                return "rights_pending"
+
+            if src == "wikimedia_commons":
+                if (
+                    lic_type in {"cc0", "public_domain", "cc_by"}
+                    and src_page.startswith("https://commons.wikimedia.org/")
+                    and lic_url.startswith("https://")
+                    and ev_dict.get("current_event_safe") is True
+                ):
+                    if lic_type == "cc_by":
+                        lic_url_low = lic_url.lower()
+                        if (
+                            not lic_url_low.startswith("https://creativecommons.org/licenses/by/")
+                            or any(seg in lic_url_low for seg in ("-nc", "-nd", "-sa"))
+                        ):
+                            return "rights_pending"
+                    return "authorized"
+                return "rights_pending"
+
+            if src == "nasa_media":
+                src_host = (urlparse(src_page).hostname or "").lower()
+                img_host = (urlparse(img_url).hostname or "").lower()
+                nasa_page_ok = src_host in {"images.nasa.gov", "images-assets.nasa.gov", "www.nasa.gov", "nasa.gov"}
+                nasa_img_ok = img_host.endswith("nasa.gov")
+                if (
+                    lic_type == "public_domain"
+                    and nasa_page_ok
+                    and nasa_img_ok
+                    and ev_dict.get("third_party_copyright_free") is True
+                    and ev_dict.get("logo_free") is True
+                ):
+                    return "authorized"
+                return "rights_pending"
+
+            if src == "pexels":
+                src_host = (urlparse(src_page).hostname or "").lower()
+                img_host = (urlparse(img_url).hostname or "").lower()
+                visual_type = str(getattr(article, "image_visual_type", "") or "").strip().lower()
+                if (
+                    lic_type == "pexels_license"
+                    and (src_host == "pexels.com" or src_host.endswith(".pexels.com"))
+                    and (img_host == "images.pexels.com" or img_host.endswith(".pexels.com"))
+                    and visual_type in {"illustrative", "stock_video"}
+                    and bool(ev_dict.get("illustrative_labeled"))
+                ):
+                    return "authorized"
+                return "rights_pending"
+
+            if src == "unsplash":
+                src_host = (urlparse(src_page).hostname or "").lower()
+                img_host = (urlparse(img_url).hostname or "").lower()
+                track_url = str(getattr(article, "image_download_tracking_url", "") or "").strip()
+                attr_url = str(getattr(article, "image_attribution_url", "") or "").strip()
+                visual_type = str(getattr(article, "image_visual_type", "") or "").strip().lower()
+                if (
+                    lic_type == "unsplash_license"
+                    and (src_host == "unsplash.com" or src_host.endswith(".unsplash.com"))
+                    and (img_host == "images.unsplash.com" or img_host.endswith(".unsplash.com"))
+                    and track_url.startswith("https://api.unsplash.com/")
+                    and "utm_source=" in attr_url
+                    and visual_type == "illustrative"
+                    and bool(ev_dict.get("hotlink_preserved"))
+                    and bool(ev_dict.get("illustrative_labeled"))
+                ):
+                    return "authorized"
+                return "rights_pending"
+
+            if src == "workspace_library":
+                if (
+                    lic_type in {"owned", "licensed_agency", "publisher_permission", "cc0", "public_domain", "cc_by"}
+                    and bool(ev_dict.get("workspace_id"))
+                    and str(ev_dict.get("workspace_id")) == str(getattr(article, "workspace_id", ""))
+                    and bool(ev_dict.get("media_asset_id"))
+                ):
+                    return "authorized"
+                return "rights_pending"
+
+            if src == "ai_illustration":
+                visual_type = str(getattr(article, "image_visual_type", "") or "").strip().lower()
+                if (
+                    lic_type == "ai_generated_original"
+                    and visual_type == "ai_illustration"
+                    and bool(ev_dict.get("illustrative_labeled"))
+                ):
+                    return "authorized"
+                return "rights_pending"
+
         return "rights_pending"
 
     if stored_rights == "rights_pending":
@@ -202,6 +294,10 @@ def apply_image_change_invalidation(
     article.image_permission_evidence = ""
     article.image_verification_evidence = {}
     article.image_auto_approved = False
+    article.image_visual_type = "actual"
+    article.image_media_type = "image"
+    article.image_download_tracking_url = ""
+    article.image_attribution_url = ""
     article.image_rights_note = ""
     article.image_rights_approved_by = None
     article.image_rights_approved_at = None
@@ -236,6 +332,10 @@ def apply_image_change_invalidation(
         "image_permission_evidence",
         "image_verification_evidence",
         "image_auto_approved",
+        "image_visual_type",
+        "image_media_type",
+        "image_download_tracking_url",
+        "image_attribution_url",
         "image_rights_note",
         "image_rights_status",
         "image_status",
@@ -330,6 +430,11 @@ def sync_article_to_video_projects(
             "image_license_type": (article.image_license_type or "").strip(),
             "image_license_url": (getattr(article, "image_license_url", "") or "").strip(),
             "image_auto_approved": bool(getattr(article, "image_auto_approved", False)),
+            "image_visual_type": str(getattr(article, "image_visual_type", "actual") or "actual"),
+            "image_media_type": str(getattr(article, "image_media_type", "image") or "image"),
+            "image_attribution_url": str(getattr(article, "image_attribution_url", "") or "").strip(),
+            "image_download_tracking_url": str(getattr(article, "image_download_tracking_url", "") or "").strip(),
+            "visual_label_ta": get_visual_label_ta(getattr(article, "image_visual_type", "actual")),
             "rights_status": rights_status,
             "text_only_approved": bool(article.text_only_approved),
             "synced_at": now_iso,

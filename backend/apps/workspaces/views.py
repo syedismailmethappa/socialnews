@@ -64,8 +64,9 @@ class WorkspaceViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def set_licensed_image_policy(self, request, pk=None):
         """
-        Owner/Admin-only opt-in for Wikimedia Commons discovery and automatic approval of
-        verified CC0, public domain, and CC BY images. Enabling auto-approval requires confirmed=true.
+        Owner/Admin-only opt-in for multi-source licensed media discovery providers,
+        fallback modes, and automatic approval of verified open-license images.
+        Enabling auto-approval or text-only fallback requires confirmed=true.
         """
         workspace = self.get_object()
         is_privileged = WorkspaceMember.objects.filter(
@@ -99,7 +100,37 @@ class WorkspaceViewSet(viewsets.ModelViewSet):
             workspace.auto_approve_verified_cc_images = enable_auto_approve
             update_fields.append("auto_approve_verified_cc_images")
 
+        simple_provider_fields = (
+            "enable_wikimedia_commons",
+            "enable_pexels",
+            "enable_unsplash",
+            "enable_nasa_media",
+            "enable_stock_video_fallback",
+            "enable_illustrative_photo_fallback",
+            "enable_ai_illustration_fallback",
+        )
+        for field_name in simple_provider_fields:
+            if field_name in request.data:
+                setattr(workspace, field_name, bool(request.data.get(field_name)))
+                update_fields.append(field_name)
+
+        if "enable_text_only_fallback" in request.data:
+            enable_text_only = request.data.get("enable_text_only_fallback") is True
+            if enable_text_only and request.data.get("confirmed") is not True:
+                return Response(
+                    {
+                        "detail": (
+                            "Explicit confirmation (confirmed=true) is required before enabling "
+                            "automatic text-only video fallback."
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            workspace.enable_text_only_fallback = enable_text_only
+            update_fields.append("enable_text_only_fallback")
+
         if update_fields:
+            update_fields = list(dict.fromkeys(update_fields))
             update_fields.append("updated_at")
             workspace.save(update_fields=update_fields)
             from apps.analytics.models import AuditLog
@@ -113,9 +144,25 @@ class WorkspaceViewSet(viewsets.ModelViewSet):
                 details={
                     "auto_discover_licensed_images": workspace.auto_discover_licensed_images,
                     "auto_approve_verified_cc_images": workspace.auto_approve_verified_cc_images,
+                    "enable_wikimedia_commons": workspace.enable_wikimedia_commons,
+                    "enable_pexels": workspace.enable_pexels,
+                    "enable_unsplash": workspace.enable_unsplash,
+                    "enable_nasa_media": workspace.enable_nasa_media,
+                    "enable_stock_video_fallback": workspace.enable_stock_video_fallback,
+                    "enable_illustrative_photo_fallback": workspace.enable_illustrative_photo_fallback,
+                    "enable_ai_illustration_fallback": workspace.enable_ai_illustration_fallback,
+                    "enable_text_only_fallback": workspace.enable_text_only_fallback,
                 },
             )
         return _apply_no_store(Response(WorkspaceSerializer(workspace, context={"request": request}).data))
+
+    @action(detail=True, methods=["get"])
+    def media_provider_status(self, request, pk=None):
+        """Return safe, non-secret configuration and availability status for media discovery providers."""
+        from apps.news.media_providers import get_workspace_media_provider_status
+
+        workspace = self.get_object()
+        return _apply_no_store(Response(get_workspace_media_provider_status(workspace)))
 
     @action(detail=True, methods=["post"])
     def set_daily_reel_policy(self, request, pk=None):

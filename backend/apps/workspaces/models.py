@@ -118,6 +118,53 @@ class Workspace(UUIDTimeStampedModel):
             "Never auto-approves BBC, Reuters, AP, Google Images, or unverified publisher photos."
         ),
     )
+    enable_wikimedia_commons = models.BooleanField(
+        default=True,
+        help_text="Search Wikimedia Commons for verified CC0, public domain, and CC BY news photos.",
+    )
+    enable_pexels = models.BooleanField(
+        default=False,
+        help_text="Optional opt-in: search Pexels API (requires PEXELS_API_KEY on backend) with attribution.",
+    )
+    enable_unsplash = models.BooleanField(
+        default=False,
+        help_text=(
+            "Optional opt-in: search Unsplash API (requires UNSPLASH_ACCESS_KEY on backend). "
+            "Enforces hotlinking, download tracking, and UTM photographer attribution."
+        ),
+    )
+    enable_nasa_media = models.BooleanField(
+        default=False,
+        help_text=(
+            "Optional opt-in: search NASA Image and Video Library public-domain collections for "
+            "space and astronomy news (excludes third-party copyrighted media and NASA logos)."
+        ),
+    )
+    enable_stock_video_fallback = models.BooleanField(
+        default=False,
+        help_text="Optional opt-in: allow licensed portrait stock video footage fallback for Reels.",
+    )
+    enable_illustrative_photo_fallback = models.BooleanField(
+        default=False,
+        help_text=(
+            "Optional opt-in: allow relevant licensed stock photos labeled as illustrative visuals "
+            "in Tamil when no verified actual event photo is available."
+        ),
+    )
+    enable_ai_illustration_fallback = models.BooleanField(
+        default=False,
+        help_text=(
+            "Optional opt-in: generate original AI editorial illustrations labeled as AI illustrative "
+            "visuals in Tamil when configured and no licensed photo/video is available."
+        ),
+    )
+    enable_text_only_fallback = models.BooleanField(
+        default=False,
+        help_text=(
+            "Explicit opt-in (default OFF): allow automatic selection to fall back to plain "
+            "text-only branded graphics when no licensed visual is available."
+        ),
+    )
 
     class Meta:
         db_table = "np_workspaces"
