@@ -56,13 +56,66 @@ _NASA_THIRD_PARTY_RE = re.compile(
 
 _SPACE_KEYWORDS_RE = re.compile(
     r"\b("
-    r"space|nasa|isro|satellite|rocket|launch|orbit|orbital|astronaut|cosmonaut|"
-    r"moon|lunar|mars|martian|jupiter|saturn|venus|mercury|asteroid|comet|galaxy|"
-    r"nebula|telescope|james\s+webb|jwst|hubble|chandrayaan|gaganyaan|aditya-l1|"
-    r"pslv|gslv|lvm3|spacecraft|space\s+station|iss|exoplanet|cosmos|astronomy|"
-    r"solar\s+flare|eclipse|meteor|supernova|black\s+hole"
+    r"outer\s+space|deep\s+space|space\s+mission|space\s+agency|space\s+station|"
+    r"spacecraft|spacewalk|spacesuit|nasa|isro|esa\s+mission|jaxa|spacex|"
+    r"satellite\s+launch|rocket\s+launch|orbital\s+launch|lunar\s+mission|"
+    r"astronaut|cosmonaut|moon\s+landing|lunar\s+surface|lunar\s+orbit|"
+    r"mars\s+rover|martian|jupiter\s+moon|saturn\s+rings|asteroid\s+belt|"
+    r"comet|galaxy|galaxies|nebula|space\s+telescope|james\s+webb|jwst|hubble|"
+    r"chandrayaan|gaganyaan|aditya-l1|pslv|gslv|lvm3|artemis|"
+    r"international\s+space\s+station|exoplanet|astronomy|astronomers|"
+    r"astrophysics|meteor\s+shower|supernova|black\s+hole"
     r")\b",
     re.IGNORECASE,
+)
+
+_EXPLICIT_SPACE_MISSION_RE = re.compile(
+    r"\b("
+    r"nasa|isro|chandrayaan|gaganyaan|aditya-l1|james\s+webb|jwst|hubble|"
+    r"spacex|spacecraft|pslv|gslv|lvm3|artemis|international\s+space\s+station|"
+    r"lunar\s+mission|mars\s+rover|exoplanet|supernova|black\s+hole|nebula|galaxy"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_NON_SPACE_CATEGORIES = frozenset(
+    {
+        "politics", "business", "finance", "economy", "sports", "entertainment",
+        "cricket", "cinema", "movies", "weather", "food", "lifestyle", "crime",
+        "health", "education", "local", "national", "world", "traffic", "fashion",
+    }
+)
+
+_GENERATED_URL_SUBSTRINGS = (
+    "newspilot_ai/images/",
+    "newspilot_ai/carousels/",
+    "newspilot_ai/reels/",
+    "newspilot_ai/thumbnails/",
+    "/graphics/",
+    "ismanews/ai_illustrations/",
+)
+
+_GENERATED_FILENAME_TOKENS = (
+    "news_card_",
+    "carousel_slide_",
+    "reel_",
+    "thumb_",
+    "template_",
+)
+
+_GENERATED_METADATA_TOKENS = (
+    "rendered",
+    "graphic",
+    "carousel",
+    "broadcast reel",
+    "text-only",
+    "generated",
+    "template:",
+    "lang:",
+    "tpl:",
+    "article:",
+    "rights pending",
+    "verify editorial rights",
 )
 
 _STOPWORDS = frozenset(
@@ -189,9 +242,125 @@ def is_blocked_publisher_or_credit(*values: str) -> bool:
     return bool(_BLOCKED_PUBLISHERS_RE.search(combined))
 
 
+def is_generated_or_rendered_asset_url(
+    url: str,
+    *,
+    storage_public_id: str = "",
+    title: str = "",
+    license_name: str = "",
+    attribution_text: str = "",
+) -> bool:
+    """
+    Return True if a URL, storage public ID, or MediaAsset metadata indicates a
+    rendered news graphic, carousel slide, reel, thumbnail, template, or AI illustration.
+    """
+    raw_url = str(url or "").strip().lower()
+    raw_pub = str(storage_public_id or "").strip().lower()
+    combined_path = f"{raw_url} {raw_pub}"
+    if any(frag in combined_path for frag in _GENERATED_URL_SUBSTRINGS):
+        return True
+    parsed_path = urlparse(raw_url).path.lower()
+    basename = parsed_path.rsplit("/", 1)[-1] if parsed_path else raw_url
+    if any(tok in basename for tok in _GENERATED_FILENAME_TOKENS):
+        return True
+    if any(tok in raw_pub for tok in _GENERATED_FILENAME_TOKENS):
+        return True
+
+    meta_blob = " ".join(
+        str(v or "") for v in (title, license_name, attribution_text) if v
+    ).strip().lower()
+    if meta_blob and any(tok in meta_blob for tok in _GENERATED_METADATA_TOKENS):
+        return True
+    return False
+
+
+def is_eligible_workspace_source_photo(asset: Any) -> tuple[bool, str]:
+    """
+    Strict gate ensuring ONLY clean, verified, non-generated raw source photographs
+    with original provenance can be selected from the Workspace Media Library.
+    """
+    if asset is None:
+        return False, "Missing asset."
+    if str(getattr(asset, "asset_type", "") or "").strip().lower() != "image":
+        return False, "Asset type is not image."
+    role = str(getattr(asset, "asset_role", "unknown") or "unknown").strip().lower()
+    if role != "source_photo":
+        return False, f"Asset role '{role}' is not source_photo."
+    if bool(getattr(asset, "is_generated_output", False)):
+        return False, "Asset is marked as a generated/rendered output."
+    if bool(getattr(asset, "is_ai_generated", False)):
+        return False, "Asset is marked as AI-generated."
+    if not bool(getattr(asset, "is_rights_verified", False)):
+        return False, "Asset rights have not been explicitly verified."
+
+    url = str(getattr(asset, "url", "") or "").strip()
+    if not url.startswith("https://"):
+        return False, "Asset URL must use HTTPS."
+
+    source_url = str(getattr(asset, "source_url", "") or "").strip()
+    source_page_url = str(getattr(asset, "source_page_url", "") or "").strip()
+    orig_provenance_url = source_page_url or source_url
+    if not orig_provenance_url.startswith("https://"):
+        return False, "Missing original HTTPS source provenance URL."
+
+    lic_name = str(getattr(asset, "license_name", "") or "").strip()
+    attr = str(getattr(asset, "attribution_text", "") or "").strip()
+    title = str(getattr(asset, "title", "") or "").strip()
+    pub_id = str(getattr(asset, "storage_public_id", "") or "").strip()
+    if not lic_name or not attr:
+        return False, "Missing required license name or attribution credit."
+    if is_blocked_publisher_or_credit(lic_name, attr, title):
+        return False, "Blocked publisher or watermark credit detected."
+    if is_generated_or_rendered_asset_url(
+        url,
+        storage_public_id=pub_id,
+        title=title,
+        license_name=lic_name,
+        attribution_text=attr,
+    ):
+        return False, "Asset URL or metadata matches a rendered/generated graphic."
+    if orig_provenance_url and is_generated_or_rendered_asset_url(orig_provenance_url):
+        return False, "Original provenance URL points to a rendered/generated graphic."
+
+    # Never reuse an asset attached to a ContentDraft or VideoProject output.
+    drafts_rel = getattr(asset, "drafts", None)
+    if drafts_rel is not None:
+        try:
+            if hasattr(drafts_rel, "exists") and drafts_rel.exists():
+                return False, "Asset is already linked to a rendered ContentDraft."
+            if isinstance(drafts_rel, (list, tuple, set)) and len(drafts_rel) > 0:
+                return False, "Asset is already linked to a rendered ContentDraft."
+        except Exception:
+            return False, "Unable to confirm asset is unlinked from ContentDrafts."
+
+    for rev_attr in ("output_for_video_projects", "video_projects_output", "videoproject_set"):
+        rev_rel = getattr(asset, rev_attr, None)
+        if rev_rel is not None:
+            try:
+                if hasattr(rev_rel, "exists") and rev_rel.exists():
+                    return False, "Asset is linked to a VideoProject output."
+                if isinstance(rev_rel, (list, tuple, set)) and len(rev_rel) > 0:
+                    return False, "Asset is linked to a VideoProject output."
+            except Exception:
+                pass
+
+    w = int(getattr(asset, "width", 0) or 0)
+    h = int(getattr(asset, "height", 0) or 0)
+    if w and h and (w < _MIN_PHOTO_WIDTH or h < _MIN_PHOTO_HEIGHT):
+        return False, f"Image dimensions too small ({w}x{h})."
+
+    return True, ""
+
+
 def is_space_news_article(title: str = "", excerpt: str = "", category: str = "", keywords: list[str] | None = None) -> bool:
-    """Gate NASA public-domain imagery strictly to space, astronomy, and launch stories."""
-    combined = " ".join([str(title or ""), str(excerpt or ""), str(category or ""), " ".join(keywords or [])])
+    """Gate NASA public-domain imagery strictly to genuine space, astronomy, and launch stories."""
+    cat_low = str(category or "").strip().lower()
+    title_excerpt = " ".join([str(title or ""), str(excerpt or "")])
+    if cat_low in _NON_SPACE_CATEGORIES:
+        return bool(_EXPLICIT_SPACE_MISSION_RE.search(title_excerpt))
+    if cat_low in {"space", "astronomy"}:
+        return True
+    combined = " ".join([title_excerpt, str(category or ""), " ".join(keywords or [])])
     return bool(_SPACE_KEYWORDS_RE.search(combined))
 
 
@@ -477,17 +646,13 @@ def extract_visual_search_metadata(article: Any, *, workspace: Any = None, use_a
     return result
 
 
-def score_media_candidate(
+def _compute_subject_overlap(
     candidate: dict[str, Any],
     *,
     metadata: dict[str, Any],
     article_title: str = "",
-    prefer_portrait: bool = False,
 ) -> float:
-    """
-    Score a candidate visual (0.0 to 1.0) across relevance, subject accuracy, license
-    eligibility, provenance, resolution, aspect ratio, and visual priority tier.
-    """
+    """Compute normalized subject/keyword overlap (0.0 to 1.0) between article metadata and candidate."""
     haystack = " ".join(
         [
             str(candidate.get("title") or ""),
@@ -497,10 +662,6 @@ def score_media_candidate(
         ]
     ).lower()
 
-    if is_blocked_publisher_or_credit(candidate.get("image_credit", ""), candidate.get("source_label", "")):
-        return 0.0
-
-    # Relevance & subject token overlap
     subject_tokens = _tokenize(
         " ".join(
             [
@@ -513,15 +674,38 @@ def score_media_candidate(
         )
     )
     if not subject_tokens:
-        overlap = 0.0
-    else:
-        hits = sum(1 for tok in subject_tokens if tok in haystack)
-        overlap = min(1.0, hits / max(1, min(len(subject_tokens), 4)))
+        return 0.0
+    hits = sum(1 for tok in subject_tokens if tok in haystack)
+    overlap = min(1.0, hits / max(1, min(len(subject_tokens), 4)))
 
-    # Subject accuracy bonus when main_subject phrase appears
     main_subj = str(metadata.get("main_subject") or "").strip().lower()
-    if len(main_subj) >= 4 and main_subj in haystack:
+    if overlap > 0.0 and len(main_subj) >= 4 and main_subj in haystack:
         overlap = min(1.0, overlap + 0.25)
+    return overlap
+
+
+def score_media_candidate(
+    candidate: dict[str, Any],
+    *,
+    metadata: dict[str, Any],
+    article_title: str = "",
+    prefer_portrait: bool = False,
+) -> float:
+    """
+    Score a candidate visual (0.0 to 1.0) across relevance, subject accuracy, license
+    eligibility, provenance, resolution, aspect ratio, and visual priority tier.
+    Returns 0.0 immediately if subject overlap is zero or publisher is blocked.
+    """
+    if is_blocked_publisher_or_credit(candidate.get("image_credit", ""), candidate.get("source_label", "")):
+        return 0.0
+
+    img_url = str(candidate.get("image_url") or "")
+    if img_url and is_generated_or_rendered_asset_url(img_url):
+        return 0.0
+
+    overlap = _compute_subject_overlap(candidate, metadata=metadata, article_title=article_title)
+    if overlap <= 0.0:
+        return 0.0
 
     # License / provenance strength
     visual_type = str(candidate.get("image_visual_type") or "illustrative").lower()
@@ -575,7 +759,10 @@ def score_media_candidate(
 
 
 def _search_workspace_media_library(article: Any, metadata: dict[str, Any]) -> dict[str, Any] | None:
-    """Tier A/B: match verified, workspace-scoped MediaAsset images (never cross-workspace)."""
+    """
+    Tier A/B: match ONLY clean, rights-verified, non-generated workspace-scoped raw source photos
+    (never rendered news graphics, carousels, reels, thumbnails, templates, or AI illustrations).
+    """
     workspace = getattr(article, "workspace", None)
     workspace_id = getattr(article, "workspace_id", None) or getattr(workspace, "id", None)
     if not workspace_id:
@@ -583,42 +770,51 @@ def _search_workspace_media_library(article: Any, metadata: dict[str, Any]) -> d
     try:
         from apps.media.models import MediaAsset
 
-        assets = list(
-            MediaAsset.objects.filter(workspace_id=workspace_id, asset_type=MediaAsset.AssetType.IMAGE)
+        qs = (
+            MediaAsset.objects.filter(
+                workspace_id=workspace_id,
+                asset_type=MediaAsset.AssetType.IMAGE,
+                asset_role=getattr(getattr(MediaAsset, "AssetRole", None), "SOURCE_PHOTO", "source_photo"),
+                is_generated_output=False,
+                is_ai_generated=False,
+                is_rights_verified=True,
+            )
             .exclude(url="")
+            .filter(drafts__isnull=True)
             .order_by("-created_at")[:60]
         )
+        assets = list(qs)
     except Exception:
         return None
 
+    article_title = str(getattr(article, "title", "") or "")
     best: dict[str, Any] | None = None
     best_score = 0.0
     for asset in assets:
-        url = str(getattr(asset, "url", "") or "").strip()
-        if not url.startswith("https://"):
+        ok, _ = is_eligible_workspace_source_photo(asset)
+        if not ok:
             continue
+        url = str(getattr(asset, "url", "") or "").strip()
         lic_name = str(getattr(asset, "license_name", "") or "").strip()
         attr = str(getattr(asset, "attribution_text", "") or "").strip()
-        if not lic_name or is_blocked_publisher_or_credit(lic_name, attr, asset.title):
-            continue
-        if bool(getattr(asset, "is_ai_generated", False)):
-            continue
+        orig_source_url = str(getattr(asset, "source_url", "") or "").strip()
+        orig_source_page_url = str(getattr(asset, "source_page_url", "") or orig_source_url).strip()
+        orig_license_url = str(getattr(asset, "license_url", "") or "").strip()
+        orig_provider = str(getattr(asset, "source_provider", "") or "workspace_library").strip()
         w = int(getattr(asset, "width", 0) or 0)
         h = int(getattr(asset, "height", 0) or 0)
-        if w and h and (w < _MIN_PHOTO_WIDTH or h < _MIN_PHOTO_HEIGHT):
-            continue
         cand = {
             "image_url": url,
             "image_source": "workspace_library",
-            "image_source_page_url": url,
-            "image_credit": (attr or "Workspace Licensed Library")[:180],
+            "image_source_page_url": orig_source_page_url or orig_source_url,
+            "image_credit": attr[:180],
             "image_license_type": "owned" if "owned" in lic_name.lower() else "licensed_agency",
-            "image_license_url": "",
+            "image_license_url": orig_license_url,
             "image_license": lic_name[:160],
-            "image_permission_evidence": f"Workspace MediaAsset {asset.id} ({lic_name})",
+            "image_permission_evidence": f"Workspace MediaAsset {asset.id} ({lic_name}) | origin={orig_source_page_url or orig_source_url}",
             "image_visual_type": "actual",
             "image_media_type": "image",
-            "image_attribution_url": "",
+            "image_attribution_url": orig_source_page_url or orig_source_url,
             "image_download_tracking_url": "",
             "title": asset.title,
             "description": attr,
@@ -627,17 +823,26 @@ def _search_workspace_media_library(article: Any, metadata: dict[str, Any]) -> d
             "media_asset_id": str(asset.id),
             "workspace_id": str(workspace_id),
         }
-        sc = score_media_candidate(cand, metadata=metadata, article_title=str(getattr(article, "title", "") or ""))
-        if sc >= 0.55 and sc > best_score:
+        overlap = _compute_subject_overlap(cand, metadata=metadata, article_title=article_title)
+        if overlap < 0.45:
+            continue
+        sc = score_media_candidate(cand, metadata=metadata, article_title=article_title)
+        if sc >= 0.65 and sc > best_score:
             best_score = sc
             cand["evidence"] = {
                 "provider": "workspace_library",
                 "workspace_id": str(workspace_id),
                 "media_asset_id": str(asset.id),
+                "asset_role": "source_photo",
+                "is_generated_output": False,
+                "original_source_url": orig_source_url or orig_source_page_url,
+                "original_source_page_url": orig_source_page_url or orig_source_url,
+                "original_source_provider": orig_provider,
                 "license_verified": True,
                 "relevance_verified": True,
                 "attribution_verified": True,
                 "current_event_safe": True,
+                "subject_overlap": round(overlap, 4),
                 "relevance_score": sc,
             }
             best = cand
@@ -743,8 +948,11 @@ def search_nasa_media(
             "width": 1200,
             "height": 900,
         }
+        overlap = _compute_subject_overlap(cand, metadata=metadata, article_title=article_title)
+        if overlap < 0.45:
+            continue
         sc = score_media_candidate(cand, metadata=metadata, article_title=article_title)
-        if sc >= 0.56 and sc > best_score:
+        if sc >= 0.65 and sc > best_score:
             best_score = sc
             cand["evidence"] = {
                 "provider": "nasa_media",
@@ -755,6 +963,7 @@ def search_nasa_media(
                 "third_party_copyright_free": True,
                 "logo_free": True,
                 "current_event_safe": True,
+                "subject_overlap": round(overlap, 4),
                 "relevance_score": sc,
             }
             best = cand
@@ -843,8 +1052,11 @@ def search_pexels_photo(
             "width": w,
             "height": h,
         }
+        overlap = _compute_subject_overlap(cand, metadata=metadata, article_title=article_title)
+        if overlap < 0.25:
+            continue
         sc = score_media_candidate(cand, metadata=metadata, article_title=article_title, prefer_portrait=True)
-        if sc >= 0.42 and sc > best_score:
+        if sc >= 0.48 and sc > best_score:
             best_score = sc
             cand["evidence"] = {
                 "provider": "pexels",
@@ -854,6 +1066,7 @@ def search_pexels_photo(
                 "attribution_verified": True,
                 "illustrative_labeled": True,
                 "current_event_safe": True,
+                "subject_overlap": round(overlap, 4),
                 "relevance_score": sc,
             }
             best = cand
@@ -957,8 +1170,11 @@ def search_pexels_video(
             "height": int(chosen.get("height") or 1920),
             "duration_seconds": duration,
         }
+        overlap = _compute_subject_overlap(cand, metadata=metadata, article_title=article_title)
+        if overlap < 0.25:
+            continue
         sc = score_media_candidate(cand, metadata=metadata, article_title=article_title, prefer_portrait=True)
-        if sc >= 0.40 and sc > best_score:
+        if sc >= 0.48 and sc > best_score:
             best_score = sc
             cand["evidence"] = {
                 "provider": "pexels",
@@ -969,6 +1185,7 @@ def search_pexels_video(
                 "attribution_verified": True,
                 "illustrative_labeled": True,
                 "current_event_safe": True,
+                "subject_overlap": round(overlap, 4),
                 "relevance_score": sc,
             }
             best = cand
@@ -1069,8 +1286,11 @@ def search_unsplash_photo(
             "width": w,
             "height": h,
         }
+        overlap = _compute_subject_overlap(cand, metadata=metadata, article_title=article_title)
+        if overlap < 0.25:
+            continue
         sc = score_media_candidate(cand, metadata=metadata, article_title=article_title, prefer_portrait=True)
-        if sc >= 0.42 and sc > best_score:
+        if sc >= 0.48 and sc > best_score:
             best_score = sc
             cand["evidence"] = {
                 "provider": "unsplash",
@@ -1081,6 +1301,7 @@ def search_unsplash_photo(
                 "hotlink_preserved": True,
                 "illustrative_labeled": True,
                 "current_event_safe": True,
+                "subject_overlap": round(overlap, 4),
                 "relevance_score": sc,
             }
             best = cand

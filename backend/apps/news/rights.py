@@ -102,12 +102,37 @@ def get_article_effective_rights_status(article: Any) -> str:
             return "authorized"
         # Strictly verified automated open-license / configured provider approval ONLY
         if bool(getattr(article, "image_auto_approved", False)):
+            from apps.news.media_providers import is_generated_or_rendered_asset_url
+
             src = str(getattr(article, "image_source", "") or "").strip().lower()
             lic_type = str(getattr(article, "image_license_type", "") or "").strip().lower()
             src_page = str(getattr(article, "image_source_page_url", "") or "").strip()
             lic_url = str(getattr(article, "image_license_url", "") or "").strip()
             ev = getattr(article, "image_verification_evidence", None)
             ev_dict = ev if isinstance(ev, dict) else {}
+
+            # Never auto-approve rendered news graphics, carousels, reels, thumbnails, or templates.
+            lower_img = img_url.lower()
+            if src == "ai_illustration":
+                if any(
+                    tok in lower_img
+                    for tok in (
+                        "newspilot_ai/images/",
+                        "newspilot_ai/carousels/",
+                        "newspilot_ai/reels/",
+                        "newspilot_ai/thumbnails/",
+                        "/graphics/",
+                        "news_card_",
+                        "carousel_slide_",
+                        "reel_",
+                        "thumb_",
+                        "template_",
+                    )
+                ):
+                    return "rights_pending"
+            elif is_generated_or_rendered_asset_url(img_url):
+                return "rights_pending"
+
             flags_ok = (
                 ev_dict.get("provider") == src
                 and ev_dict.get("license_verified") is True
@@ -183,11 +208,16 @@ def get_article_effective_rights_status(article: Any) -> str:
                 return "rights_pending"
 
             if src == "workspace_library":
+                orig_source_url = str(ev_dict.get("original_source_url") or "").strip()
                 if (
                     lic_type in {"owned", "licensed_agency", "publisher_permission", "cc0", "public_domain", "cc_by"}
                     and bool(ev_dict.get("workspace_id"))
                     and str(ev_dict.get("workspace_id")) == str(getattr(article, "workspace_id", ""))
                     and bool(ev_dict.get("media_asset_id"))
+                    and ev_dict.get("asset_role") == "source_photo"
+                    and ev_dict.get("is_generated_output") is False
+                    and orig_source_url.startswith("https://")
+                    and not is_generated_or_rendered_asset_url(orig_source_url)
                 ):
                     return "authorized"
                 return "rights_pending"

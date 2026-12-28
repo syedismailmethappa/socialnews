@@ -757,21 +757,67 @@ class WorkerRegisterMediaView(APIView):
         url = str(request.data.get("url") or "").strip()
         if not url.startswith("https://"):
             return Response({"detail": "Media asset URL must use HTTPS."}, status=status.HTTP_400_BAD_REQUEST)
+        raw_asset_type = str(request.data.get("asset_type") or MediaAsset.AssetType.IMAGE)
+        public_id = str(request.data.get("storage_public_id") or "")[:255]
+        title = str(request.data.get("title") or "Generated asset")[:180]
+        license_name = str(request.data.get("license_name") or "")[:120]
+        attribution_text = str(request.data.get("attribution_text") or "")[:255]
+        requested_role = str(request.data.get("asset_role") or "").strip().lower()
+        from apps.news.media_providers import is_generated_or_rendered_asset_url
+
+        is_render_job = job.job_type in {"render_image", "render_carousel", "render_video"}
+        looks_generated = is_render_job or is_generated_or_rendered_asset_url(
+            url,
+            storage_public_id=public_id,
+            title=title,
+            license_name=license_name,
+            attribution_text=attribution_text,
+        )
+        if looks_generated:
+            if raw_asset_type == MediaAsset.AssetType.VIDEO or job.job_type == "render_video":
+                asset_role = MediaAsset.AssetRole.RENDERED_VIDEO
+            elif raw_asset_type == MediaAsset.AssetType.CAROUSEL_SLIDE or job.job_type == "render_carousel":
+                asset_role = MediaAsset.AssetRole.CAROUSEL_SLIDE
+            elif requested_role in {
+                MediaAsset.AssetRole.THUMBNAIL,
+                MediaAsset.AssetRole.TEMPLATE,
+                MediaAsset.AssetRole.AI_ILLUSTRATION,
+                MediaAsset.AssetRole.CAROUSEL_SLIDE,
+                MediaAsset.AssetRole.RENDERED_VIDEO,
+            }:
+                asset_role = requested_role
+            else:
+                asset_role = MediaAsset.AssetRole.RENDERED_IMAGE
+            is_generated_output = True
+            is_rights_verified = False
+        else:
+            valid_roles = set(MediaAsset.AssetRole.values)
+            asset_role = requested_role if requested_role in valid_roles else MediaAsset.AssetRole.UNKNOWN
+            is_generated_output = bool(request.data.get("is_generated_output", False))
+            is_rights_verified = False if is_generated_output else bool(request.data.get("is_rights_verified", False))
+
         asset = MediaAsset.objects.create(
             workspace=job.workspace,
-            title=str(request.data.get("title") or "Generated asset")[:180],
-            asset_type=str(request.data.get("asset_type") or MediaAsset.AssetType.IMAGE),
+            title=title,
+            asset_type=raw_asset_type,
+            asset_role=asset_role,
+            is_generated_output=is_generated_output,
+            is_rights_verified=is_rights_verified,
+            source_provider=str(request.data.get("source_provider") or ("worker_render" if is_generated_output else ""))[:64],
+            source_url=str(request.data.get("source_url") or "")[:700],
+            source_page_url=str(request.data.get("source_page_url") or "")[:700],
+            license_url=str(request.data.get("license_url") or "")[:500],
             url=url,
             storage_provider=str(request.data.get("storage_provider") or "cloudinary")[:32],
-            storage_public_id=str(request.data.get("storage_public_id") or "")[:255],
+            storage_public_id=public_id,
             mime_type=str(request.data.get("mime_type") or "")[:80],
             file_size_bytes=int(request.data.get("file_size_bytes") or 0),
             width=request.data.get("width"),
             height=request.data.get("height"),
             duration_seconds=request.data.get("duration_seconds"),
             is_ai_generated=bool(request.data.get("is_ai_generated", False)),
-            license_name=str(request.data.get("license_name") or "")[:120],
-            attribution_text=str(request.data.get("attribution_text") or "")[:255],
+            license_name=license_name,
+            attribution_text=attribution_text,
         )
         vp_uuid = _parse_uuid((job.payload or {}).get("video_project_id"))
         if vp_uuid and asset.asset_type == MediaAsset.AssetType.VIDEO:

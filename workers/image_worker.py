@@ -22,6 +22,7 @@ if __package__:
         MAX_IMAGE_BYTES,
         UnsafeMediaError,
         download_secure_asset,
+        is_rendered_output_url,
         render_temp_workspace,
     )
     from .worker_client import WorkerClient
@@ -31,6 +32,7 @@ else:
         MAX_IMAGE_BYTES,
         UnsafeMediaError,
         download_secure_asset,
+        is_rendered_output_url,
         render_temp_workspace,
     )
     from worker_client import WorkerClient
@@ -93,6 +95,8 @@ def _try_download_optional_image(url: str, cache_dir: Path, license_name: str = 
     cleaned = (url or "").strip()
     if not cleaned:
         return None, ""
+    if is_rendered_output_url(cleaned):
+        return None, f"Blocked previously rendered graphic URL from background reuse ({cleaned[:80]})."
     try:
         asset = download_secure_asset(
             cleaned,
@@ -253,6 +257,10 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                     {
                         "title": f"Carousel Slide {idx:02d} — {date_label}",
                         "asset_type": "carousel_slide",
+                        "asset_role": "carousel_slide",
+                        "is_generated_output": True,
+                        "is_rights_verified": False,
+                        "source_provider": "image_worker",
                         "url": upload["secure_url"],
                         "storage_provider": "cloudinary",
                         "storage_public_id": upload.get("public_id", ""),
@@ -261,8 +269,10 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                         "width": width,
                         "height": height,
                         "is_ai_generated": bg_path is None,
-                        "license_name": art.get("image_license") or "Branded graphic / generated layout",
-                        "attribution_text": art.get("publisher_name") or "",
+                        "license_name": "Rendered IsmaNEWS Carousel Graphic",
+                        "attribution_text": (
+                            f"Rendered carousel slide | Source: {art.get('publisher_name') or 'Verified Source'}"
+                        )[:255],
                     },
                 )
                 slide_asset_ids.append(media_rec["id"])
@@ -350,8 +360,12 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 media_rec = client.register_media_asset(
                     job_id,
                     {
-                        "title": f"{headline[:140]}",
+                        "title": f"Rendered News Card: {headline[:120]}",
                         "asset_type": "image",
+                        "asset_role": "rendered_image",
+                        "is_generated_output": True,
+                        "is_rights_verified": False,
+                        "source_provider": "image_worker",
                         "url": upload["secure_url"],
                         "storage_provider": "cloudinary",
                         "storage_public_id": upload.get("public_id", ""),
@@ -360,12 +374,8 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                         "width": width,
                         "height": height,
                         "is_ai_generated": bg_path is None,
-                        "license_name": (
-                            "Original Graphic Render"
-                            if is_text_only
-                            else (art.get("image_license") or "Branded graphic / generated layout")
-                        ),
-                        "attribution_text": attribution_text[:255],
+                        "license_name": "Rendered IsmaNEWS Graphic",
+                        "attribution_text": f"Rendered graphic | {attribution_text}"[:255],
                     },
                 )
                 caption, tags = _build_caption(art, brand_name, default_hashtags)

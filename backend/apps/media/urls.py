@@ -102,22 +102,115 @@ class MediaAssetViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
         result = cloudinary.uploader.upload(upload_file, resource_type="auto", folder="newspilot_ai")
+        raw_asset_type = str(request.data.get("asset_type", "image") or "image").strip().lower()
+        raw_role = str(request.data.get("asset_role", "") or "").strip().lower()
+        secure_url = result["secure_url"]
+        public_id = result.get("public_id", "")
+        title = str(request.data.get("title") or upload_file.name)[:190]
+        license_name = str(request.data.get("license_name", "Workspace Upload") or "Workspace Upload")[:120]
+        attribution_text = str(request.data.get("attribution_text", "") or "")[:255]
+
+        from apps.news.media_providers import is_generated_or_rendered_asset_url
+
+        looks_generated = is_generated_or_rendered_asset_url(
+            secure_url,
+            storage_public_id=public_id,
+            title=title,
+            license_name=license_name,
+            attribution_text=attribution_text,
+        )
+        allowed_roles = {choice[0] for choice in MediaAsset.AssetRole.choices}
+        if looks_generated:
+            resolved_role = (
+                MediaAsset.AssetRole.CAROUSEL_SLIDE
+                if raw_asset_type == "carousel_slide"
+                else (
+                    MediaAsset.AssetRole.RENDERED_VIDEO
+                    if raw_asset_type == "video"
+                    else (
+                        MediaAsset.AssetRole.THUMBNAIL
+                        if raw_asset_type == "thumbnail"
+                        else MediaAsset.AssetRole.RENDERED_IMAGE
+                    )
+                )
+            )
+            is_gen = True
+        elif raw_role in allowed_roles and raw_role != MediaAsset.AssetRole.UNKNOWN:
+            resolved_role = raw_role
+            is_gen = resolved_role in {
+                MediaAsset.AssetRole.RENDERED_IMAGE,
+                MediaAsset.AssetRole.RENDERED_VIDEO,
+                MediaAsset.AssetRole.CAROUSEL_SLIDE,
+                MediaAsset.AssetRole.THUMBNAIL,
+                MediaAsset.AssetRole.TEMPLATE,
+                MediaAsset.AssetRole.AI_ILLUSTRATION,
+            }
+        elif raw_asset_type == "image":
+            resolved_role = MediaAsset.AssetRole.SOURCE_PHOTO
+            is_gen = False
+        elif raw_asset_type == "video":
+            resolved_role = MediaAsset.AssetRole.SOURCE_VIDEO
+            is_gen = False
+        elif raw_asset_type == "audio":
+            resolved_role = MediaAsset.AssetRole.AUDIO
+            is_gen = False
+        elif raw_asset_type == "carousel_slide":
+            resolved_role = MediaAsset.AssetRole.CAROUSEL_SLIDE
+            is_gen = True
+        elif raw_asset_type == "thumbnail":
+            resolved_role = MediaAsset.AssetRole.THUMBNAIL
+            is_gen = True
+        else:
+            resolved_role = MediaAsset.AssetRole.UNKNOWN
+            is_gen = False
+
+        raw_source_url = str(request.data.get("source_url") or "").strip()[:700]
+        raw_source_page_url = str(request.data.get("source_page_url") or "").strip()[:700]
+        raw_license_url = str(request.data.get("license_url") or "").strip()[:500]
         asset = MediaAsset.objects.create(
             workspace=workspace,
-            title=request.data.get("title") or upload_file.name,
-            asset_type=request.data.get("asset_type", "image"),
-            url=result["secure_url"],
-            storage_public_id=result.get("public_id", ""),
+            title=title,
+            asset_type=raw_asset_type,
+            asset_role=resolved_role,
+            is_generated_output=is_gen,
+            is_rights_verified=False,
+            source_provider=str(request.data.get("source_provider") or "manual_upload").strip()[:64],
+            source_url=raw_source_url if raw_source_url.startswith("https://") else "",
+            source_page_url=raw_source_page_url if raw_source_page_url.startswith("https://") else "",
+            license_url=raw_license_url if raw_license_url.startswith("https://") else "",
+            url=secure_url,
+            storage_public_id=public_id,
             mime_type=upload_file.content_type or "",
             file_size_bytes=upload_file.size,
             width=result.get("width"),
             height=result.get("height"),
             duration_seconds=result.get("duration"),
-            license_name=request.data.get("license_name", "Workspace Upload"),
-            attribution_text=request.data.get("attribution_text", ""),
+            license_name=license_name,
+            attribution_text=attribution_text,
             uploaded_by=request.user,
         )
         return Response(MediaAssetSerializer(asset).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=False, methods=["get"], url_path="contamination-audit")
+    def contamination_audit(self, request):
+        """Read-only diagnostic auditing workspace media & articles for generated-output contamination."""
+        workspace = self.resolve_workspace(require_write_role=False)
+        from apps.workspaces.models import WorkspaceMember
+
+        membership = WorkspaceMember.objects.filter(workspace=workspace, user=request.user).first()
+        is_privileged = bool(
+            getattr(request.user, "is_superuser", False)
+            or (membership and membership.role in {WorkspaceMember.Role.OWNER, WorkspaceMember.Role.ADMIN})
+        )
+        if not is_privileged:
+            return Response(
+                {"detail": "Only workspace owners or admins can run the media contamination audit."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        from apps.media.management.commands.audit_media_contamination import run_contamination_audit
+
+        report = run_contamination_audit(workspace_id=str(workspace.id))
+        return Response(report, status=status.HTTP_200_OK)
 
 
 

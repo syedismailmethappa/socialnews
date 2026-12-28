@@ -182,13 +182,82 @@ def _draw_text(
     draw.text(xy, text, font=font, fill=fill)
 
 
+def _break_oversized_word(
+    draw: ImageDraw.ImageDraw,
+    word: str,
+    language: str,
+    size: int,
+    bold: bool,
+    max_width: int,
+) -> list[str]:
+    """Split a single token wider than max_width into safe character chunks without overflowing."""
+    if not word or max_width <= 0:
+        return [word] if word else []
+    if _measure_text_width(draw, word, language, size, bold) <= max_width:
+        return [word]
+    chunks: list[str] = []
+    buf = ""
+    for ch in word:
+        cand = buf + ch
+        if buf and _measure_text_width(draw, cand, language, size, bold) > max_width:
+            chunks.append(buf)
+            buf = ch
+        else:
+            buf = cand
+    if buf:
+        chunks.append(buf)
+    return chunks
+
+
+def _truncate_to_width(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    language: str,
+    size: int,
+    bold: bool,
+    max_width: int,
+) -> str:
+    """Truncate text cleanly by measured pixel width (handles wide Tamil glyphs accurately)."""
+    cleaned = (text or "").strip()
+    if not cleaned or max_width <= 0:
+        return ""
+    if _measure_text_width(draw, cleaned, language, size, bold) <= max_width:
+        return cleaned
+    ellipsis = "…"
+    lo, hi = 0, len(cleaned)
+    best = ellipsis
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = cleaned[:mid].rstrip(" .,:;|/-") + ellipsis
+        if _measure_text_width(draw, cand, language, size, bold) <= max_width:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def _is_rendered_image_path(path: Path | None) -> bool:
+    """Defense-in-depth: refuse to composite previously rendered graphic filenames as backgrounds."""
+    if path is None:
+        return False
+    low = str(path).replace("\\", "/").lower()
+    basename = low.rsplit("/", 1)[-1]
+    if any(frag in low for frag in ("/newspilot_ai/images/", "/newspilot_ai/carousels/", "/graphics/")):
+        return True
+    return any(tok in basename for tok in ("news_card_", "carousel_slide_", "template_", "thumb_"))
+
+
 def _wrap_lines(draw: ImageDraw.ImageDraw, text: str, language: str, size: int, bold: bool, max_width: int) -> list[str]:
     words = (text or "").split()
     if not words:
         return []
+    expanded: list[str] = []
+    for w in words:
+        expanded.extend(_break_oversized_word(draw, w, language, size, bold, max_width))
     lines: list[str] = []
-    current = words[0]
-    for word in words[1:]:
+    current = expanded[0]
+    for word in expanded[1:]:
         candidate = f"{current} {word}"
         if _measure_text_width(draw, candidate, language, size, bold) <= max_width:
             current = candidate
@@ -1173,12 +1242,18 @@ def render_news_graphic(
     primary_rgb = hex_to_rgb(design["primary_color"], (9, 13, 22))
     accent_rgb = hex_to_rgb(design["accent_color"], (59, 130, 246))
 
-    if background_image_path and background_image_path.exists():
-        bg_img = Image.open(background_image_path).convert("RGBA")
-        base = _cover_crop(bg_img, width, height, focus_y=0.38)
+    # Always start from a fresh, opaque canvas so no prior text layers can ever ghost or stack.
+    base = Image.new("RGBA", (width, height), primary_rgb + (255,))
+    safe_bg_path = background_image_path if (background_image_path and background_image_path.exists() and not _is_rendered_image_path(background_image_path)) else None
+    if safe_bg_path is not None:
+        with Image.open(safe_bg_path) as raw_bg:
+            bg_img = raw_bg.convert("RGBA")
+        cropped = _cover_crop(bg_img, width, height, focus_y=0.38)
+        base.paste(cropped, (0, 0))
         base = _apply_broadcast_scrims(base, primary_rgb, has_photo=True)
     else:
-        base = _draw_broadcast_backdrop(width, height, design, headline_number or 1)
+        backdrop = _draw_broadcast_backdrop(width, height, design, headline_number or 1)
+        base.paste(backdrop.convert("RGBA"), (0, 0))
         base = _apply_broadcast_scrims(base, primary_rgb, has_photo=False)
 
     draw = ImageDraw.Draw(base)
@@ -1191,13 +1266,39 @@ def render_news_graphic(
     else:
         margin_k = margin
 
+    # Draw optional Tamil visual disclosure badge first so the kicker width never collides with it.
+    badge_right_limit = width - margin
+    if visual_label_ta and visual_label_ta.strip():
+        vl_text = visual_label_ta.strip()[:28]
+        vl_lang = "ta" if any("\u0B80" <= ch <= "\u0BFF" for ch in vl_text) else "en"
+        vl_w = int(_measure_text_width(draw, vl_text, vl_lang, 22, True)) + 30
+        bx0 = max(margin_k + 140, width - margin - vl_w)
+        draw.rounded_rectangle(
+            [bx0, kicker_y - 4, width - margin, kicker_y + 42],
+            radius=8,
+            fill=(15, 23, 42, 215),
+            outline=accent_rgb + (210,),
+            width=2,
+        )
+        _draw_text(base, draw, (bx0 + 15, kicker_y + 6), vl_text, language=vl_lang, size=22, bold=True, fill=(248, 250, 252, 255))
+        badge_right_limit = bx0 - 20
+
     draw.rectangle([margin_k, kicker_y + 52, margin_k + 120, kicker_y + 60], fill=accent_rgb + (255,))
     num_prefix = f"{headline_number:02d}  ·  " if headline_number else ""
+    max_kicker_w = max(120, badge_right_limit - margin_k)
+    kicker_text = _truncate_to_width(
+        draw,
+        f"{num_prefix}{category.upper()}  ·  {date_label}",
+        language,
+        28,
+        True,
+        max_kicker_w,
+    )
     _draw_text(
         base,
         draw,
         (margin_k, kicker_y),
-        f"{num_prefix}{category.upper()}  ·  {date_label}",
+        kicker_text,
         language=language,
         size=28,
         bold=True,
@@ -1205,6 +1306,9 @@ def render_news_graphic(
     )
 
     is_tall = height >= 1900
+    footer_y = height - 134
+    footer_divider_y = footer_y - 24
+
     headline_top = int(height * (0.34 if is_tall else 0.28))
     headline_max_h = int(height * (0.24 if is_tall else 0.27))
     h_size, h_lines, h_step = _fit_text_block(
@@ -1212,40 +1316,39 @@ def render_news_graphic(
     )
     y = headline_top
     for line in h_lines:
+        if y + h_step > footer_divider_y - 32:
+            break
         _draw_text(base, draw, (margin, y), line, language=language, size=h_size, bold=True, fill=(248, 250, 252, 255))
         y += h_step
 
     y += 32
-    summary_max_h = max(160, height - y - (360 if is_tall else 190))
-    s_size, s_lines, s_step = _fit_text_block(
-        draw, summary, language, max_text_w, summary_max_h, start_size=36, min_size=24, bold=False, line_spacing=1.38
-    )
-    for line in s_lines:
-        _draw_text(base, draw, (margin, y), line, language=language, size=s_size, bold=False, fill=(203, 213, 225, 255))
-        y += s_step
+    summary_bottom_limit = (height - 360) if is_tall else (footer_divider_y - 28)
+    summary_max_h = max(0, summary_bottom_limit - y)
+    if summary and summary_max_h >= 28:
+        s_size, s_lines, s_step = _fit_text_block(
+            draw, summary, language, max_text_w, summary_max_h, start_size=36, min_size=24, bold=False, line_spacing=1.38
+        )
+        for line in s_lines:
+            if y + s_step > summary_bottom_limit + 4:
+                break
+            _draw_text(base, draw, (margin, y), line, language=language, size=s_size, bold=False, fill=(203, 213, 225, 255))
+            y += s_step
 
-    if visual_label_ta:
-        vl_text = visual_label_ta.strip()[:28]
-        vl_lang = "ta" if any("\u0B80" <= ch <= "\u0BFF" for ch in vl_text) else "en"
-        vl_w = int(_measure_text_width(draw, vl_text, vl_lang, 22, True)) + 30
-        bx0 = max(margin, width - margin - vl_w)
-        draw.rounded_rectangle([bx0, kicker_y - 4, width - margin, kicker_y + 42], radius=8, fill=(15, 23, 42, 215), outline=accent_rgb + (210,), width=2)
-        _draw_text(base, draw, (bx0 + 15, kicker_y + 6), vl_text, language=vl_lang, size=22, bold=True, fill=(248, 250, 252, 255))
-
-    footer_y = height - 134
-    draw.line([(margin, footer_y - 24), (width - margin, footer_y - 24)], fill=(148, 163, 184, 90), width=2)
+    draw.line([(margin, footer_divider_y), (width - margin, footer_divider_y)], fill=(148, 163, 184, 90), width=2)
     bw = _measure_text_width(draw, brand_name, "en", 26, True)
-    footer_max_w = max(240, int(width - margin * 2 - bw - 28))
+    footer_max_w = max(200, int(width - margin * 2 - bw - 32))
     label_suffix = ""
     if is_illustrative and not visual_label_ta:
         label_suffix = " (விளக்கப் படம்)" if language == "ta" else " (Editorial card)"
     src_line = f"Source: {source_label}{label_suffix}"
     if image_credit and image_credit.strip() not in src_line:
-        _draw_text(base, draw, (margin, footer_y - 4), src_line[:48], language=language, size=22, bold=False, fill=(203, 213, 225, 255))
-        _draw_text(base, draw, (margin, footer_y + 28), f"Credit: {image_credit.strip()[:54]}", language="en", size=19, bold=False, fill=(148, 163, 184, 240))
+        safe_src = _truncate_to_width(draw, src_line, language, 22, False, footer_max_w)
+        safe_credit = _truncate_to_width(draw, f"Credit: {image_credit.strip()}", "en", 19, False, footer_max_w)
+        _draw_text(base, draw, (margin, footer_y - 4), safe_src, language=language, size=22, bold=False, fill=(203, 213, 225, 255))
+        _draw_text(base, draw, (margin, footer_y + 28), safe_credit, language="en", size=19, bold=False, fill=(148, 163, 184, 240))
     else:
-        max_chars = max(24, min(60, int(footer_max_w / 12)))
-        _draw_text(base, draw, (margin, footer_y), src_line[:max_chars], language=language, size=23, bold=False, fill=(148, 163, 184, 255))
+        safe_src = _truncate_to_width(draw, src_line, language, 23, False, footer_max_w)
+        _draw_text(base, draw, (margin, footer_y), safe_src, language=language, size=23, bold=False, fill=(148, 163, 184, 255))
     _draw_text(base, draw, (int(width - margin - bw), footer_y), brand_name, language="en", size=26, bold=True, fill=accent_rgb + (255,))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)

@@ -48,6 +48,32 @@ _MIN_IMAGE_WIDTH = 200
 _MIN_IMAGE_HEIGHT = 120
 _MAX_IMAGE_PIXELS = 40_000_000
 _AGGREGATOR_HOSTS = {"news.google.com", "news.yahoo.com"}
+_RENDERED_OUTPUT_PATH_FRAGMENTS = (
+    "newspilot_ai/images/",
+    "newspilot_ai/carousels/",
+    "newspilot_ai/reels/",
+    "newspilot_ai/thumbnails/",
+    "/graphics/",
+)
+_RENDERED_OUTPUT_FILENAME_TOKENS = (
+    "news_card_",
+    "carousel_slide_",
+    "reel_",
+    "thumb_",
+    "template_",
+)
+
+
+def is_rendered_output_url(url: str) -> bool:
+    """Return True if a URL points to a previously rendered IsmaNEWS/NewsPilot graphic or video asset."""
+    raw = str(url or "").strip().lower()
+    if not raw:
+        return False
+    if any(frag in raw for frag in _RENDERED_OUTPUT_PATH_FRAGMENTS):
+        return True
+    parsed_path = urlparse(raw).path.lower()
+    basename = parsed_path.rsplit("/", 1)[-1] if parsed_path else raw
+    return any(tok in basename for tok in _RENDERED_OUTPUT_FILENAME_TOKENS)
 
 
 def _assert_public_ip(ip_str: str) -> None:

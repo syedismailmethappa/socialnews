@@ -49,6 +49,7 @@ if __package__:
         download_secure_asset,
         fetch_og_image_candidates,
         inspect_and_normalize_image,
+        is_rendered_output_url,
         render_temp_workspace,
     )
     from .tts_provider import (
@@ -85,6 +86,7 @@ else:
         download_secure_asset,
         fetch_og_image_candidates,
         inspect_and_normalize_image,
+        is_rendered_output_url,
         render_temp_workspace,
     )
     from tts_provider import (
@@ -1292,7 +1294,17 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                     and chosen_url.startswith("https://")
                     and str(scene.get("image_rights_status") or "").lower() == "authorized"
                 )
-                if is_stock_video_scene:
+                if chosen_url and is_rendered_output_url(chosen_url):
+                    warnings.append(f"Blocked rendered graphic URL for scene {idx}: {chosen_url[:80]}")
+                    chosen_url = ""
+                    photo_credit = ""
+                    bg_photo_path, bg_warn, diag_status, diag_reason = (
+                        None,
+                        "",
+                        "rendered_output_blocked",
+                        "Previously rendered news graphic URL cannot be reused as raw scene media.",
+                    )
+                elif is_stock_video_scene:
                     bg_photo_path, bg_warn, diag_status, diag_reason = None, "", "video_pending", ""
                 else:
                     bg_photo_path, bg_warn, diag_status, diag_reason = _try_download_diag(
@@ -1618,6 +1630,10 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             {
                 "title": video_project.get("title") or f"Daily News Recap Reel — {date_label}",
                 "asset_type": "video",
+                "asset_role": "rendered_video",
+                "is_generated_output": True,
+                "is_rights_verified": False,
+                "source_provider": "video_worker",
                 "url": upload["secure_url"],
                 "storage_provider": "cloudinary",
                 "storage_public_id": upload.get("public_id", ""),
