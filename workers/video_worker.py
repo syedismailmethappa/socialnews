@@ -54,6 +54,16 @@ if __package__:
         is_rendered_output_url,
         render_temp_workspace,
     )
+    from .tamil_narration import (
+        TAMIL_BREAKING_INTRO,
+        TAMIL_OUTRO,
+        TAMIL_STANDARD_INTRO,
+        is_confirmed_breaking_news,
+        is_valid_tamil_voice_id,
+        normalize_tamil_narration,
+        prepare_tamil_reel_narration,
+        validate_tamil_narration,
+    )
     from .tts_provider import (
         TTSProviderError,
         build_ass_subtitles,
@@ -100,6 +110,16 @@ else:
         inspect_and_normalize_image,
         is_rendered_output_url,
         render_temp_workspace,
+    )
+    from tamil_narration import (
+        TAMIL_BREAKING_INTRO,
+        TAMIL_OUTRO,
+        TAMIL_STANDARD_INTRO,
+        is_confirmed_breaking_news,
+        is_valid_tamil_voice_id,
+        normalize_tamil_narration,
+        prepare_tamil_reel_narration,
+        validate_tamil_narration,
     )
     from tts_provider import (
         TTSProviderError,
@@ -387,13 +407,32 @@ def _verify_public_video_url(url: str) -> None:
 _TAMIL_UNICODE_RE = re.compile(r"[\u0B80-\u0BFF]")
 
 
-def _has_meaningful_tamil_script(text: str, min_chars: int = 4) -> bool:
-    cleaned = str(text or "")
-    tamil_count = len(_TAMIL_UNICODE_RE.findall(cleaned))
-    if tamil_count < min_chars:
-        return False
-    latin_count = len(re.findall(r"[A-Za-z]", cleaned))
-    return tamil_count >= max(min_chars, int(latin_count * 0.25))
+def _has_meaningful_tamil_script(text: str, min_chars: int = 12) -> bool:
+    is_valid, _, _ = validate_tamil_narration(text, min_tamil_chars=min_chars)
+    return is_valid
+
+
+def _rewrite_tamil_narration_with_gemini(text: str, reasons: list[str]) -> str:
+    """Attempt one strict Gemini rewrite to eliminate any untranslated English words from Tamil narration."""
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return ""
+    from google import genai
+
+    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    client = genai.Client(api_key=api_key)
+    issues = " ".join(dict.fromkeys(reasons))[:300]
+    prompt = (
+        "Rewrite the following Tamil news narration script so that 100% of spoken words are in "
+        "natural broadcast Tamil Unicode script (தமிழ்). "
+        "Zero English words, zero Roman-script letters, zero digits. "
+        "Transliterate proper names, brands, and acronyms into Tamil, and spell out all numbers in Tamil words. "
+        f"Preserve all facts accurately. Issues found: {issues}\n\n"
+        "Return ONLY the rewritten pure Tamil spoken script text (no JSON, no markdown, no notes):\n"
+        f"{text}"
+    )
+    response = client.models.generate_content(model=model, contents=prompt)
+    return str(getattr(response, "text", "") or "").strip()
 
 
 def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) -> tuple[str, list[dict[str, Any]]]:
@@ -465,9 +504,12 @@ def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) 
         for a in articles[:8]
     ]
     tamil_instruction = (
-        "CRITICAL LANGUAGE REQUIREMENT: Write full_script and every scene's headline, "
-        "on_screen_text, and narration_text in natural broadcast Tamil Unicode script (தமிழ்). "
-        "Do NOT output English sentences (keep only unavoidable proper nouns/source credits).\n"
+        f"CRITICAL TAMIL-ONLY REQUIREMENT: Write full_script and every scene's headline, "
+        f"on_screen_text, and narration_text in 100% natural broadcast Tamil Unicode script (தமிழ்). "
+        f"ZERO English words, ZERO Roman-script letters, ZERO English sentences, and ZERO digits. "
+        f"Transliterate all names/acronyms naturally into Tamil and spell out numbers in Tamil words. "
+        f'Start with "{TAMIL_STANDARD_INTRO}" (or "{TAMIL_BREAKING_INTRO}" only for confirmed breaking news) '
+        f'and end with "{TAMIL_OUTRO}".\n'
         if lang == "ta"
         else ""
     )
@@ -531,26 +573,58 @@ def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) 
     if not scenes or not full_script:
         raise VideoWorkerError("Gemini returned empty video scene instructions.")
     if lang == "ta":
-        valid_ta = _has_meaningful_tamil_script(full_script, min_chars=12) and all(
-            _has_meaningful_tamil_script(s.get("narration_text", ""), min_chars=6)
-            and _has_meaningful_tamil_script(s.get("headline", ""), min_chars=4)
-            for s in scenes
-        )
+        def _normalize_generated(raw_full: str, raw_scenes: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]], bool, list[str]]:
+            is_breaking_gen = any(
+                is_confirmed_breaking_news(
+                    category=str(a.get("category") or ""),
+                    verification_status=str(a.get("verification_status") or ""),
+                )
+                for a in articles
+            )
+            prepared = prepare_tamil_reel_narration(
+                raw_full,
+                is_breaking=is_breaking_gen,
+                include_intro=True,
+                include_outro=True,
+                min_tamil_chars=12,
+            )
+            all_reasons = list(prepared["reasons"])
+            ok = bool(prepared["is_valid"])
+            norm_scenes: list[dict[str, Any]] = []
+            for sc in raw_scenes:
+                n_narr = normalize_tamil_narration(str(sc.get("narration_text") or ""))
+                n_head = normalize_tamil_narration(str(sc.get("headline") or ""))
+                ok_n, r_n, _ = validate_tamil_narration(n_narr, min_tamil_chars=6)
+                ok_h, r_h, _ = validate_tamil_narration(n_head, min_tamil_chars=4)
+                if not ok_n:
+                    ok = False
+                    all_reasons.extend(r_n)
+                if not ok_h:
+                    ok = False
+                    all_reasons.extend(r_h)
+                sc_copy = dict(sc)
+                sc_copy["narration_text"] = n_narr or sc.get("narration_text", "")
+                sc_copy["headline"] = n_head or sc.get("headline", "")
+                norm_scenes.append(sc_copy)
+            return prepared["script"], norm_scenes, ok, all_reasons
+
+        full_script, scenes, valid_ta, ta_reasons = _normalize_generated(full_script, scenes)
         if not valid_ta:
+            reason_msg = " ".join(dict.fromkeys(ta_reasons))[:300]
             retry_prompt = (
-                "IMPORTANT: Translate ALL headlines, on_screen_text, narration_text, and full_script "
-                "into natural spoken Tamil Unicode script (தமிழ்). Do NOT leave English sentences.\n\n"
+                f"IMPORTANT: Previous draft failed strict Tamil-only validation ({reason_msg}). "
+                "Rewrite ALL headlines, on_screen_text, narration_text, and full_script "
+                "in 100% pure Tamil Unicode script (தமிழ்) with zero English words or digits.\n\n"
                 + prompt
             )
             full_script, scenes = _call_and_parse(retry_prompt)
-            valid_ta = bool(scenes and full_script) and _has_meaningful_tamil_script(full_script, min_chars=12) and all(
-                _has_meaningful_tamil_script(s.get("narration_text", ""), min_chars=6)
-                and _has_meaningful_tamil_script(s.get("headline", ""), min_chars=4)
-                for s in scenes
-            )
+            if not scenes or not full_script:
+                raise VideoWorkerError("Gemini returned empty video scene instructions on Tamil retry.")
+            full_script, scenes, valid_ta, ta_reasons = _normalize_generated(full_script, scenes)
             if not valid_ta:
                 raise VideoWorkerError(
-                    "Tamil translation failed: Gemini did not return Tamil Unicode script for narration and subtitles."
+                    "TAMIL_NARRATION_VALIDATION_FAILED: untranslated English text remains in Reel narration/subtitles. "
+                    + " ".join(dict.fromkeys(ta_reasons))[:300]
                 )
     return full_script, scenes
 
@@ -1511,6 +1585,58 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
     if not full_script or not scenes:
         raise VideoWorkerError("Narration script or scenes list is empty.")
 
+    if language == "ta":
+        pron_map = (
+            voice_cfg.get("pronunciation_map")
+            if isinstance(voice_cfg.get("pronunciation_map"), dict)
+            else None
+        )
+        ds = video_project.get("design_settings") or {}
+        primary_art = articles[0] if articles else {}
+        is_breaking_reel = is_confirmed_breaking_news(
+            template_id=str(video_project.get("template_id") or design.get("template_id") or ""),
+            video_type=str(video_project.get("video_type") or ""),
+            category=str(primary_art.get("category") or ""),
+            is_breaking=bool(ds.get("is_breaking_news", False)),
+            verification_status=str(primary_art.get("verification_status") or ""),
+        )
+        prepared_ta = prepare_tamil_reel_narration(
+            full_script,
+            is_breaking=is_breaking_reel,
+            pronunciation_map=pron_map,
+            include_intro=True,
+            include_outro=True,
+            min_tamil_chars=12,
+        )
+        if not prepared_ta["is_valid"]:
+            try:
+                rewritten = _rewrite_tamil_narration_with_gemini(prepared_ta["body"] or full_script, prepared_ta["reasons"])
+            except Exception as exc:
+                rewritten = ""
+                warnings.append(f"Tamil Gemini rewrite failed: {exc}")
+            if rewritten:
+                prepared_ta = prepare_tamil_reel_narration(
+                    rewritten,
+                    is_breaking=is_breaking_reel,
+                    pronunciation_map=pron_map,
+                    include_intro=True,
+                    include_outro=True,
+                    min_tamil_chars=12,
+                )
+        if not prepared_ta["is_valid"]:
+            raise VideoWorkerError(
+                "TAMIL_NARRATION_VALIDATION_FAILED: Refusing to synthesize mixed-language or non-Tamil narration. "
+                + " ".join(prepared_ta["reasons"])
+            )
+        # Lock finalized Tamil spoken script so TTS, SRT, and ASS subtitles stay 1:1 synchronized
+        full_script = prepared_ta["script"]
+
+        requested_voice = str(voice_cfg.get("voice_id") or "").strip()
+        if requested_voice and not is_valid_tamil_voice_id(requested_voice):
+            raise VideoWorkerError(
+                f"TAMIL_VOICE_VALIDATION_FAILED: Refusing non-Tamil voice '{requested_voice}' for Tamil Reel narration."
+            )
+
     # Index articles strictly by ID for exact per-scene lookup (never rotate unrelated photos!)
     article_by_id = {str(a.get("id") or ""): a for a in articles if a.get("id")}
     all_articles_text_only = bool(articles) and all(bool(a.get("text_only_approved", False)) for a in articles)
@@ -2130,11 +2256,18 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             },
         )
 
-        reel_caption = (
-            f"{video_project.get('title') or f'Daily News Recap — {date_label}'}\n\n"
-            + "\n".join(f"• {s.get('headline')}" for s in scenes[:5] if s.get("headline"))
-            + f"\n\nNarrated in {language.upper()} · {design['closing_cta_text']} — {brand_name}"
-        )
+        if language == "ta":
+            reel_caption = (
+                f"{video_project.get('title') or f'இஸ்மா தமிழ் செய்திகள் — {date_label}'}\n\n"
+                + "\n".join(f"• {s.get('headline')}" for s in scenes[:5] if s.get("headline"))
+                + f"\n\n{TAMIL_OUTRO}"
+            )
+        else:
+            reel_caption = (
+                f"{video_project.get('title') or f'Daily News Recap — {date_label}'}\n\n"
+                + "\n".join(f"• {s.get('headline')}" for s in scenes[:5] if s.get("headline"))
+                + f"\n\nNarrated in {language.upper()} · {design['closing_cta_text']} — {brand_name}"
+            )
         default_tags = [t if str(t).startswith("#") else f"#{t}" for t in (brand.get("default_hashtags") or [])][:15]
         draft_payload: dict[str, Any] = {
             "title": video_project.get("title") or f"Daily News Recap Reel — {date_label}",

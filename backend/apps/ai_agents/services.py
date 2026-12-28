@@ -10,9 +10,11 @@ import html
 import json
 import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urljoin, urlparse
+from zoneinfo import ZoneInfo
 
 import feedparser
 import requests
@@ -28,6 +30,9 @@ from apps.sources.models import NewsSource
 from apps.workspaces.models import Workspace
 
 logger = logging.getLogger(__name__)
+_IST_TZ = ZoneInfo("Asia/Kolkata")
+# Lightweight in-process HTTP validator cache keyed by RSS URL to avoid redundant downloads
+_RSS_HTTP_CACHE: dict[str, dict[str, str]] = {}
 
 SENSITIVE_KEYWORDS = (
     "election", "vote", "ballot", "arrest", "murder", "allegation", "fraud",
@@ -1407,30 +1412,121 @@ def resolve_article_image(
         resp.close()
 
 
+def _ist_day_bounds_utc(now_utc: datetime | None = None) -> tuple[datetime, datetime]:
+    ref = now_utc or dj_timezone.now()
+    if not dj_timezone.is_aware(ref):
+        ref = dj_timezone.make_aware(ref, timezone.utc)
+    ist_date = ref.astimezone(_IST_TZ).date()
+    start_ist = datetime(ist_date.year, ist_date.month, ist_date.day, tzinfo=_IST_TZ)
+    end_ist = start_ist + timedelta(days=1)
+    return start_ist.astimezone(timezone.utc), end_ist.astimezone(timezone.utc)
+
+
+def _fetch_rss_with_cache_and_backoff(url: str, *, timeout: int = 12, max_attempts: int = 2) -> tuple[bytes | None, int]:
+    """Fetch RSS XML politely with conditional GET headers and bounded retry on transient 429/5xx."""
+    headers = {"User-Agent": "NewsPilotAI/1.0 (+https://newspilot.ai)"}
+    cached = _RSS_HTTP_CACHE.get(url) or {}
+    if cached.get("etag"):
+        headers["If-None-Match"] = cached["etag"]
+    if cached.get("last_modified"):
+        headers["If-Modified-Since"] = cached["last_modified"]
+
+    last_exc: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            resp = safe_http_get(url, timeout=timeout, headers=headers)
+            status_code = int(getattr(resp, "status_code", 200) or 200)
+            if status_code == 304:
+                return None, 304
+            if status_code == 429 or status_code >= 500:
+                if attempt < max_attempts:
+                    retry_after_raw = (getattr(resp, "headers", None) or {}).get("Retry-After", "")
+                    try:
+                        sleep_sec = min(5.0, max(0.5, float(retry_after_raw)))
+                    except (TypeError, ValueError):
+                        sleep_sec = min(4.0, 0.75 * attempt)
+                    time.sleep(sleep_sec)
+                    continue
+                if status_code == 429:
+                    raise requests.HTTPError(
+                        f"Publisher rate limit (HTTP 429) for feed {url}",
+                        response=resp,
+                    )
+            resp.raise_for_status()
+            resp_headers = getattr(resp, "headers", None) or {}
+            if resp_headers.get("ETag") or resp_headers.get("Last-Modified"):
+                _RSS_HTTP_CACHE[url] = {
+                    "etag": str(resp_headers.get("ETag") or "")[:200],
+                    "last_modified": str(resp_headers.get("Last-Modified") or "")[:200],
+                }
+            return resp.content, status_code
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            last_exc = exc
+            if attempt < max_attempts:
+                time.sleep(min(3.0, 0.75 * attempt))
+                continue
+            raise
+    if last_exc:
+        raise last_exc
+    return b"", 200
+
+
 # Agent 1 — News Research Agent
 def collect_news_for_source(source: NewsSource, max_age_hours: int = 36) -> dict[str, int]:
-    """Fetch RSS entries safely with per-hop SSRF validation, deduplication, OG image backfill, and age filtering."""
+    """Fetch RSS entries safely with per-hop SSRF validation, conditional caching, IST non-duplicate cap, and age filtering."""
+    start_utc, end_utc = _ist_day_bounds_utc()
+    max_articles_daily = max(1, int(getattr(settings, "MAX_ARTICLES_DAILY", 120) or 120))
     daily_collected = NewsArticle.objects.filter(
         workspace=source.workspace,
-        created_at__date=dj_timezone.now().date(),
+        is_duplicate=False,
+        created_at__gte=start_utc,
+        created_at__lt=end_utc,
     ).count()
-    remaining_quota = max(0, settings.MAX_ARTICLES_DAILY - daily_collected)
-    stats = {"collected": 0, "duplicates": 0, "skipped_outdated": 0, "quota_limited": 0, "images_backfilled": 0}
+    remaining_quota = max(0, max_articles_daily - daily_collected)
+    stats: dict[str, int] = {
+        "collected": 0,
+        "duplicates": 0,
+        "skipped_outdated": 0,
+        "quota_limited": 0,
+        "images_backfilled": 0,
+        "licensed_images_checked": 0,
+        "licensed_images_found": 0,
+        "licensed_images_auto_approved": 0,
+        "rate_limited": 0,
+        "not_modified": 0,
+    }
     if remaining_quota == 0:
         stats["quota_limited"] = 1
+        source.last_fetched_at = dj_timezone.now()
+        source.last_error = (
+            f"Daily RSS article cap reached ({daily_collected}/{max_articles_daily} unique articles today IST). "
+            "Resets at 00:00 IST."
+        )[:500]
+        source.save(update_fields=["last_fetched_at", "last_error", "updated_at"])
         return stats
 
-    resp = safe_http_get(
-        source.url,
-        timeout=12,
-        headers={"User-Agent": "NewsPilotAI/1.0 (+https://newspilot.ai)"},
-    )
-    resp.raise_for_status()
-    parsed = feedparser.parse(resp.content)
+    try:
+        feed_bytes, status_code = _fetch_rss_with_cache_and_backoff(source.url, timeout=12, max_attempts=2)
+    except requests.HTTPError as exc:
+        code = getattr(getattr(exc, "response", None), "status_code", None)
+        if code == 429:
+            stats["rate_limited"] = 1
+        raise
+    if status_code == 304 or feed_bytes is None:
+        stats["not_modified"] = 1
+        source.last_fetched_at = dj_timezone.now()
+        source.last_error = ""
+        source.save(update_fields=["last_fetched_at", "last_error", "updated_at"])
+        return stats
+
+    parsed = feedparser.parse(feed_bytes)
     cutoff = dj_timezone.now() - timedelta(hours=max_age_hours)
     og_fetches_remaining = 12  # Keep feed sync snappy & polite to publisher servers
 
     for entry in parsed.entries[:40]:
+        if stats["collected"] >= remaining_quota:
+            stats["quota_limited"] = 1
+            break
         url = (entry.get("link") or "").strip()
         title = sanitize_untrusted_text(entry.get("title") or "", max_length=300)
         if not url or not title:
@@ -1781,24 +1877,43 @@ def summarize_article_with_gemini(article: NewsArticle, language: str = "en") ->
     except ValidationError as exc:
         raise ValueError(f"Gemini output failed schema validation: {exc}") from exc
 
-    if language == "ta" and not (
-        has_meaningful_tamil_script(validated.headline)
-        and has_meaningful_tamil_script(validated.summary, min_chars=10)
-    ):
-        retry_prompt = (
-            "Translate accurately into natural broadcast Tamil Unicode script (தமிழ்). "
-            "Do NOT output English sentences in headline, summary, key_facts, or caption.\n\n"
-            + prompt
-        )
-        raw_retry = _call_gemini_json(article.workspace, "editorial_agent", system_instruction, retry_prompt)
-        validated = EditorialSummarySchema.model_validate(raw_retry)
-        if not (
-            has_meaningful_tamil_script(validated.headline)
-            and has_meaningful_tamil_script(validated.summary, min_chars=10)
-        ):
-            raise ValueError(
-                "Tamil translation failed: Gemini did not return Tamil script for headline and summary."
+    if language == "ta":
+        from apps.videos.tamil_narration import detect_foreign_scripts, format_foreign_script_error
+
+        def _tamil_summary_errors(val: EditorialSummarySchema) -> list[str]:
+            errs: list[str] = []
+            if not has_meaningful_tamil_script(val.headline):
+                errs.append("headline lacks Tamil script")
+            if not has_meaningful_tamil_script(val.summary, min_chars=10):
+                errs.append("summary lacks Tamil script")
+            combined_fields = " ".join([
+                val.headline,
+                val.summary,
+                " ".join(val.key_facts or []),
+                val.caption or "",
+            ])
+            foreign = detect_foreign_scripts(combined_fields, expected_lang="ta")
+            if foreign:
+                errs.append(format_foreign_script_error(foreign))
+            return errs
+
+        ta_errors = _tamil_summary_errors(validated)
+        if ta_errors:
+            retry_prompt = (
+                "IMPORTANT: Previous output failed Tamil script validation: "
+                + "; ".join(ta_errors)[:300]
+                + "\nRewrite headline, summary, key_facts, and caption strictly in natural broadcast Tamil Unicode script (தமிழ்). "
+                "Do NOT include Bengali, Devanagari/Hindi, Telugu, Malayalam, Kannada, or any other non-Tamil script characters. "
+                "Do NOT output English sentences.\n\n"
+                + prompt
             )
+            raw_retry = _call_gemini_json(article.workspace, "editorial_agent", system_instruction, retry_prompt)
+            validated = EditorialSummarySchema.model_validate(raw_retry)
+            ta_errors_retry = _tamil_summary_errors(validated)
+            if ta_errors_retry:
+                raise ValueError(
+                    "Tamil translation failed validation: " + "; ".join(ta_errors_retry)[:350]
+                )
 
     summary, _ = NewsSummary.objects.update_or_create(
         article=article,
@@ -1819,15 +1934,37 @@ def summarize_article_with_gemini(article: NewsArticle, language: str = "en") ->
 
 # Agent 6 — Video Script Agent
 def generate_video_script(workspace: Workspace, articles: list[NewsArticle], language: str = "en", target_seconds: int = 30) -> VideoScriptSchema:
+    from apps.videos.tamil_narration import (
+        TAMIL_BREAKING_INTRO,
+        TAMIL_OUTRO,
+        TAMIL_STANDARD_INTRO,
+        is_confirmed_breaking_news,
+        normalize_tamil_narration,
+        prepare_tamil_reel_narration,
+        validate_tamil_narration,
+    )
+
     lang_label = {"en": "English", "ta": "Tamil", "hi": "Hindi"}.get(language, "English")
     items = "\n".join(
         f"- ARTICLE_ID={a.id} | {sanitize_untrusted_text(a.title, 200)} (Source: {a.publisher_name}): {sanitize_untrusted_text(a.excerpt, 500)}"
         for a in articles[:10]
     )
+    is_breaking = bool(articles) and any(
+        is_confirmed_breaking_news(
+            category=getattr(a, "category", "") or "",
+            verification_status=getattr(a, "verification_status", "") or "",
+        )
+        for a in articles
+    )
+    tamil_intro = TAMIL_BREAKING_INTRO if is_breaking else TAMIL_STANDARD_INTRO
     tamil_rule = (
-        " CRITICAL LANGUAGE REQUIREMENT: Write opening_hook, narration_script, closing_message, "
-        "and every scene's headline, on_screen_text, and narration_text in natural spoken Tamil Unicode script (தமிழ்). "
-        "Keep proper nouns/source credits clear, but NEVER output English sentences."
+        f" CRITICAL TAMIL-ONLY REQUIREMENT: Write opening_hook, narration_script, closing_message, "
+        f"and every scene's headline, on_screen_text, and narration_text in 100% natural spoken Tamil Unicode script (தமிழ்). "
+        f"ZERO English words, ZERO Roman-script letters, ZERO English sentences, ZERO untranslated acronyms, and ZERO digits in spoken text. "
+        f"Transliterate ALL proper names, publishers, and acronyms naturally into Tamil (e.g. NASA→நாசா, BBC→பி.பி.சி., Instagram→இன்ஸ்டாகிராம், India→இந்தியா, AI→செயற்கை நுண்ணறிவு). "
+        f"Spell out ALL numbers and percentages in Tamil words (e.g. 2026→இரண்டாயிரத்து இருபத்தாறு, 50%→ஐம்பது சதவீதம்). "
+        f'Use opening_hook "{tamil_intro}" and closing_message "{TAMIL_OUTRO}". '
+        f"Do NOT repeat headlines across sentences. Use crisp conversational broadcast Tamil."
         if language == "ta"
         else ""
     )
@@ -1848,27 +1985,63 @@ def generate_video_script(workspace: Workspace, articles: list[NewsArticle], lan
     script = VideoScriptSchema.model_validate(raw)
 
     if language == "ta":
-        all_tamil = has_meaningful_tamil_script(script.narration_script, min_chars=12) and all(
-            has_meaningful_tamil_script(sc.narration_text, min_chars=6)
-            and has_meaningful_tamil_script(sc.headline, min_chars=4)
-            for sc in script.scenes
-        )
-        if not all_tamil:
+        def _normalize_and_check(sc_obj: VideoScriptSchema) -> tuple[VideoScriptSchema, bool, list[str]]:
+            prepared = prepare_tamil_reel_narration(
+                sc_obj.narration_script,
+                is_breaking=is_breaking,
+                include_intro=True,
+                include_outro=True,
+                min_tamil_chars=12,
+            )
+            norm_scenes = []
+            all_reasons = list(prepared["reasons"])
+            scenes_ok = True
+            for scene in sc_obj.scenes:
+                norm_narr = normalize_tamil_narration(scene.narration_text)
+                norm_head = normalize_tamil_narration(scene.headline)
+                ok_narr, narr_reasons, _ = validate_tamil_narration(norm_narr, min_tamil_chars=6)
+                ok_head, head_reasons, _ = validate_tamil_narration(norm_head, min_tamil_chars=4)
+                if not ok_narr:
+                    scenes_ok = False
+                    all_reasons.extend(narr_reasons)
+                if not ok_head:
+                    scenes_ok = False
+                    all_reasons.extend(head_reasons)
+                norm_scenes.append(
+                    scene.model_copy(
+                        update={
+                            "headline": norm_head or scene.headline,
+                            "narration_text": norm_narr or scene.narration_text,
+                        }
+                    )
+                )
+            updated = sc_obj.model_copy(
+                update={
+                    "opening_hook": prepared["intro"],
+                    "narration_script": prepared["script"],
+                    "closing_message": TAMIL_OUTRO,
+                    "scenes": norm_scenes,
+                }
+            )
+            return updated, (bool(prepared["is_valid"]) and scenes_ok), all_reasons
+
+        script, is_valid_ta, ta_reasons = _normalize_and_check(script)
+        if not is_valid_ta:
+            reason_summary = " ".join(dict.fromkeys(ta_reasons))[:400]
             retry_prompt = (
-                "IMPORTANT: Translate ALL headlines, on-screen text, narration_text, opening_hook, "
-                "narration_script, and closing_message into natural Tamil Unicode script (தமிழ்). "
-                "Do NOT leave English sentences untranslated.\n\n"
+                "IMPORTANT: Previous output still contained non-Tamil or invalid narration text. "
+                f"Issues detected: {reason_summary}\n"
+                "Rewrite ALL headlines, on_screen_text, narration_text, opening_hook, "
+                "narration_script, and closing_message in 100% pure Tamil Unicode script (தமிழ்). "
+                "Transliterate every English name, acronym, brand, and spell out every number in Tamil words.\n\n"
                 + prompt
             )
             raw_retry = _call_gemini_json(workspace, "video_script_agent", system_instruction, retry_prompt)
-            script = VideoScriptSchema.model_validate(raw_retry)
-            all_tamil = has_meaningful_tamil_script(script.narration_script, min_chars=12) and all(
-                has_meaningful_tamil_script(sc.narration_text, min_chars=6)
-                and has_meaningful_tamil_script(sc.headline, min_chars=4)
-                for sc in script.scenes
-            )
-            if not all_tamil:
+            script_retry = VideoScriptSchema.model_validate(raw_retry)
+            script, is_valid_ta, ta_reasons = _normalize_and_check(script_retry)
+            if not is_valid_ta:
                 raise ValueError(
-                    "Tamil translation failed: Gemini returned non-Tamil script for Reel narration/subtitles."
+                    "Tamil translation failed: untranslated English text remains in Reel narration/subtitles. "
+                    + " ".join(dict.fromkeys(ta_reasons))[:300]
                 )
     return script

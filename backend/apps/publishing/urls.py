@@ -706,14 +706,7 @@ class ScheduledPostViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         if scheduled.draft.status != ContentDraft.Status.SCHEDULED:
             scheduled.draft.status = ContentDraft.Status.SCHEDULED
             scheduled.draft.save(update_fields=["status", "updated_at"])
-        ensure_publish_job_for_scheduled_post(scheduled, sync_existing=True)
-        existing_job = AutomationJob.objects.filter(idempotency_key=f"pub:{scheduled.id}").first()
-        if existing_job and existing_job.status in {AutomationJob.Status.FAILED, AutomationJob.Status.CANCELLED}:
-            existing_job.status = AutomationJob.Status.QUEUED
-            existing_job.attempts = 0
-            existing_job.run_after = scheduled.scheduled_for
-            existing_job.last_error = ""
-            existing_job.save(update_fields=["status", "attempts", "run_after", "last_error", "updated_at"])
+        ensure_publish_job_for_scheduled_post(scheduled, sync_existing=True, allow_reopen=True)
         return Response(ScheduledPostSerializer(scheduled).data)
 
 

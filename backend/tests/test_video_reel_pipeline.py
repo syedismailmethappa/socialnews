@@ -91,7 +91,7 @@ def test_generate_reel_preserves_article_and_language_without_gemini():
     assert str(article.id) in data["source_article_ids"]
     assert data["script_source"] == "editorial_deterministic"
     assert len(data["scenes"]) >= 3
-    assert data["voice_id"] == "ta-IN-PallaviNeural"
+    assert data["voice_id"] == "ta-IN-ValluvarNeural"
     assert data["subtitles_srt"]
 
 

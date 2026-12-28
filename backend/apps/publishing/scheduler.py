@@ -99,15 +99,15 @@ def _can_promote_existing_dry_run_job(scheduled: ScheduledPost, existing_payload
         return True
     if existing_payload.get("deferred_until_due") is True:
         return True
-    # Safe recovery ONLY for unambiguous pre-fix automated DailyReelSlot jobs created
-    # before deferred_until_due tracking existed: must carry dry_run=True and
-    # live_publish_authorized=False, must not come from manual/dry-run-test triggers,
-    # workspace must opt into AUTOMATIC + auto_approve_verified_content, and the linked
-    # DailyReelSlot must be READY or CONTAINER_READY.
+    # Safe recovery ONLY for unambiguous automated DailyReelSlot jobs created
+    # before deferred_until_due tracking existed (or legacy jobs missing an explicit
+    # boolean dry_run flag): must not be explicit_dry_run, must not come from
+    # manual/dry_run_test triggers, workspace must opt into AUTOMATIC +
+    # auto_approve_verified_content, and linked DailyReelSlot must be READY/CONTAINER_READY.
     if (
         existing_payload.get("explicit_dry_run") is not True
-        and existing_payload.get("dry_run") is True
-        and existing_payload.get("live_publish_authorized") is False
+        and existing_payload.get("dry_run") is not False
+        and existing_payload.get("live_publish_authorized") in (False, None)
         and str(existing_payload.get("trigger_source") or "").strip().lower() not in {"manual", "dry_run_test"}
         and scheduled.workspace.automation_mode == Workspace.AutomationMode.AUTOMATIC
         and bool(getattr(scheduled.workspace, "auto_approve_verified_content", False))
@@ -163,6 +163,7 @@ def ensure_publish_job_for_scheduled_post(
     now: datetime | None = None,
     sync_existing: bool = True,
     explicit_dry_run: bool = False,
+    allow_reopen: bool = False,
 ) -> tuple[AutomationJob | None, bool, list[str]]:
     """
     Idempotently create (or safely sync/promote when still QUEUED) the publish_post
@@ -199,7 +200,12 @@ def ensure_publish_job_for_scheduled_post(
     # Preserve explicitly requested dry-run jobs unconditionally.
     if existing and existing_payload.get("explicit_dry_run") is True:
         return existing, False, ["Explicitly requested dry-run job; automatic live promotion skipped."]
-    if existing and not explicit_dry_run and existing_payload.get("dry_run", True) is not False:
+    if (
+        existing
+        and not explicit_dry_run
+        and existing_payload.get("dry_run", True) is not False
+        and not (allow_reopen and existing.status in {AutomationJob.Status.FAILED, AutomationJob.Status.CANCELLED})
+    ):
         if not _can_promote_existing_dry_run_job(scheduled, existing_payload):
             return existing, False, ["Existing dry-run job is not marked as deferred automated slot; refusing blind promotion."]
 
@@ -243,9 +249,29 @@ def ensure_publish_job_for_scheduled_post(
             if changed_fields:
                 changed_fields.append("updated_at")
                 existing.save(update_fields=changed_fields)
-        elif sync_existing and existing.status == AutomationJob.Status.CANCELLED:
-            # Re-open a cancelled job ONLY when retrying a failed post via retry()
-            pass
+        elif allow_reopen and existing.status in {AutomationJob.Status.FAILED, AutomationJob.Status.CANCELLED}:
+            # Re-open a FAILED/CANCELLED job ONLY on explicit authorized retry()
+            # and always rewrite payload with explicit boolean dry_run / live_publish_authorized
+            # so stale or missing dry_run flags never cause permanent dry_run failures.
+            existing.status = AutomationJob.Status.QUEUED
+            existing.attempts = 0
+            existing.run_after = run_after
+            existing.last_error = ""
+            existing.worker_id = ""
+            existing.lease_expires_at = None
+            existing.payload = payload
+            existing.save(
+                update_fields=[
+                    "status",
+                    "attempts",
+                    "run_after",
+                    "last_error",
+                    "worker_id",
+                    "lease_expires_at",
+                    "payload",
+                    "updated_at",
+                ]
+            )
         return existing, False, blockers
 
     try:

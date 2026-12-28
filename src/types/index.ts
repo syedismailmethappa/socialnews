@@ -589,8 +589,73 @@ export interface DailyQuotaUsage {
   max_videos_daily: number;
   images_created_today: number;
   max_images_daily: number;
+  video_renders_remaining?: number;
+  video_failed_today?: number;
+  image_renders_remaining?: number;
+  image_failed_today?: number;
   articles_collected_today: number;
   max_articles_daily: number;
+}
+
+export interface DashboardWorkerHealth {
+  status: 'healthy' | 'degraded' | 'idle';
+  last_heartbeat_at: string | null;
+  last_heartbeat_age_seconds: number | null;
+  last_worker_id: string;
+  active_leased_jobs: number;
+  stale_leased_jobs: number;
+}
+
+export interface DashboardSourceHealthItem {
+  id: string;
+  name: string;
+  enabled: boolean;
+  language: string;
+  status: 'healthy' | 'quota_limited' | 'error' | 'never_fetched' | 'disabled';
+  last_fetched_at: string | null;
+  last_error: string;
+  total_articles_collected: number;
+}
+
+export interface DashboardSourceHealth {
+  total: number;
+  enabled: number;
+  healthy: number;
+  failing: number;
+  sources: DashboardSourceHealthItem[];
+}
+
+export interface DashboardGeminiQuota {
+  requests_used_today: number;
+  requests_limit: number;
+  requests_remaining: number;
+  failed_today: number;
+  quota_errors_today: number;
+  quota_exhausted: boolean;
+}
+
+export interface DashboardJobFailure {
+  id: string;
+  job_type: string;
+  error: string;
+  attempts: number;
+  max_attempts: number;
+  updated_at: string | null;
+}
+
+export interface DashboardJobsSummary {
+  pending_jobs: number;
+  queued_jobs: number;
+  leased_jobs: number;
+  stale_jobs: number;
+  failed_jobs_today: number;
+  recent_failures: DashboardJobFailure[];
+}
+
+export interface DashboardSkippedReason {
+  reason: string;
+  count: number;
+  status: string;
 }
 
 export interface DailyReelDashboard {
@@ -637,6 +702,11 @@ export interface DailyReelDashboard {
   auto_prepare_ig_containers: boolean;
   max_missed_cycles_per_tick?: number;
   quota?: DailyQuotaUsage;
+  worker_health?: DashboardWorkerHealth;
+  source_health?: DashboardSourceHealth;
+  gemini_quota?: DashboardGeminiQuota;
+  jobs_summary?: DashboardJobsSummary;
+  skipped_reasons?: DashboardSkippedReason[];
   morning_reel_slots: string[];
   evening_reel_slots: string[];
   slots: DailyReelSlotItem[];

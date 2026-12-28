@@ -103,6 +103,16 @@ def claim_next_job(
                             job.last_error = ""
                             job.save(update_fields=["status", "last_error", "updated_at"])
                             continue
+                        if sched.reconciliation_required:
+                            job.status = AutomationJob.Status.FAILED
+                            job.last_error = "Previous publish attempt requires reconciliation before retrying."
+                            job.result = {
+                                **(job.result if isinstance(job.result, dict) else {}),
+                                "error_class": "reconciliation_required",
+                                "no_retry": True,
+                            }
+                            job.save(update_fields=["status", "last_error", "result", "updated_at"])
+                            continue
                         if sched.scheduled_for and sched.scheduled_for > now:
                             # Never claim or publish before the scheduled UTC time.
                             if job.run_after != sched.scheduled_for:

@@ -38,17 +38,51 @@ class TTSProviderError(RuntimeError):
     """Raised when audio synthesis or FFprobe duration measurement fails."""
 
 
+TAMIL_FEMALE_EDGE_VOICE = "ta-IN-PallaviNeural"
+TAMIL_MALE_EDGE_VOICE = "ta-IN-ValluvarNeural"
+
 DEFAULT_EDGE_VOICES = {
     "en": "en-IN-NeerjaNeural",
-    "ta": "ta-IN-PallaviNeural",
+    "ta": TAMIL_MALE_EDGE_VOICE,
     "hi": "hi-IN-SwaraNeural",
 }
 
 DEFAULT_GOOGLE_VOICES = {
     "en": ("en-IN", "en-IN-Wavenet-D"),
-    "ta": ("ta-IN", "ta-IN-Wavenet-A"),
+    "ta": ("ta-IN", "ta-IN-Wavenet-B"),
     "hi": ("hi-IN", "hi-IN-Wavenet-D"),
 }
+
+
+def resolve_edge_voice_for_language(language: str, voice_id: str | None = None) -> str:
+    """Resolve an Edge TTS voice strictly matching the requested language (never fall back to English for Tamil)."""
+    lang = (language or "en").strip().lower()
+    requested = str(voice_id or "").strip()
+    if lang == "ta":
+        if requested:
+            if not requested.lower().startswith(("ta-", "ta_")):
+                raise TTSProviderError(
+                    f"Refusing non-Tamil Edge TTS voice '{requested}' for Tamil Reel narration."
+                )
+            return requested
+        return DEFAULT_EDGE_VOICES["ta"]
+    return requested or DEFAULT_EDGE_VOICES.get(lang, DEFAULT_EDGE_VOICES["en"])
+
+
+def resolve_google_voice_for_language(language: str, voice_id: str | None = None) -> tuple[str, str]:
+    """Resolve a Google Cloud TTS (language_code, voice_name) pair without English fallback for Tamil."""
+    lang = (language or "en").strip().lower()
+    lang_code, default_name = DEFAULT_GOOGLE_VOICES.get(lang, DEFAULT_GOOGLE_VOICES["en"])
+    requested = str(voice_id or "").strip()
+    if lang == "ta":
+        if requested:
+            if not requested.lower().startswith(("ta-", "ta_")):
+                raise TTSProviderError(
+                    f"Refusing non-Tamil Google TTS voice '{requested}' for Tamil Reel narration."
+                )
+            return ("ta-IN", requested)
+        return ("ta-IN", default_name)
+    return (lang_code, requested or default_name)
 
 
 def measure_audio_duration(audio_path: Path) -> float:
@@ -392,7 +426,7 @@ class EdgeTTSProvider(TTSProvider):
         except ImportError as exc:
             raise TTSProviderError("edge-tts is not installed. Run pip install -r workers/requirements.txt.") from exc
 
-        selected_voice = voice_id or DEFAULT_EDGE_VOICES.get(language, DEFAULT_EDGE_VOICES["en"])
+        selected_voice = resolve_edge_voice_for_language(language, voice_id)
         rate_pct = int(round((speed - 1.0) * 100))
         rate_str = f"{rate_pct:+d}%"
 
@@ -448,8 +482,8 @@ class GoogleCloudTTSProvider(TTSProvider):
             creds_info = json.loads(creds_raw)
             credentials = service_account.Credentials.from_service_account_info(creds_info)
             client = texttospeech.TextToSpeechClient(credentials=credentials)
-            lang_code, default_name = DEFAULT_GOOGLE_VOICES.get(language, DEFAULT_GOOGLE_VOICES["en"])
-            voice = texttospeech.VoiceSelectionParams(language_code=lang_code, name=voice_id or default_name)
+            lang_code, selected_name = resolve_google_voice_for_language(language, voice_id)
+            voice = texttospeech.VoiceSelectionParams(language_code=lang_code, name=selected_name)
             audio_config = texttospeech.AudioConfig(
                 audio_encoding=texttospeech.AudioEncoding.MP3,
                 speaking_rate=max(0.25, min(2.0, speed)),
@@ -460,6 +494,8 @@ class GoogleCloudTTSProvider(TTSProvider):
                 audio_config=audio_config,
             )
             output_path.write_bytes(response.audio_content)
+        except TTSProviderError:
+            raise
         except Exception as exc:
             raise TTSProviderError(f"Google Cloud TTS synthesis failed: {exc}") from exc
 
@@ -470,7 +506,7 @@ class GoogleCloudTTSProvider(TTSProvider):
             word_timings=[],
             alignment_method="proportional_estimate",
             provider_name="google_cloud_tts",
-            voice_id=voice_id or default_name,
+            voice_id=selected_name,
         )
 
 

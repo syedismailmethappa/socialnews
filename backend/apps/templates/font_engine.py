@@ -85,6 +85,41 @@ class TextRun:
     script: str  # "en" | "ta" | "hi"
 
 
+_UNEXPECTED_INDIC_SCRIPTS: tuple[tuple[str, int, int], ...] = (
+    ("Bengali", 0x0980, 0x09FF),
+    ("Gurmukhi", 0x0A00, 0x0A7F),
+    ("Gujarati", 0x0A80, 0x0AFF),
+    ("Oriya", 0x0B00, 0x0B7F),
+    ("Telugu", 0x0C00, 0x0C7F),
+    ("Kannada", 0x0C80, 0x0CFF),
+    ("Malayalam", 0x0D00, 0x0D7F),
+    ("Sinhala", 0x0D80, 0x0DFF),
+)
+
+
+def detect_unexpected_script(text: str, expected_language: str = "ta") -> list[str]:
+    """Return human-readable entries for unsupported Indic scripts (e.g., Bengali inside Tamil content)."""
+    if (expected_language or "en").strip().lower() not in {"ta", "hi", "en"}:
+        return []
+    hits: list[str] = []
+    seen: set[str] = set()
+    for ch in text or "":
+        cp = ord(ch)
+        for name, start, end in _UNEXPECTED_INDIC_SCRIPTS:
+            if start <= cp <= end:
+                token = f"{ch} ({name} U+{cp:04X})"
+                if token not in seen:
+                    seen.add(token)
+                    hits.append(token)
+                break
+        if (expected_language or "").strip().lower() == "ta" and (0x0900 <= cp <= 0x097F):
+            token = f"{ch} (Devanagari U+{cp:04X})"
+            if token not in seen:
+                seen.add(token)
+                hits.append(token)
+    return hits
+
+
 def _char_script(ch: str) -> str | None:
     cp = ord(ch)
     if 0x0B80 <= cp <= 0x0BFF:
@@ -97,10 +132,10 @@ def _char_script(ch: str) -> str | None:
 
 
 def contains_complex_script(text: str) -> bool:
-    """Return True if text contains Tamil or Devanagari characters requiring HarfBuzz shaping."""
+    """Return True if text contains Tamil, Devanagari, or other Indic characters requiring HarfBuzz shaping."""
     for ch in text or "":
         cp = ord(ch)
-        if 0x0B80 <= cp <= 0x0BFF or 0x0900 <= cp <= 0x097F:
+        if 0x0900 <= cp <= 0x0DFF:
             return True
     return False
 
@@ -324,6 +359,12 @@ def ensure_renderable(text: str, language: str = "en", weight: str = "regular") 
             )
     else:
         engine = detect_shaping_engine() if needs_shaping else "basic_latin"
+
+    unexpected = detect_unexpected_script(text, expected_language=language)
+    if unexpected:
+        raise FontRenderingError(
+            f"Unexpected non-'{language}' script characters detected: {', '.join(unexpected[:8])}"
+        )
 
     missing = verify_text_glyph_coverage(text, default_script=language, weight=weight)
     if missing:

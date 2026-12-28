@@ -125,7 +125,7 @@ def _hex_to_rgb(hex_color: str, fallback: tuple[int, int, int] = (9, 13, 22)) ->
 
 
 def _contains_indic(text: str) -> bool:
-    return any(0x0900 <= ord(ch) <= 0x097F or 0x0B80 <= ord(ch) <= 0x0BFF for ch in text)
+    return any(0x0900 <= ord(ch) <= 0x0DFF for ch in text)
 
 
 def load_unicode_font(language: str, size: int, bold: bool = True) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
