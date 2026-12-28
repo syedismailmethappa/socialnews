@@ -14,7 +14,12 @@ from apps.media.models import MediaAsset
 from apps.news.models import NewsArticle, NewsSummary
 from apps.publishing.models import ContentDraft
 from apps.templates.models import ContentTemplate, TemplateVersion
-from apps.templates.presets import SYSTEM_NEWS_PRESETS, ensure_system_presets, select_preset_for_category
+from apps.templates.presets import (
+    ISMANEWS_V2_PRESETS,
+    SYSTEM_NEWS_PRESETS,
+    ensure_system_presets,
+    select_preset_for_category,
+)
 from apps.templates.renderer import render_news_graphic
 from apps.workspaces.models import BrandKit, Workspace, WorkspaceMember
 
@@ -78,12 +83,25 @@ class TemplateAndGraphicGenerationTests(TestCase):
 
     def test_ten_system_presets_seeded_and_category_selection(self):
         presets = ensure_system_presets()
-        self.assertEqual(len(presets), len(SYSTEM_NEWS_PRESETS))
-        self.assertEqual(len(presets), 10)
-        names = {p.name for p in presets}
-        self.assertIn("Breaking News", names)
-        self.assertIn("Tamil Nadu News", names)
-        self.assertIn("Minimal Editorial", names)
+        legacy_names = {p["name"] for p in SYSTEM_NEWS_PRESETS}
+        v2_names = {p["name"] for p in ISMANEWS_V2_PRESETS}
+        expected_names = legacy_names | v2_names
+
+        self.assertTrue(legacy_names.isdisjoint(v2_names))
+        self.assertEqual(len(presets), len(expected_names))
+
+        by_name = {p.name: p for p in presets}
+        self.assertEqual(set(by_name.keys()), expected_names)
+
+        # All original templates remain available and active
+        for name in legacy_names:
+            self.assertIn(name, by_name)
+            self.assertTrue(by_name[name].is_active, f"Original preset {name} must stay active")
+
+        # All IsmaNEWS Broadcast v2 templates are seeded and inactive by default
+        for name in v2_names:
+            self.assertIn(name, by_name)
+            self.assertFalse(by_name[name].is_active, f"v2 preset {name} must remain inactive by default")
 
         self.assertEqual(select_preset_for_category("tamil_nadu").name, "Tamil Nadu News")
         self.assertEqual(select_preset_for_category("ai").name, "Technology and AI")
@@ -196,9 +214,27 @@ class TemplateAndGraphicGenerationTests(TestCase):
         # Workspace B cannot read or modify Workspace A's custom template
         self.client.force_authenticate(user=self.user_b)
         list_b = self.client.get("/api/v1/templates/", HTTP_X_WORKSPACE_ID=str(self.ws_b.id))
-        ids_b = {row["id"] for row in (list_b.json().get("results", list_b.json()))}
+        rows_b = list_b.json().get("results", list_b.json())
+        ids_b = {row["id"] for row in rows_b}
+        names_b = {row["name"] for row in rows_b}
         self.assertNotIn(tpl_id, ids_b)
-        self.assertEqual(ContentTemplate.objects.filter(is_system_preset=True).count(), 10)
+
+        legacy_names = {p["name"] for p in SYSTEM_NEWS_PRESETS}
+        v2_names = {p["name"] for p in ISMANEWS_V2_PRESETS}
+        expected_system_names = legacy_names | v2_names
+
+        system_qs = ContentTemplate.objects.filter(is_system_preset=True)
+        self.assertEqual(system_qs.count(), len(expected_system_names))
+        self.assertEqual({t.name for t in system_qs}, expected_system_names)
+        self.assertTrue(expected_system_names.issubset(names_b))
+        self.assertEqual(
+            system_qs.filter(name__in=legacy_names, is_active=True).count(),
+            len(legacy_names),
+        )
+        self.assertEqual(
+            system_qs.filter(name__in=v2_names, is_active=False).count(),
+            len(v2_names),
+        )
 
     def test_bundled_noto_fonts_and_glyph_coverage_en_ta_hi_mixed(self):
         from apps.templates.font_engine import get_font_diagnostics, segment_script_runs, verify_text_glyph_coverage
