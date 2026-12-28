@@ -44,57 +44,86 @@ tts_provider = _load_module("tts_test", ROOT / "workers" / "tts_provider.py")
 
 
 def _load_video_worker_with_stubs():
-    """Import workers/video_worker.py even when Pillow/requests are absent locally."""
-    added = []
-    if "requests" not in sys.modules:
-        req_stub = types.ModuleType("requests")
-        req_stub.get = None
-        req_stub.head = None
-        sys.modules["requests"] = req_stub
-        added.append("requests")
-    if "PIL" not in sys.modules:
-        pil_stub = types.ModuleType("PIL")
-        for sub in ("Image", "ImageDraw", "ImageFilter", "ImageFont", "ImageOps", "features"):
-            setattr(pil_stub, sub, types.ModuleType(f"PIL.{sub}"))
-        sys.modules["PIL"] = pil_stub
-        added.append("PIL")
-    # Provide renderer_utils stub only if PIL wasn't really installed
+    """Import workers/video_worker.py cleanly without contaminating global sys.modules.
+
+    Uses genuinely installed packages (Pillow, requests) whenever available. Only installs
+    temporary scoped stubs when an optional dependency is missing in a minimal environment,
+    and restores sys.modules completely before returning so subsequent tests see real modules.
+    """
+    saved_modules: dict[str, object | None] = {}
+
+    def _set_stub(mod_name: str, mod_obj: object) -> None:
+        if mod_name not in saved_modules:
+            saved_modules[mod_name] = sys.modules.get(mod_name)
+        sys.modules[mod_name] = mod_obj
+
+    def _has_real_module(mod_name: str) -> bool:
+        try:
+            return importlib.util.find_spec(mod_name) is not None
+        except Exception:
+            return False
+
     try:
-        return _load_module("vw_test", ROOT / "workers" / "video_worker.py")
-    except Exception:
-        ru_stub = types.ModuleType("renderer_utils")
-        for fn in (
-            "render_closing_card_layers",
-            "render_headline_scene_layers",
-            "render_media_stage_layer",
-            "render_opening_scene_layers",
-            "render_scene_background",
-            "render_scene_badge_layer",
-            "render_scene_overlay_layer",
-        ):
-            setattr(ru_stub, fn, lambda *a, **kw: None)
-        sys.modules["renderer_utils"] = ru_stub
-        sm_stub = types.ModuleType("safe_media")
-        sm_stub.MAX_AUDIO_BYTES = 10_000_000
-        sm_stub.MAX_IMAGE_BYTES = 10_000_000
-        sm_stub.MAX_VIDEO_BYTES = 50_000_000
-        sm_stub.UnsafeMediaError = RuntimeError
-        for fn in (
-            "download_secure_asset",
-            "fetch_og_image_candidates",
-            "inspect_and_normalize_image",
-            "is_rendered_output_url",
-            "render_temp_workspace",
-        ):
-            setattr(sm_stub, fn, lambda *a, **kw: None)
-        sys.modules["safe_media"] = sm_stub
-        wc_stub = types.ModuleType("worker_client")
-        wc_stub.WorkerClient = object
-        sys.modules["worker_client"] = wc_stub
-        return _load_module("vw_test_stubbed", ROOT / "workers" / "video_worker.py")
+        has_requests = _has_real_module("requests")
+        has_pil = _has_real_module("PIL")
+        if has_requests and has_pil:
+            return _load_module("vw_test", ROOT / "workers" / "video_worker.py")
+
+        if not has_requests and "requests" not in sys.modules:
+            req_stub = types.ModuleType("requests")
+            req_stub.get = None
+            req_stub.head = None
+            _set_stub("requests", req_stub)
+        if not has_pil and "PIL" not in sys.modules:
+            pil_stub = types.ModuleType("PIL")
+            for sub in ("Image", "ImageDraw", "ImageFilter", "ImageFont", "ImageOps", "features"):
+                sub_mod = types.ModuleType(f"PIL.{sub}")
+                setattr(pil_stub, sub, sub_mod)
+                _set_stub(f"PIL.{sub}", sub_mod)
+            _set_stub("PIL", pil_stub)
+
+        try:
+            return _load_module("vw_test", ROOT / "workers" / "video_worker.py")
+        except Exception:
+            ru_stub = types.ModuleType("renderer_utils")
+            for fn in (
+                "render_closing_card_layers",
+                "render_headline_scene_layers",
+                "render_media_stage_layer",
+                "render_opening_scene_layers",
+                "render_scene_background",
+                "render_scene_badge_layer",
+                "render_scene_overlay_layer",
+            ):
+                setattr(ru_stub, fn, lambda *a, **kw: None)
+            _set_stub("renderer_utils", ru_stub)
+
+            sm_stub = types.ModuleType("safe_media")
+            sm_stub.MAX_AUDIO_BYTES = 10_000_000
+            sm_stub.MAX_IMAGE_BYTES = 10_000_000
+            sm_stub.MAX_VIDEO_BYTES = 50_000_000
+            sm_stub.UnsafeMediaError = RuntimeError
+            for fn in (
+                "download_secure_asset",
+                "fetch_og_image_candidates",
+                "inspect_and_normalize_image",
+                "is_rendered_output_url",
+                "render_temp_workspace",
+            ):
+                setattr(sm_stub, fn, lambda *a, **kw: None)
+            _set_stub("safe_media", sm_stub)
+
+            wc_stub = types.ModuleType("worker_client")
+            wc_stub.WorkerClient = object
+            _set_stub("worker_client", wc_stub)
+
+            return _load_module("vw_test_stubbed", ROOT / "workers" / "video_worker.py")
     finally:
-        for k in added:
-            sys.modules.pop(k, None)
+        for mod_name, prev_mod in saved_modules.items():
+            if prev_mod is None:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = prev_mod
 
 
 video_worker = _load_video_worker_with_stubs()
@@ -356,7 +385,16 @@ class BroadcastReelV2Tests(unittest.TestCase):
         self.assertIn('design["is_breaking_story"] = story_is_breaking', worker_src)
         self.assertIn('if design.get("background_audio_enabled", True):', worker_src)
 
+    def test_no_global_pil_stub_leak_and_brand_default_synced(self):
+        # Neither PIL nor worker modules may be poisoned with fake stubs after importing test_broadcast_reel_v2
+        for name in ("PIL", "PIL.ImageFont", "requests", "renderer_utils", "safe_media", "worker_client"):
+            mod = sys.modules.get(name)
+            if mod is not None:
+                mod_file = getattr(mod, "__file__", None)
+                self.assertIsNotNone(mod_file, f"Stub module leaked into sys.modules[{name!r}]")
+        self.assertEqual(video_templates.DEFAULT_BRAND_NAME, "ISMA TAMIL NEWS")
+        self.assertEqual(broadcast_templates.DEFAULT_BRAND_NAME, "ISMA TAMIL NEWS")
+
 
 if __name__ == "__main__":
     unittest.main()
-

@@ -9,7 +9,12 @@ from rest_framework.test import APIClient
 from apps.automation.models import AutomationJob
 from apps.news.models import NewsArticle, NewsSource, NewsSummary
 from apps.templates.models import ContentTemplate
-from apps.videos.broadcast_templates import BROADCAST_TEMPLATES, sanitize_design_settings
+from apps.videos.broadcast_templates import (
+    BROADCAST_TEMPLATES,
+    BROADCAST_V2_TEMPLATE_IDS,
+    LEGACY_TEMPLATE_IDS,
+    sanitize_design_settings,
+)
 from apps.videos.models import VideoProject
 from apps.workspaces.models import Workspace, WorkspaceMember
 
@@ -121,14 +126,13 @@ def test_templates_endpoint_design_persistence_and_worker_context():
     tpl_resp = client.get("/api/v1/videos/templates/")
     assert tpl_resp.status_code == 200
     tpl_ids = {t["id"] for t in tpl_resp.json()["results"]}
-    assert tpl_ids == {
-        "breaking_news",
-        "modern_news",
-        "tamil_news",
-        "cinematic_news",
-        "technology_news",
-        "business_news",
-    }
+    expected_legacy = set(LEGACY_TEMPLATE_IDS)
+    expected_v2 = set(BROADCAST_V2_TEMPLATE_IDS)
+    assert len(expected_legacy) == 6
+    assert len(expected_v2) == 6
+    assert expected_legacy.issubset(tpl_ids)
+    assert expected_v2.issubset(tpl_ids)
+    assert tpl_ids == expected_legacy | expected_v2
 
     gen_resp = client.post(
         "/api/v1/videos/generate/",
@@ -187,17 +191,13 @@ def test_templates_endpoint_design_persistence_and_worker_context():
 @pytest.mark.parametrize(
     "template_id",
     [
-        "breaking_news",
-        "modern_news",
-        "tamil_news",
-        "cinematic_news",
-        "technology_news",
-        "business_news",
+        *LEGACY_TEMPLATE_IDS,
+        *BROADCAST_V2_TEMPLATE_IDS,
     ],
 )
 def test_worker_context_resolves_all_broadcast_template_ids(template_id: str):
     _, ws, client = _make_auth_ws(f"{template_id}@newspilot.test", f"WS {template_id}")
-    lang = "ta" if template_id == "tamil_news" else "en"
+    lang = "ta" if (template_id == "tamil_news" or template_id.startswith("ismanews_")) else "en"
     art_title = "தமிழ் செய்தி ஒளிபரப்பு தலைப்பு" if lang == "ta" else f"Headline for {template_id}"
     art = _make_approved_article(ws, title=art_title, lang=lang)
     gen_resp = client.post(

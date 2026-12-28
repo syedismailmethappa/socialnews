@@ -74,17 +74,18 @@ def _make_verified_tamil_article(workspace: Workspace, idx: int) -> NewsArticle:
     )
     art = NewsArticle.objects.create(
         workspace=workspace,
-        source=src,
+        primary_source=src,
         title=f"சென்னை மெட்ரோ விரிவாக்கம் {idx}",
         excerpt="சென்னை மெட்ரோ ரயில் இரண்டாம் கட்ட பணி வேகமாக நடைபெறுகிறது.",
         canonical_url=f"https://example.org/news-voice-{workspace.id}-{idx}",
+        content_hash=f"voice-hash-{workspace.id}-{idx}",
         publisher_name="Tamil Wire",
         category="tamil_nadu",
         language="ta",
         published_at=timezone.now(),
         verification_status=NewsArticle.VerificationStatus.APPROVED,
         editorial_status=NewsArticle.EditorialStatus.APPROVED,
-        sensitive_topic=False,
+        is_sensitive=False,
         text_only_approved=True,
         text_only_reason="Editorial test fixture",
     )
@@ -276,7 +277,7 @@ def test_prepare_cycle_content_and_worker_context_use_saved_voice_and_apply_to_f
     # Future automated Reel after switching workspace default picks up Pallavi
     ws.refresh_from_db()
     slots = ensure_daily_reel_slots(ws, now=prep_now)
-    future_slot = [s for s in slots if s.post_type == "reel" and s.id != reel_slot_info["slot_id"]][0]
+    future_slot = [s for s in slots if s.post_type == "reel" and str(s.id) != reel_slot_info["slot_id"]][0]
     future_proj = _create_single_article_tamil_reel_project(ws, art, future_slot)
     assert future_proj.voice_config.voice_id == "ta-IN-PallaviNeural"
 

@@ -37,6 +37,8 @@ jobs:
         run: |
           pip install --no-cache-dir -r backend/requirements.txt
           pip install --no-cache-dir -r workers/requirements.txt
+      - name: Verify genuine Pillow installation
+        run: python -c "import PIL; from PIL import Image, ImageFont; assert hasattr(ImageFont, 'truetype'); print('Pillow OK:', PIL.__version__)"
       - name: Python syntax compilation check
         run: python -m compileall -q backend workers
       - name: Django system check
