@@ -1099,6 +1099,161 @@ export function DashboardOverview() {
           </div>
         </div>
       </section>
+
+      {/* Real DB-backed System Health, Quotas & Failure Diagnostics */}
+      {reelDashboard && (reelDashboard.worker_health || reelDashboard.source_health || reelDashboard.gemini_quota || reelDashboard.jobs_summary || (reelDashboard.skipped_reasons && reelDashboard.skipped_reasons.length > 0)) && (
+        <section className="rounded-2xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-display text-[15px] font-bold tracking-[-0.015em] text-[#081225] dark:text-[#F8FAFC]">
+              System Health &amp; Quotas
+            </h2>
+            {reelDashboard.next_scheduled_at_ist && (
+              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                Next publish: {reelDashboard.next_scheduled_at_ist}
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 text-[12px]">
+            {reelDashboard.worker_health && (
+              <div className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-[#F8FAFC] dark:bg-[#081225] p-3.5">
+                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Worker Health</p>
+                <p
+                  className={cn(
+                    'mt-1 text-[14px] font-bold capitalize',
+                    reelDashboard.worker_health.status === 'healthy'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : reelDashboard.worker_health.status === 'degraded'
+                      ? 'text-red-600 dark:text-red-400'
+                      : 'text-slate-700 dark:text-slate-200'
+                  )}
+                >
+                  {reelDashboard.worker_health.status}
+                </p>
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  Leased: {reelDashboard.worker_health.active_leased_jobs} · Stale: {reelDashboard.worker_health.stale_leased_jobs}
+                </p>
+              </div>
+            )}
+
+            {reelDashboard.gemini_quota && (
+              <div className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-[#F8FAFC] dark:bg-[#081225] p-3.5">
+                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Gemini AI Quota</p>
+                <p className="mt-1 text-[14px] font-bold text-[#081225] dark:text-[#F8FAFC]">
+                  {reelDashboard.gemini_quota.requests_used_today} / {reelDashboard.gemini_quota.requests_limit}
+                </p>
+                <p
+                  className={cn(
+                    'mt-1 text-[11px]',
+                    reelDashboard.gemini_quota.quota_exhausted
+                      ? 'text-red-600 dark:text-red-400 font-medium'
+                      : 'text-slate-500 dark:text-slate-400'
+                  )}
+                >
+                  {reelDashboard.gemini_quota.requests_remaining} left · {reelDashboard.gemini_quota.quota_errors_today} quota errs
+                </p>
+              </div>
+            )}
+
+            {reelDashboard.quota && (
+              <div className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-[#F8FAFC] dark:bg-[#081225] p-3.5">
+                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">IG &amp; Render Quotas</p>
+                <p className="mt-1 text-[14px] font-bold text-[#081225] dark:text-[#F8FAFC]">
+                  IG {reelDashboard.quota.ig_quota_remaining} left
+                </p>
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  Reels: {reelDashboard.quota.video_renders_remaining ?? Math.max(0, reelDashboard.quota.max_videos_daily - reelDashboard.quota.videos_created_today)} left ({reelDashboard.quota.video_failed_today ?? 0} failed) · Img: {reelDashboard.quota.image_renders_remaining ?? Math.max(0, reelDashboard.quota.max_images_daily - reelDashboard.quota.images_created_today)} left ({reelDashboard.quota.image_failed_today ?? 0} failed)
+                </p>
+              </div>
+            )}
+
+            {reelDashboard.jobs_summary && (
+              <div className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-[#F8FAFC] dark:bg-[#081225] p-3.5">
+                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Queue &amp; Failures</p>
+                <p className="mt-1 text-[14px] font-bold text-[#081225] dark:text-[#F8FAFC]">
+                  {reelDashboard.jobs_summary.queued_jobs} queued · {reelDashboard.jobs_summary.leased_jobs} running
+                </p>
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  Failed today: {reelDashboard.jobs_summary.failed_jobs_today} · Stale: {reelDashboard.jobs_summary.stale_jobs}
+                </p>
+              </div>
+            )}
+          </div>
+
+          {reelDashboard.source_health && reelDashboard.source_health.sources.length > 0 && (
+            <div className="space-y-2">
+              <p className="text-[12px] font-semibold text-[#081225] dark:text-[#F8FAFC]">
+                News Source Health ({reelDashboard.source_health.healthy}/{reelDashboard.source_health.enabled} healthy)
+              </p>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                {reelDashboard.source_health.sources.map((src) => (
+                  <div
+                    key={src.id}
+                    className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-[#F8FAFC] dark:bg-[#081225] px-3 py-2 flex items-start justify-between gap-2 text-[11px]"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-semibold text-[#081225] dark:text-[#F8FAFC] truncate">{src.name}</p>
+                      {src.last_error && (
+                        <p className="text-red-600 dark:text-red-400 truncate mt-0.5">{src.last_error}</p>
+                      )}
+                    </div>
+                    <span
+                      className={cn(
+                        'font-semibold whitespace-nowrap shrink-0 capitalize',
+                        src.status === 'healthy'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : src.status === 'quota_limited' || src.status === 'error'
+                          ? 'text-red-600 dark:text-red-400'
+                          : 'text-slate-500 dark:text-slate-400'
+                      )}
+                    >
+                      {src.status.replace('_', ' ')}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {reelDashboard.jobs_summary && reelDashboard.jobs_summary.recent_failures.length > 0 && (
+            <div className="space-y-1.5">
+              <p className="text-[12px] font-semibold text-red-600 dark:text-red-400">Recent Job Failures</p>
+              <div className="space-y-1.5">
+                {reelDashboard.jobs_summary.recent_failures.map((f) => (
+                  <div
+                    key={f.id}
+                    className="rounded-xl border border-red-200 dark:border-red-900/50 bg-red-50/70 dark:bg-red-950/30 px-3 py-2 text-[11px]"
+                  >
+                    <span className="font-semibold text-red-700 dark:text-red-300">
+                      {f.job_type} ({f.attempts}/{f.max_attempts}):
+                    </span>{' '}
+                    <span className="text-red-800 dark:text-red-200">{f.error}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {reelDashboard.skipped_reasons && reelDashboard.skipped_reasons.length > 0 && (
+            <div className="space-y-1.5">
+              <p className="text-[12px] font-semibold text-[#081225] dark:text-[#F8FAFC]">Skipped &amp; Deferred Reasons</p>
+              <div className="space-y-1.5">
+                {reelDashboard.skipped_reasons.map((item, idx) => (
+                  <div
+                    key={`${item.status}-${idx}`}
+                    className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-[#F8FAFC] dark:bg-[#081225] px-3 py-2 flex items-center justify-between gap-2 text-[11px]"
+                  >
+                    <span className="text-slate-700 dark:text-slate-200 truncate">{item.reason}</span>
+                    <span className="font-semibold text-amber-600 dark:text-amber-400 whitespace-nowrap shrink-0">
+                      {item.count} {item.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
     </div>
   );
 }

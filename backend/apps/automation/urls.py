@@ -1300,14 +1300,26 @@ class WorkerExecuteJobView(APIView):
             return Response({"succeeded": False, "error": "Workspace automation paused."}, status=status.HTTP_409_CONFLICT)
 
         if job.job_type == AutomationJob.JobType.COLLECT_NEWS:
-            totals = {"collected": 0, "duplicates": 0, "skipped_outdated": 0, "errors": 0}
+            totals = {
+                "collected": 0,
+                "duplicates": 0,
+                "skipped_outdated": 0,
+                "quota_limited": 0,
+                "images_backfilled": 0,
+                "licensed_images_checked": 0,
+                "licensed_images_found": 0,
+                "licensed_images_auto_approved": 0,
+                "rate_limited": 0,
+                "not_modified": 0,
+                "errors": 0,
+            }
             for src in NewsSource.objects.filter(workspace=job.workspace, enabled=True):
                 try:
                     stats = collect_news_for_source(src)
                     for k, v in stats.items():
-                        totals[k] += v
+                        totals[k] = totals.get(k, 0) + int(v or 0)
                 except Exception as exc:
-                    src.last_error = str(exc)[:500]
+                    src.last_error = sanitize_meta_error(exc, max_length=500)
                     src.save(update_fields=["last_error", "updated_at"])
                     totals["errors"] += 1
             return Response({"succeeded": True, "result": totals})
@@ -1519,6 +1531,11 @@ class WorkerCompleteJobView(APIView):
                 if (no_retry or job.attempts >= job.max_attempts)
                 else AutomationJob.Status.QUEUED
             )
+            update_fields = ["status", "result", "last_error", "updated_at"]
+            if job.status == AutomationJob.Status.QUEUED:
+                backoff_seconds = min(600, 30 * (2 ** max(0, int(job.attempts or 1) - 1)))
+                job.run_after = timezone.now() + timedelta(seconds=backoff_seconds)
+                update_fields.append("run_after")
             if vp_uuid:
                 if job.status == AutomationJob.Status.FAILED:
                     VideoProject.objects.filter(id=vp_uuid, workspace_id=job.workspace_id).update(
@@ -1530,7 +1547,25 @@ class WorkerCompleteJobView(APIView):
                         status=VideoProject.Status.QUEUED,
                         error_message=f"Attempt {job.attempts}/{job.max_attempts} failed (retrying): {job.last_error}"[:1000],
                     )
-        job.save(update_fields=["status", "result", "last_error", "updated_at"])
+            slot_uuid = _parse_uuid((job.payload or {}).get("daily_reel_slot_id"))
+            if (
+                slot_uuid
+                and job.status == AutomationJob.Status.FAILED
+                and job.job_type in {AutomationJob.JobType.RENDER_VIDEO, AutomationJob.JobType.RENDER_IMAGE}
+            ):
+                DailyReelSlot.objects.filter(
+                    id=slot_uuid,
+                    workspace_id=job.workspace_id,
+                ).exclude(
+                    status__in=[DailyReelSlot.Status.PUBLISHED, DailyReelSlot.Status.SKIPPED]
+                ).update(
+                    status=DailyReelSlot.Status.FAILED,
+                    skip_or_error_reason=job.last_error[:500],
+                )
+        if succeeded:
+            job.save(update_fields=["status", "result", "last_error", "updated_at"])
+        else:
+            job.save(update_fields=update_fields)
         return Response({"status": job.status})
 
 

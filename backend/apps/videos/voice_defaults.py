@@ -16,7 +16,7 @@ ALLOWED_AUTOMATION_VOICES_BY_ID: dict[str, dict[str, str]] = {
 
 DEFAULT_VOICE_IDS_BY_LANG: dict[str, str] = {
     "en": "en-IN-NeerjaNeural",
-    "ta": "ta-IN-PallaviNeural",
+    "ta": "ta-IN-ValluvarNeural",
     "hi": "hi-IN-SwaraNeural",
 }
 

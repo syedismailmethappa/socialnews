@@ -39,7 +39,7 @@ from apps.videos.tamil_narration import (
     validate_tamil_narration,
 )
 from apps.videos.urls import _build_deterministic_scenes
-from apps.workspaces.models import Workspace, WorkspaceMembership
+from apps.workspaces.models import Workspace, WorkspaceMember
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 if str(ROOT_DIR) not in sys.path:
@@ -149,7 +149,8 @@ def test_tts_providers_never_fall_back_to_english_for_tamil():
     assert is_valid_tamil_voice_id("") is False
 
     assert resolve_edge_voice_for_language("ta", DEFAULT_TAMIL_MALE_VOICE) == DEFAULT_TAMIL_MALE_VOICE
-    assert resolve_edge_voice_for_language("ta", None) == DEFAULT_TAMIL_FEMALE_VOICE
+    assert resolve_edge_voice_for_language("ta", DEFAULT_TAMIL_FEMALE_VOICE) == DEFAULT_TAMIL_FEMALE_VOICE
+    assert resolve_edge_voice_for_language("ta", None) == DEFAULT_TAMIL_MALE_VOICE
     with pytest.raises(TTSProviderError):
         resolve_edge_voice_for_language("ta", "en-IN-NeerjaNeural")
 
@@ -205,9 +206,9 @@ def test_subtitles_sync_with_final_normalized_tamil_script():
 @pytest.mark.django_db
 def test_pick_tamil_voice_and_deterministic_scenes_and_rights_filter():
     User = get_user_model()
-    owner = User.objects.create_user(username="ta_owner", email="ta_owner@test.local", password="x")
+    owner = User.objects.create_user(email="ta_owner@test.local", password="StrongPassword123!")
     ws = Workspace.objects.create(name="Tamil Voice WS", owner=owner)
-    WorkspaceMembership.objects.create(workspace=ws, user=owner, role=WorkspaceMembership.Role.OWNER)
+    WorkspaceMember.objects.create(workspace=ws, user=owner, role=WorkspaceMember.Role.OWNER)
 
     VoiceConfiguration.objects.create(
         workspace=ws,

@@ -9,6 +9,7 @@ Comprehensive regression tests for the IsmaNEWS production audit fixes:
 """
 from __future__ import annotations
 
+import uuid
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -24,6 +25,7 @@ from apps.ai_agents.services import collect_news_for_source
 from apps.automation.models import AutomationJob
 from apps.automation.services import claim_next_job
 from apps.instagram.models import InstagramAccount
+from apps.media.models import MediaAsset
 from apps.news.models import NewsArticle
 from apps.publishing.daily_reels import (
     count_video_projects_today_ist,
@@ -43,7 +45,7 @@ from apps.videos.tamil_narration import (
     pick_preferred_tamil_voice_entry,
     validate_tamil_narration,
 )
-from apps.workspaces.models import Workspace, WorkspaceMembership
+from apps.workspaces.models import BrandKit, Workspace, WorkspaceMember
 
 User = get_user_model()
 WORKER_TOKEN = "audit-test-worker-token-123"
@@ -53,12 +55,14 @@ def _make_workspace(email: str = "audit-owner@ismanews.test"):
     user = User.objects.create_user(email=email, password="StrongPassword123!")
     ws = Workspace.objects.create(
         name="IsmaNEWS Audit WS",
+        owner=user,
         automation_mode=Workspace.AutomationMode.AUTOMATIC,
         auto_24_7_enabled=True,
         auto_approve_verified_content=True,
         schedule_mode=Workspace.ScheduleMode.ROLLING_24_7,
     )
-    WorkspaceMembership.objects.create(workspace=ws, user=user, role=WorkspaceMembership.Role.OWNER)
+    WorkspaceMember.objects.create(workspace=ws, user=user, role=WorkspaceMember.Role.OWNER)
+    BrandKit.objects.create(workspace=ws, brand_name=ws.name)
     client = APIClient()
     client.force_authenticate(user=user)
     client.credentials(HTTP_X_WORKSPACE_ID=str(ws.id))
@@ -67,16 +71,17 @@ def _make_workspace(email: str = "audit-owner@ismanews.test"):
 
 def _make_worker_client():
     client = APIClient()
-    client.credentials(HTTP_X_WORKER_TOKEN=WORKER_TOKEN)
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}")
     return client
 
 
 def _make_ready_scheduled_post(ws: Workspace, *, reconciliation_required: bool = False):
     now = timezone.now()
+    uid = uuid.uuid4().hex[:10]
     src = NewsSource.objects.create(
         workspace=ws,
         name="Tamil Wire",
-        url="https://example.com/feed.xml",
+        url=f"https://example.com/feed-{uid}.xml",
         language="ta",
         enabled=True,
     )
@@ -84,22 +89,39 @@ def _make_ready_scheduled_post(ws: Workspace, *, reconciliation_required: bool =
         workspace=ws,
         primary_source=src,
         title="சென்னை புதிய அறிவியல் ஆய்வு மையம் தொடக்கம்",
-        canonical_url=f"https://example.com/story-{timezone.now().timestamp()}",
-        content_hash=f"hash-{timezone.now().timestamp()}",
+        canonical_url=f"https://example.com/story-{uid}",
+        content_hash=f"hash-{uid}",
         publisher_name="Tamil Wire",
         language="ta",
         verification_status=NewsArticle.VerificationStatus.APPROVED,
-        image_rights_status="text_only_approved",
+        editorial_status=NewsArticle.EditorialStatus.APPROVED,
+        is_sensitive=False,
+        image_rights_status=NewsArticle.ImageRightsStatus.TEXT_ONLY_APPROVED,
         text_only_approved=True,
         published_at=now,
     )
     ig = InstagramAccount.objects.create(
         workspace=ws,
-        ig_user_id="17841400000000001",
-        username="ismanews_tamil",
+        ig_user_id=f"178414{uuid.uuid4().int % 10**10:010d}",
+        username=f"ismanews_tamil_{uid[:5]}",
+        login_mode=InstagramAccount.LoginMode.FACEBOOK_LOGIN,
+        granted_scopes=["instagram_content_publish", "instagram_basic"],
         status=InstagramAccount.Status.CONNECTED,
         can_publish=True,
         token_expires_at=now + timedelta(days=30),
+    )
+    ig.set_access_token("EAABsbCS1iHgBATESTAUDITTOKEN1234567890")
+    ig.save(update_fields=["encrypted_access_token", "updated_at"])
+    media = MediaAsset.objects.create(
+        workspace=ws,
+        title="Rendered Tamil News Card",
+        asset_type=MediaAsset.AssetType.IMAGE,
+        asset_role=MediaAsset.AssetRole.RENDERED_IMAGE,
+        is_generated_output=True,
+        url=f"https://res.cloudinary.com/demo/image/upload/v1/ismanews/{uid}.png",
+        storage_provider="cloudinary",
+        mime_type="image/png",
+        license_name="Rendered IsmaNEWS Graphic",
     )
     draft = ContentDraft.objects.create(
         workspace=ws,
@@ -111,13 +133,30 @@ def _make_ready_scheduled_post(ws: Workspace, *, reconciliation_required: bool =
         approved_at=now,
     )
     draft.articles.add(art)
+    draft.media_assets.add(media)
     sched = ScheduledPost.objects.create(
         workspace=ws,
         draft=draft,
         instagram_account=ig,
         scheduled_for=now - timedelta(minutes=2),
+        idempotency_key=f"sched:{uid}",
         status=ContentDraft.Status.FAILED,
         reconciliation_required=reconciliation_required,
+    )
+    DailyReelSlot.objects.create(
+        workspace=ws,
+        slot_date_ist=get_ist_date(now),
+        batch=DailyReelSlot.Batch.ROLLING,
+        post_type=ContentDraft.PostType.IMAGE,
+        cycle_index=1,
+        slot_index=1,
+        slot_time_ist="00:05",
+        scheduled_for=sched.scheduled_for,
+        idempotency_key=f"slot:{uid}",
+        status=DailyReelSlot.Status.READY,
+        article=art,
+        draft=draft,
+        scheduled_post=sched,
     )
     return sched, art, src
 
@@ -147,7 +186,7 @@ def test_retry_rewrites_stale_missing_dry_run_to_explicit_false():
         last_error="Job payload dry_run is not explicitly false",
     )
 
-    resp = client.post(f"/api/v1/publishing/scheduled/{sched.id}/retry/")
+    resp = client.post(f"/api/v1/publishing/schedule/{sched.id}/retry/")
     assert resp.status_code == 200, resp.content
     job.refresh_from_db()
     assert job.status == AutomationJob.Status.QUEUED
@@ -161,7 +200,7 @@ def test_retry_rewrites_stale_missing_dry_run_to_explicit_false():
 def test_retry_and_claim_block_reconciliation_required():
     _, ws, client = _make_workspace("recon-fix@ismanews.test")
     sched, _art, _src = _make_ready_scheduled_post(ws, reconciliation_required=True)
-    resp = client.post(f"/api/v1/publishing/scheduled/{sched.id}/retry/")
+    resp = client.post(f"/api/v1/publishing/schedule/{sched.id}/retry/")
     assert resp.status_code == 409
     assert resp.json().get("error_class") == "reconciliation_required"
 
@@ -266,7 +305,7 @@ def test_collect_news_worker_never_raises_keyerror_on_quota_limited():
     }
     wclient = _make_worker_client()
     with patch("apps.automation.urls.collect_news_for_source", return_value=fake_stats):
-        resp = wclient.post(f"/api/v1/automation/worker/jobs/{job.id}/execute/", {}, format="json")
+        resp = wclient.post(f"/api/v1/automation/internal/jobs/{job.id}/execute/", {}, format="json")
     assert resp.status_code == 200, resp.content
     data = resp.json()
     assert data["succeeded"] is True
@@ -357,6 +396,7 @@ def test_worker_complete_applies_backoff_and_syncs_failed_slot():
         slot_index=1,
         slot_time_ist="00:05",
         scheduled_for=now + timedelta(minutes=5),
+        idempotency_key=f"slot-backoff:{uuid.uuid4().hex[:8]}",
         status=DailyReelSlot.Status.RENDERING,
     )
     job = AutomationJob.objects.create(
@@ -372,7 +412,7 @@ def test_worker_complete_applies_backoff_and_syncs_failed_slot():
     wclient = _make_worker_client()
     # First retryable failure -> re-queued with exponential backoff
     r1 = wclient.post(
-        f"/api/v1/automation/worker/jobs/{job.id}/complete/",
+        f"/api/v1/automation/internal/jobs/{job.id}/complete/",
         {"succeeded": False, "error": "Temporary timeout"},
         format="json",
     )
@@ -386,7 +426,7 @@ def test_worker_complete_applies_backoff_and_syncs_failed_slot():
     job.status = AutomationJob.Status.LEASED
     job.save(update_fields=["attempts", "status"])
     r2 = wclient.post(
-        f"/api/v1/automation/worker/jobs/{job.id}/complete/",
+        f"/api/v1/automation/internal/jobs/{job.id}/complete/",
         {"succeeded": False, "error": "Tamil image text validation failed: Bengali detected"},
         format="json",
     )
@@ -437,6 +477,7 @@ def test_dashboard_exposes_real_health_quotas_and_skipped_reasons():
         slot_index=0,
         slot_time_ist="00:00",
         scheduled_for=now,
+        idempotency_key=f"slot-dash:{uuid.uuid4().hex[:8]}",
         status=DailyReelSlot.Status.SKIPPED,
         skip_or_error_reason="No eligible unique verified article available for this cycle slot.",
     )

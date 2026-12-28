@@ -555,13 +555,13 @@ def get_next_ist_reset_utc(now: datetime | None = None) -> datetime:
 
 
 def count_video_projects_today_ist(workspace: Workspace, now: datetime | None = None) -> int:
-    """Count non-cancelled VideoProject rows created during the current IST calendar day."""
+    """Count non-cancelled, non-failed VideoProject rows created during the current IST calendar day."""
     start_utc, end_utc = ist_day_bounds_utc(get_ist_date(now))
     return VideoProject.objects.filter(
         workspace=workspace,
         created_at__gte=start_utc,
         created_at__lt=end_utc,
-    ).exclude(status=VideoProject.Status.CANCELLED).count()
+    ).exclude(status__in=[VideoProject.Status.CANCELLED, VideoProject.Status.FAILED]).count()
 
 
 def count_image_assets_today_ist(workspace: Workspace, now: datetime | None = None) -> int:
@@ -648,7 +648,7 @@ def count_video_renders_for_slot_date_ist(workspace: Workspace, slot_date_ist: d
     )
     linked_count = (
         VideoProject.objects.filter(workspace=workspace, id__in=target_slot_video_ids)
-        .exclude(status=VideoProject.Status.CANCELLED)
+        .exclude(status__in=[VideoProject.Status.CANCELLED, VideoProject.Status.FAILED])
         .count()
         if target_slot_video_ids
         else 0
@@ -657,7 +657,7 @@ def count_video_renders_for_slot_date_ist(workspace: Workspace, slot_date_ist: d
         workspace=workspace,
         created_at__gte=start_utc,
         created_at__lt=end_utc,
-    ).exclude(status=VideoProject.Status.CANCELLED)
+    ).exclude(status__in=[VideoProject.Status.CANCELLED, VideoProject.Status.FAILED])
     if all_slot_video_ids:
         unlinked_qs = unlinked_qs.exclude(id__in=all_slot_video_ids)
     unlinked_count = 0
@@ -1188,7 +1188,12 @@ def prepare_cycle_content(
                 continue
 
             if locked_slot.post_type == ContentDraft.PostType.REEL:
-                project = _create_single_article_tamil_reel_project(workspace, article, locked_slot)
+                existing_vp = locked_slot.video_project
+                reuse_existing_vp = bool(
+                    existing_vp is not None
+                    and existing_vp.status not in {VideoProject.Status.CANCELLED, VideoProject.Status.FAILED}
+                )
+                project = existing_vp if reuse_existing_vp else _create_single_article_tamil_reel_project(workspace, article, locked_slot)
                 locked_slot.article = article
                 locked_slot.video_project = project
                 locked_slot.status = DailyReelSlot.Status.RENDERING
@@ -2087,6 +2092,130 @@ def get_daily_reel_dashboard(
         for s, eff_status, is_cancelled, is_deferred, eff_reason in enriched_slots
     ]
 
+    # Real database-backed worker, source, Gemini AI quota, jobs summary, and skipped reasons
+    from apps.ai_agents.models import AIUsageLog
+    from apps.sources.models import NewsSource
+
+    video_failed_today = VideoProject.objects.filter(
+        workspace=workspace,
+        created_at__gte=start_utc,
+        created_at__lt=end_utc,
+        status=VideoProject.Status.FAILED,
+    ).count()
+    image_failed_today = AutomationJob.objects.filter(
+        workspace=workspace,
+        job_type=AutomationJob.JobType.RENDER_IMAGE,
+        status=AutomationJob.Status.FAILED,
+        updated_at__gte=start_utc,
+        updated_at__lt=end_utc,
+    ).count()
+    video_renders_remaining = max(0, max_videos_daily - videos_created_today)
+    image_renders_remaining = max(0, max_images_daily - images_created_today)
+
+    ws_jobs_qs = AutomationJob.objects.filter(workspace=workspace)
+    queued_jobs = ws_jobs_qs.filter(status=AutomationJob.Status.QUEUED).count()
+    leased_jobs = ws_jobs_qs.filter(status=AutomationJob.Status.LEASED).count()
+    stale_cutoff = check_now - timedelta(minutes=10)
+    stale_jobs = ws_jobs_qs.filter(
+        status=AutomationJob.Status.LEASED,
+        lease_expires_at__lt=check_now,
+    ).count()
+    last_hb_job = (
+        ws_jobs_qs.filter(heartbeat_at__isnull=False).order_by("-heartbeat_at").first()
+        or ws_jobs_qs.filter(status=AutomationJob.Status.COMPLETED).order_by("-updated_at").first()
+    )
+    last_hb_at = (last_hb_job.heartbeat_at or last_hb_job.updated_at) if last_hb_job else None
+    last_hb_age = int((check_now - last_hb_at).total_seconds()) if last_hb_at else None
+    if stale_jobs > 0 or (last_hb_at is not None and last_hb_at < stale_cutoff and queued_jobs > 0):
+        worker_status = "degraded"
+    elif leased_jobs > 0 or (last_hb_age is not None and last_hb_age <= 900):
+        worker_status = "healthy"
+    else:
+        worker_status = "idle"
+
+    failed_jobs_today_qs = ws_jobs_qs.filter(
+        status=AutomationJob.Status.FAILED,
+        updated_at__gte=start_utc,
+        updated_at__lt=end_utc,
+    ).order_by("-updated_at")
+    failed_jobs_today = failed_jobs_today_qs.count()
+    recent_failures = [
+        {
+            "id": str(j.id),
+            "job_type": j.job_type,
+            "error": (j.last_error or "")[:240],
+            "attempts": int(j.attempts or 0),
+            "max_attempts": int(j.max_attempts or 0),
+            "updated_at": to_utc_iso(j.updated_at),
+        }
+        for j in failed_jobs_today_qs[:5]
+    ]
+
+    all_sources = list(NewsSource.objects.filter(workspace=workspace).order_by("name"))
+    source_items = []
+    enabled_sources = 0
+    healthy_sources = 0
+    failing_sources = 0
+    for src in all_sources:
+        err_low = (src.last_error or "").lower()
+        if not src.enabled:
+            src_status = "disabled"
+        elif any(tok in err_low for tok in ("429", "quota", "rate limit", "too many requests")):
+            src_status = "quota_limited"
+            enabled_sources += 1
+            failing_sources += 1
+        elif src.last_error:
+            src_status = "error"
+            enabled_sources += 1
+            failing_sources += 1
+        elif src.last_fetched_at is None:
+            src_status = "never_fetched"
+            enabled_sources += 1
+        else:
+            src_status = "healthy"
+            enabled_sources += 1
+            healthy_sources += 1
+        source_items.append(
+            {
+                "id": str(src.id),
+                "name": src.name,
+                "enabled": bool(src.enabled),
+                "language": src.language,
+                "status": src_status,
+                "last_fetched_at": to_utc_iso(src.last_fetched_at),
+                "last_error": (src.last_error or "")[:240],
+                "total_articles_collected": int(src.total_articles_collected or 0),
+            }
+        )
+
+    gemini_logs_today = AIUsageLog.objects.filter(
+        workspace=workspace,
+        provider__iexact="gemini",
+        created_at__gte=start_utc,
+        created_at__lt=end_utc,
+    )
+    gemini_used_today = gemini_logs_today.count()
+    gemini_failed_today = gemini_logs_today.filter(succeeded=False).count()
+    gemini_quota_errors_today = gemini_logs_today.filter(
+        succeeded=False,
+    ).filter(
+        Q(error_message__icontains="429")
+        | Q(error_message__icontains="quota")
+        | Q(error_message__icontains="RESOURCE_EXHAUSTED")
+    ).count()
+    gemini_limit = int(getattr(settings, "GEMINI_DAILY_REQUEST_LIMIT", 1500) or 1500)
+
+    reason_counts: dict[tuple[str, str], int] = {}
+    for _s, eff, _is_canc, is_def, eff_reason in enriched_slots:
+        if eff in {DailyReelSlot.Status.SKIPPED, DailyReelSlot.Status.FAILED} or is_def:
+            label = (eff_reason or f"Slot {eff}").strip()[:160]
+            key = ("deferred" if is_def else eff, label)
+            reason_counts[key] = reason_counts.get(key, 0) + 1
+    skipped_reasons = [
+        {"status": st, "reason": rsn, "count": cnt}
+        for (st, rsn), cnt in sorted(reason_counts.items(), key=lambda kv: (-kv[1], kv[0][1]))[:8]
+    ]
+
     return {
         "workspace_id": str(workspace.id),
         "slot_date_ist": target_date.isoformat(),
@@ -2139,8 +2268,12 @@ def get_daily_reel_dashboard(
             "ig_quota_source": str(ig_quota.get("source") or "local_estimate"),
             "videos_created_today": videos_created_today,
             "max_videos_daily": max_videos_daily,
+            "video_renders_remaining": video_renders_remaining,
+            "video_failed_today": video_failed_today,
             "images_created_today": images_created_today,
             "max_images_daily": max_images_daily,
+            "image_renders_remaining": image_renders_remaining,
+            "image_failed_today": image_failed_today,
             "calendar_videos_created_today": calendar_videos_created_today,
             "calendar_images_created_today": calendar_images_created_today,
             "overnight_video_reserve": overnight_reserve["videos"],
@@ -2148,6 +2281,38 @@ def get_daily_reel_dashboard(
             "articles_collected_today": news_collected,
             "max_articles_daily": max_articles_daily,
         },
+        "worker_health": {
+            "status": worker_status,
+            "last_heartbeat_at": to_utc_iso(last_hb_at),
+            "last_heartbeat_age_seconds": last_hb_age,
+            "last_worker_id": last_hb_job.worker_id if last_hb_job else "",
+            "active_leased_jobs": leased_jobs,
+            "stale_leased_jobs": stale_jobs,
+        },
+        "source_health": {
+            "total": len(all_sources),
+            "enabled": enabled_sources,
+            "healthy": healthy_sources,
+            "failing": failing_sources,
+            "sources": source_items,
+        },
+        "gemini_quota": {
+            "requests_used_today": gemini_used_today,
+            "requests_limit": gemini_limit,
+            "requests_remaining": max(0, gemini_limit - gemini_used_today),
+            "failed_today": gemini_failed_today,
+            "quota_errors_today": gemini_quota_errors_today,
+            "quota_exhausted": bool(gemini_used_today >= gemini_limit or gemini_quota_errors_today > 0),
+        },
+        "jobs_summary": {
+            "pending_jobs": queued_jobs + leased_jobs,
+            "queued_jobs": queued_jobs,
+            "leased_jobs": leased_jobs,
+            "stale_jobs": stale_jobs,
+            "failed_jobs_today": failed_jobs_today,
+            "recent_failures": recent_failures,
+        },
+        "skipped_reasons": skipped_reasons,
         "morning_reel_slots": morning_slots,
         "evening_reel_slots": evening_slots,
         "slots": slot_items,

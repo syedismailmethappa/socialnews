@@ -25,6 +25,7 @@ if __package__:
         is_rendered_output_url,
         render_temp_workspace,
     )
+    from .tamil_narration import detect_foreign_scripts, format_foreign_script_error
     from .worker_client import WorkerClient
 else:
     from renderer_utils import render_news_graphic
@@ -35,6 +36,7 @@ else:
         is_rendered_output_url,
         render_temp_workspace,
     )
+    from tamil_narration import detect_foreign_scripts, format_foreign_script_error
     from worker_client import WorkerClient
 
 IMAGE_ALLOWED_FORMATS = {"png", "jpg", "webp"}
@@ -140,7 +142,8 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
     job_id = job["id"]
     job_type = job.get("job_type", "render_image")
     payload = job.get("payload") or {}
-    dry_run = bool(payload.get("dry_run", False))
+    raw_dry_run = payload.get("dry_run", True)
+    dry_run = False if raw_dry_run is False else True
 
     client.heartbeat(job_id, progress_percent=5, status_label="fetching_context")
     _require_cloudinary_config()
@@ -226,18 +229,27 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                     warnings.append(bg_warn)
 
                 out_png = work_dir / f"carousel_slide_{idx:02d}.png"
+                slide_headline = art.get("headline") or art.get("title") or "Verified News Update"
+                slide_summary = art.get("summary") or art.get("excerpt") or ""
+                slide_lang = (art.get("language") or language).lower()
+                if slide_lang == "ta":
+                    foreign_hits = detect_foreign_scripts(f"{slide_headline}\n{slide_summary}", expected_lang="ta")
+                    if foreign_hits:
+                        raise ImageWorkerError(
+                            f"Tamil carousel slide {idx} text validation failed: {format_foreign_script_error(foreign_hits)}"
+                        )
                 is_ill = (bg_path is None) or (str(art.get("image_visual_type") or "actual").lower() not in {"actual", ""})
                 render_news_graphic(
                     out_png,
                     width=width,
                     height=height,
-                    headline=art.get("headline") or art.get("title") or "Verified News Update",
-                    summary=art.get("summary") or art.get("excerpt") or "",
+                    headline=slide_headline,
+                    summary=slide_summary,
                     category=art.get("category") or "News",
                     date_label=date_label,
                     source_label=art.get("publisher_name") or "Verified Source",
                     brand_name=brand_name,
-                    language=art.get("language") or language,
+                    language=slide_lang,
                     headline_number=idx,
                     brand_primary=brand_primary,
                     brand_accent=brand_accent,
@@ -322,7 +334,13 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 out_png = work_dir / f"news_card_{idx:02d}.png"
                 headline = art.get("headline") or art.get("title") or "Verified News Update"
                 summary = art.get("summary") or art.get("excerpt") or ""
-                art_lang = "ta" if is_rolling_24_7 else (art.get("language") or language)
+                art_lang = ("ta" if is_rolling_24_7 else (art.get("language") or language)).lower()
+                if art_lang == "ta":
+                    foreign_hits = detect_foreign_scripts(f"{headline}\n{summary}", expected_lang="ta")
+                    if foreign_hits:
+                        raise ImageWorkerError(
+                            f"Tamil image text validation failed: {format_foreign_script_error(foreign_hits)}"
+                        )
                 photo_credit = "" if (is_text_only or bg_path is None) else (art.get("image_credit") or "").strip()
                 src_label = art.get("publisher_name") or "Verified Source"
                 visual_label_ta = "" if (is_text_only or bg_path is None) else str(art.get("visual_label_ta") or "").strip()
