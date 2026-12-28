@@ -14,8 +14,8 @@ Regression tests for per-workspace default automation voice persistence:
 from __future__ import annotations
 
 import importlib
-from datetime import datetime, timezone as dt_timezone
-from unittest.mock import MagicMock, patch
+from datetime import date, datetime, timedelta, timezone as dt_timezone
+from unittest.mock import patch
 
 import pytest
 from django.apps import apps as django_apps
@@ -24,6 +24,7 @@ from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from apps.ai_agents.services import VideoScriptSceneSchema, VideoScriptSchema
 from apps.automation.models import AutomationJob
 from apps.news.models import NewsArticle, NewsSource, NewsSummary
 from apps.publishing.daily_reels import (
@@ -51,10 +52,17 @@ def _make_user_workspace(
         owner=user,
         timezone="Asia/Kolkata",
         automation_mode=Workspace.AutomationMode.AUTOMATIC,
+        auto_reel_pipeline_enabled=True,
         auto_24_7_enabled=True,
         auto_approve_verified_content=True,
         auto_discover_licensed_images=False,
         schedule_mode=Workspace.ScheduleMode.ROLLING_24_7,
+        cycle_interval_minutes=120,
+        cycle_start_time_ist="00:00",
+        image_post_offset_1_minutes=5,
+        image_post_offset_2_minutes=10,
+        daily_reel_target=12,
+        daily_image_target=24,
         preferred_languages=["ta"],
         default_automation_voice_id=default_voice_id,
     )
@@ -66,7 +74,12 @@ def _make_user_workspace(
     return user, ws, client
 
 
-def _make_verified_tamil_article(workspace: Workspace, idx: int) -> NewsArticle:
+def _make_verified_tamil_article(
+    workspace: Workspace,
+    idx: int,
+    *,
+    published_at: datetime | None = None,
+) -> NewsArticle:
     src, _ = NewsSource.objects.get_or_create(
         workspace=workspace,
         url=f"https://example.org/rss-voice-{workspace.id}.xml",
@@ -82,12 +95,14 @@ def _make_verified_tamil_article(workspace: Workspace, idx: int) -> NewsArticle:
         publisher_name="Tamil Wire",
         category="tamil_nadu",
         language="ta",
-        published_at=timezone.now(),
+        published_at=published_at or timezone.now(),
         verification_status=NewsArticle.VerificationStatus.APPROVED,
         editorial_status=NewsArticle.EditorialStatus.APPROVED,
         is_sensitive=False,
+        image_rights_status=NewsArticle.ImageRightsStatus.TEXT_ONLY_APPROVED,
         text_only_approved=True,
         text_only_reason="Editorial test fixture",
+        rank_score=float(100 - idx),
     )
     NewsSummary.objects.create(
         article=art,
@@ -99,6 +114,69 @@ def _make_verified_tamil_article(workspace: Workspace, idx: int) -> NewsArticle:
         hashtags=["#ChennaiMetro", "#IsmaNEWS"],
     )
     return art
+
+
+def _fake_tamil_summary(article: NewsArticle) -> NewsSummary:
+    summary, _ = NewsSummary.objects.get_or_create(
+        article=article,
+        language="ta",
+        defaults={
+            "headline": f"தமிழ் தலைப்பு: {article.title}"[:200],
+            "summary": article.excerpt or "சரிபார்க்கப்பட்ட தமிழ் செய்தி சுருக்கம்.",
+            "instagram_description": "சரிபார்க்கப்பட்ட செய்தி சுருக்கம்.",
+            "key_facts": ["முக்கிய தகவல் ஒன்று", "முக்கிய தகவல் இரண்டு"],
+            "caption": "தமிழ் செய்தி சுருக்கம் #IsmaNEWS",
+            "hashtags": ["#IsmaNEWS", "#TamilNews"],
+            "source_urls": [article.canonical_url],
+            "requires_review": False,
+            "ai_model": "mock-gemini",
+        },
+    )
+    return summary
+
+
+def _fake_tamil_script(
+    ws: Workspace,
+    articles: list[NewsArticle],
+    language: str = "ta",
+    target_seconds: int = 35,
+) -> VideoScriptSchema:
+    art = articles[0]
+    credit = art.publisher_name or "Tamil Wire"
+    return VideoScriptSchema(
+        opening_hook="முக்கிய தமிழ் செய்தி",
+        narration_script="சென்னை மெட்ரோ இரண்டாம் கட்ட பணி குறித்த சரிபார்க்கப்பட்ட முக்கிய தகவல்.",
+        closing_message="மேலும் செய்திகளுக்கு IsmaNEWS ஐ பின்தொடரவும்.",
+        scenes=[
+            VideoScriptSceneSchema(
+                article_id=str(art.id),
+                headline="சென்னை மெட்ரோ முக்கிய தகவல்",
+                on_screen_text="முக்கிய தகவல்",
+                narration_text="சென்னை மெட்ரோ இரண்டாம் கட்ட பணி வேகமாக நடைபெறுகிறது.",
+                visual_instruction="Original Tamil Nadu category graphic background",
+                duration_seconds=8.0,
+                source_credit=credit,
+            ),
+            VideoScriptSceneSchema(
+                article_id=str(art.id),
+                headline="பணிகள் விரிவாக்கம்",
+                on_screen_text="செய்தி சுருக்கம்",
+                narration_text="அதிகாரப்பூர்வ அறிவிப்பு வெளியிடப்பட்டுள்ளது.",
+                visual_instruction="Headline card with Tamil subtitles",
+                duration_seconds=8.0,
+                source_credit=credit,
+            ),
+            VideoScriptSceneSchema(
+                article_id=str(art.id),
+                headline="IsmaNEWS சுருக்கம்",
+                on_screen_text="IsmaNEWS",
+                narration_text="நம்பகமான தமிழ் செய்திகளுக்கு இணைந்திருங்கள்.",
+                visual_instruction="ISMA TAMIL NEWS outro card",
+                duration_seconds=8.0,
+                source_credit="IsmaNEWS",
+            ),
+        ],
+    )
 
 
 @pytest.mark.django_db
@@ -205,7 +283,13 @@ def test_migration_0006_sets_valluvar_only_for_ismanews_workspaces():
 
 
 @pytest.mark.django_db
-@override_settings(GEMINI_API_KEY="", WORKER_SERVICE_TOKEN=WORKER_TOKEN)
+@override_settings(
+    GEMINI_API_KEY="",
+    WORKER_SERVICE_TOKEN=WORKER_TOKEN,
+    MAX_VIDEOS_DAILY=12,
+    MAX_IMAGES_DAILY=24,
+    DRY_RUN=True,
+)
 def test_prepare_cycle_content_and_worker_context_use_saved_voice_and_apply_to_future_reels_only():
     _, ws, client = _make_user_workspace(
         "auto-voice@ismanews.test",
@@ -223,14 +307,27 @@ def test_prepare_cycle_content_and_worker_context_use_saved_voice_and_apply_to_f
         voice_config=pallavi,
     )
 
+    slot_date = date(2026, 12, 28)
+    # 03:55 UTC = 09:25 AM IST (35 minutes before the 10:00 AM IST one-based cycle_index=6)
+    prep_now = datetime(2026, 12, 28, 3, 55, tzinfo=dt_timezone.utc)
     for idx in range(1, 5):
-        _make_verified_tamil_article(ws, idx)
+        _make_verified_tamil_article(ws, idx, published_at=prep_now - timedelta(minutes=10 + idx))
 
-    prep_now = datetime(2026, 12, 28, 3, 25, tzinfo=dt_timezone.utc)
-    res = prepare_cycle_content(ws, cycle_index=0, dry_run=True, now=prep_now)
-    assert res["reels_prepared"] == 1
+    with (
+        patch("apps.publishing.daily_reels._discover_wikimedia_if_needed"),
+        patch("apps.publishing.daily_reels._ensure_tamil_summary", side_effect=_fake_tamil_summary),
+        patch("apps.ai_agents.services.generate_video_script", side_effect=_fake_tamil_script),
+    ):
+        res = prepare_cycle_content(ws, cycle_index=6, slot_date_ist=slot_date, dry_run=True, now=prep_now)
+
+    assert res["slot_date_ist"] == "2026-12-28", f"Unexpected slot_date_ist: res={res}"
+    assert res["cycle_index"] == 6, f"Expected cycle_index=6 (10:00 AM IST): res={res}"
+    assert res["reels_prepared"] == 1, f"Expected 1 reel prepared; got res={res}"
+    assert res["images_prepared"] == 2, f"Expected 2 images prepared; got res={res}"
+    assert res["prepared_count"] == 3, f"Expected 3 slots prepared; got res={res}"
 
     reel_slot_info = [s for s in res["slots"] if s["post_type"] == "reel"][0]
+    assert reel_slot_info["slot_time_ist"] == "10:00", f"Unexpected reel slot time: res={res}"
     project = VideoProject.objects.select_related("voice_config").get(id=reel_slot_info["video_project_id"])
     assert project.voice_config is not None
     assert project.voice_config.voice_id == "ta-IN-ValluvarNeural"
@@ -260,7 +357,7 @@ def test_prepare_cycle_content_and_worker_context_use_saved_voice_and_apply_to_f
     assert old_project.voice_config.voice_id == "ta-IN-PallaviNeural"
 
     # Manual project creation with explicit Valluvar voice remains independent of Pallavi default
-    art = _make_verified_tamil_article(ws, 99)
+    art = _make_verified_tamil_article(ws, 99, published_at=prep_now - timedelta(minutes=5))
     valluvar = VoiceConfiguration.objects.get(workspace=ws, voice_id="ta-IN-ValluvarNeural")
     manual_resp = client.post(
         "/api/v1/videos/generate/",
@@ -274,11 +371,17 @@ def test_prepare_cycle_content_and_worker_context_use_saved_voice_and_apply_to_f
     assert manual_resp.status_code == 201, manual_resp.content
     assert manual_resp.json()["voice_id"] == "ta-IN-ValluvarNeural"
 
-    # Future automated Reel after switching workspace default picks up Pallavi
+    # Future automated Reel (cycle_index=7 -> 12:00 PM IST) after switching workspace default picks up Pallavi
     ws.refresh_from_db()
-    slots = ensure_daily_reel_slots(ws, now=prep_now)
-    future_slot = [s for s in slots if s.post_type == "reel" and str(s.id) != reel_slot_info["slot_id"]][0]
-    future_proj = _create_single_article_tamil_reel_project(ws, art, future_slot)
+    slots = ensure_daily_reel_slots(ws, slot_date_ist=slot_date, now=prep_now)
+    future_slot = [s for s in slots if s.post_type == "reel" and s.cycle_index == 7][0]
+    assert future_slot.slot_time_ist == "12:00"
+    with (
+        patch("apps.publishing.daily_reels._discover_wikimedia_if_needed"),
+        patch("apps.publishing.daily_reels._ensure_tamil_summary", side_effect=_fake_tamil_summary),
+        patch("apps.ai_agents.services.generate_video_script", side_effect=_fake_tamil_script),
+    ):
+        future_proj = _create_single_article_tamil_reel_project(ws, art, future_slot)
     assert future_proj.voice_config.voice_id == "ta-IN-PallaviNeural"
 
 
