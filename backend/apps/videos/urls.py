@@ -316,9 +316,33 @@ def _build_deterministic_scenes(articles: list[NewsArticle], language: str, targ
             })
             narration_parts.append(narr)
 
+    narration_script = " ".join(part for part in narration_parts if part).strip()
+    if lang == "ta" and narration_script:
+        from apps.ai_agents.services import has_meaningful_tamil_script
+        from .tamil_narration import is_confirmed_breaking_news, prepare_tamil_reel_narration
+
+        # Only wrap with Tamil anchor intro/outro when the article content itself
+        # is already in Tamil, so untranslated English stories still fail lines 834/853.
+        if has_meaningful_tamil_script(narration_script, min_chars=12):
+            is_breaking = any(
+                is_confirmed_breaking_news(
+                    category=getattr(a, "category", "") or "",
+                    verification_status=getattr(a, "verification_status", "") or "",
+                )
+                for a in articles[:6]
+            )
+            prepared = prepare_tamil_reel_narration(
+                narration_script,
+                is_breaking=is_breaking,
+                include_intro=True,
+                include_outro=True,
+                min_tamil_chars=12,
+            )
+            narration_script = prepared["script"]
+
     return {
         "opening_hook": opening_hook,
-        "narration_script": " ".join(part for part in narration_parts if part).strip(),
+        "narration_script": narration_script,
         "scenes": scenes,
     }
 

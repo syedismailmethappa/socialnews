@@ -258,12 +258,32 @@ def test_pick_tamil_voice_and_deterministic_scenes_and_rights_filter():
     )
 
     det = _build_deterministic_scenes([valid_art], "ta", 30)
-    assert det["opening_hook"] == TAMIL_STANDARD_INTRO
+    # opening_hook represents the visual card headline; spoken intro lives in narration_script.
+    assert det["opening_hook"] == valid_art.title
+    assert det["scenes"][0]["headline"] == valid_art.title
     assert det["narration_script"].startswith(TAMIL_STANDARD_INTRO)
+    assert det["narration_script"].count(TAMIL_STANDARD_INTRO) == 1
+    assert det["narration_script"].count(TAMIL_OUTRO) == 1
+    assert valid_art.title in det["narration_script"]
+    assert det["narration_script"].index(TAMIL_STANDARD_INTRO) < det["narration_script"].index(valid_art.title)
     assert det["narration_script"].endswith(TAMIL_OUTRO)
     ok, reasons, _ = validate_tamil_narration(det["narration_script"])
     assert ok, reasons
     assert det["scenes"][0]["source_credit"] == "BBC"
+
+    # Confirmed breaking news uses TAMIL_BREAKING_INTRO while preserving the visual headline.
+    valid_art.category = "breaking_news"
+    valid_art.save(update_fields=["category"])
+    det_breaking = _build_deterministic_scenes([valid_art], "ta", 30)
+    assert det_breaking["opening_hook"] == valid_art.title
+    assert det_breaking["narration_script"].startswith(TAMIL_BREAKING_INTRO)
+    assert det_breaking["narration_script"].count(TAMIL_BREAKING_INTRO) == 1
+    assert not det_breaking["narration_script"].startswith(TAMIL_STANDARD_INTRO)
+    assert det_breaking["narration_script"].endswith(TAMIL_OUTRO)
+
+    # Restore ordinary category before eligibility assertions
+    valid_art.category = "technology"
+    valid_art.save(update_fields=["category"])
 
     # Eligibility filter strictly excludes rights_pending, sensitive, unverified, and duplicate stories
     ok_valid, _ = is_article_eligible_for_auto_reel(valid_art)
