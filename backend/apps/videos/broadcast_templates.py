@@ -156,15 +156,208 @@ BROADCAST_TEMPLATES: list[dict[str, Any]] = [
         "subtitle_font_size": 46,
         "badge_font_size": 26,
     },
+    # --- IsmaNEWS Broadcast v2 Styles (6 category-matched TV-style templates) ---
+    {
+        "id": "ismanews_breaking",
+        "name": "IsmaNEWS Breaking News",
+        "description": "High-urgency IsmaNEWS TV broadcast style strictly for verified breaking news alerts.",
+        "primary_color": "#081225",
+        "secondary_color": "#1A0912",
+        "accent_color": "#F01832",
+        "text_color": "#F8FAFC",
+        "muted_color": "#CBD5E1",
+        "badge_text_color": "#FFFFFF",
+        "subtitle_bg_color": "#081225",
+        "gradient_style": "diagonal",
+        "default_badge": "BREAKING NEWS",
+        "headline_font_size": 64,
+        "scene_title_font_size": 50,
+        "supporting_font_size": 34,
+        "subtitle_font_size": 44,
+        "badge_font_size": 26,
+        "is_broadcast_v2": True,
+    },
+    {
+        "id": "ismanews_tamil_nadu",
+        "name": "IsmaNEWS Tamil Nadu",
+        "description": "Authoritative midnight navy and news blue broadcast look tailored for Tamil Nadu stories.",
+        "primary_color": "#081225",
+        "secondary_color": "#0B1D3E",
+        "accent_color": "#1259E8",
+        "text_color": "#F8FAFC",
+        "muted_color": "#CBD5E1",
+        "badge_text_color": "#FFFFFF",
+        "subtitle_bg_color": "#081225",
+        "gradient_style": "editorial",
+        "default_badge": "தமிழ்நாடு",
+        "headline_font_size": 62,
+        "scene_title_font_size": 48,
+        "supporting_font_size": 34,
+        "subtitle_font_size": 44,
+        "badge_font_size": 26,
+        "is_broadcast_v2": True,
+    },
+    {
+        "id": "ismanews_india",
+        "name": "IsmaNEWS India",
+        "description": "Balanced national newsroom styling with midnight navy, crisp blue, and clean red accent line.",
+        "primary_color": "#081225",
+        "secondary_color": "#0D1E3F",
+        "accent_color": "#1259E8",
+        "text_color": "#F8FAFC",
+        "muted_color": "#CBD5E1",
+        "badge_text_color": "#FFFFFF",
+        "subtitle_bg_color": "#081225",
+        "gradient_style": "vertical",
+        "default_badge": "இந்தியச் செய்திகள்",
+        "headline_font_size": 62,
+        "scene_title_font_size": 48,
+        "supporting_font_size": 34,
+        "subtitle_font_size": 44,
+        "badge_font_size": 26,
+        "is_broadcast_v2": True,
+    },
+    {
+        "id": "ismanews_world",
+        "name": "IsmaNEWS World",
+        "description": "Global desk television layout with rotating globe opening, deep navy, and electric news blue.",
+        "primary_color": "#081225",
+        "secondary_color": "#092149",
+        "accent_color": "#1259E8",
+        "text_color": "#F8FAFC",
+        "muted_color": "#BFDBFE",
+        "badge_text_color": "#FFFFFF",
+        "subtitle_bg_color": "#081225",
+        "gradient_style": "vignette",
+        "default_badge": "உலக செய்திகள்",
+        "headline_font_size": 62,
+        "scene_title_font_size": 48,
+        "supporting_font_size": 34,
+        "subtitle_font_size": 44,
+        "badge_font_size": 26,
+        "is_broadcast_v2": True,
+    },
+    {
+        "id": "ismanews_tech_business",
+        "name": "IsmaNEWS Tech & Business",
+        "description": "Modern precision broadcast styling with subtle grid geometry for tech, science, and markets.",
+        "primary_color": "#081225",
+        "secondary_color": "#081C3A",
+        "accent_color": "#1259E8",
+        "text_color": "#F8FAFC",
+        "muted_color": "#CBD5E1",
+        "badge_text_color": "#FFFFFF",
+        "subtitle_bg_color": "#081225",
+        "gradient_style": "tech_grid",
+        "default_badge": "தொழில்நுட்பம் & வணிகம்",
+        "headline_font_size": 62,
+        "scene_title_font_size": 48,
+        "supporting_font_size": 34,
+        "subtitle_font_size": 44,
+        "badge_font_size": 26,
+        "is_broadcast_v2": True,
+    },
+    {
+        "id": "ismanews_sports",
+        "name": "IsmaNEWS Sports",
+        "description": "Dynamic high-energy sports broadcast frame pairing midnight navy with crisp red motion accents.",
+        "primary_color": "#081225",
+        "secondary_color": "#111C38",
+        "accent_color": "#F01832",
+        "text_color": "#F8FAFC",
+        "muted_color": "#E2E8F0",
+        "badge_text_color": "#FFFFFF",
+        "subtitle_bg_color": "#081225",
+        "gradient_style": "diagonal",
+        "default_badge": "விளையாட்டு",
+        "headline_font_size": 64,
+        "scene_title_font_size": 50,
+        "supporting_font_size": 34,
+        "subtitle_font_size": 44,
+        "badge_font_size": 26,
+        "is_broadcast_v2": True,
+    },
 ]
+
+LEGACY_TEMPLATE_IDS = (
+    "breaking_news",
+    "modern_news",
+    "tamil_news",
+    "cinematic_news",
+    "technology_news",
+    "business_news",
+)
+
+BROADCAST_V2_TEMPLATE_IDS = (
+    "ismanews_breaking",
+    "ismanews_tamil_nadu",
+    "ismanews_india",
+    "ismanews_world",
+    "ismanews_tech_business",
+    "ismanews_sports",
+)
 
 BROADCAST_TEMPLATE_MAP = {t["id"]: t for t in BROADCAST_TEMPLATES}
 
 
-def pick_default_template_id(language: str, video_type: str = "single", category: str = "") -> str:
+def is_genuinely_breaking(
+    category: str | None = "",
+    *,
+    video_type: str | None = "",
+    is_breaking: bool = False,
+) -> bool:
+    """Strictly verify whether a story qualifies for the BREAKING NEWS style."""
+    if bool(is_breaking):
+        return True
+    vt = (video_type or "").strip().lower()
+    if vt == "breaking":
+        return True
+    cat = (category or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return cat in {"breaking", "breaking_news", "urgent_alert"}
+
+
+def pick_ismanews_reel_style(
+    category: str | None = "",
+    *,
+    is_breaking: bool = False,
+    video_type: str = "single",
+) -> str:
+    """Automatically map a news category to one of the 6 IsmaNEWS Broadcast v2 styles."""
+    if is_genuinely_breaking(category, video_type=video_type, is_breaking=is_breaking):
+        return "ismanews_breaking"
+    cat = (category or "").strip().lower().replace("-", "_").replace("&", " ").replace("  ", " ")
+    tokens = set(cat.replace("_", " ").split())
+    if tokens & {"sports", "sport", "cricket", "odi", "t20", "t20i", "ipl", "football", "soccer", "tennis", "badminton", "hockey", "athletics"}:
+        return "ismanews_sports"
+    if tokens & {"technology", "tech", "ai", "science", "space", "startup", "business", "finance", "economy", "markets", "market", "corporate", "auto"}:
+        return "ismanews_tech_business"
+    if tokens & {"world", "international", "global", "foreign", "geopolitics"}:
+        return "ismanews_world"
+    if "tamil_nadu" in cat.replace(" ", "_") or (tokens & {"tamil", "nadu", "chennai", "coimbatore", "madurai", "regional", "state"}):
+        return "ismanews_tamil_nadu"
+    if tokens & {"india", "national", "delhi", "parliament", "politics", "economy"}:
+        return "ismanews_india"
+    return "ismanews_tamil_nadu"
+
+
+def pick_default_template_id(
+    language: str,
+    video_type: str = "single",
+    category: str = "",
+    *,
+    is_breaking: bool = False,
+    use_broadcast_v2: bool | None = None,
+) -> str:
+    import os
+
+    if use_broadcast_v2 is None:
+        env_flag = os.getenv("ISMANEWS_BROADCAST_V2_ENABLED", "").strip().lower()
+        use_broadcast_v2 = env_flag in {"1", "true", "yes", "on"}
+    if use_broadcast_v2:
+        return pick_ismanews_reel_style(category, is_breaking=is_breaking, video_type=video_type)
     vt = (video_type or "").lower()
     cat = (category or "").lower()
-    if vt == "breaking":
+    if vt == "breaking" or is_breaking:
         return "breaking_news"
     if (language or "").lower() == "ta":
         return "tamil_news"
@@ -267,7 +460,26 @@ def sanitize_design_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
         if vol is not None:
             clean["background_music_volume"] = vol
 
-    for bool_key in ("subtitle_highlight_enabled", "include_closing_card", "text_only_approved"):
+    for float_key, lo, hi in (
+        ("intro_duration_seconds", 1.0, 3.0),
+        ("outro_duration_seconds", 1.5, 3.5),
+    ):
+        if float_key in raw and raw.get(float_key) is not None:
+            fv = _clamp_float(raw[float_key], lo, hi)
+            if fv is not None:
+                clean[float_key] = fv
+
+    for bool_key in (
+        "subtitle_highlight_enabled",
+        "include_closing_card",
+        "text_only_approved",
+        "broadcast_sequence_enabled",
+        "intro_sound_enabled",
+        "background_audio_enabled",
+        "outro_enabled",
+        "ticker_enabled",
+        "is_breaking_story",
+    ):
         if bool_key in raw:
             clean[bool_key] = bool(raw[bool_key])
 

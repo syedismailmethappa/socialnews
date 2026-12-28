@@ -295,6 +295,7 @@ export interface VideoBroadcastTemplate {
   supporting_font_size: number;
   subtitle_font_size: number;
   badge_font_size: number;
+  is_broadcast_v2?: boolean;
 }
 
 export interface VideoDesignSettings {
@@ -321,6 +322,14 @@ export interface VideoDesignSettings {
   background_image_url?: string;
   include_closing_card?: boolean;
   closing_cta_text?: string;
+  broadcast_sequence_enabled?: boolean;
+  intro_sound_enabled?: boolean;
+  background_audio_enabled?: boolean;
+  outro_enabled?: boolean;
+  ticker_enabled?: boolean;
+  intro_duration_seconds?: number;
+  outro_duration_seconds?: number;
+  is_breaking_story?: boolean;
   text_only_approved?: boolean;
   requires_rerender?: boolean;
   rerender_reason?: string;

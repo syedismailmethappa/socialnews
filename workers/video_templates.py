@@ -28,17 +28,29 @@ SAFE_MARGIN_RIGHT_IG = 132  # Clears IG Reels like/comment/share rail below y=11
 CONTENT_WIDTH = TARGET_WIDTH - SAFE_MARGIN_LEFT - SAFE_MARGIN_RIGHT  # 952px
 CONTENT_WIDTH_IG = TARGET_WIDTH - SAFE_MARGIN_LEFT - SAFE_MARGIN_RIGHT_IG  # 884px
 
-DEFAULT_BRAND_NAME = "ISMA TAMIL NEWS"
+DEFAULT_BRAND_NAME = "ISMA NEWS"
+DEFAULT_INSTAGRAM_HANDLE = "@news.isma"
+
+# 4-scene television broadcast timing defaults (seconds)
+INTRO_SCENE_DURATION = 2.0
+HEADLINE_SCENE_DURATION = 3.0
+OUTRO_SCENE_DURATION = 2.0
+BROADCAST_AUDIO_DEFAULT_VOL = 0.07  # 5-9% subtle newsroom bed with speech ducking
+BROADCAST_AUDIO_MIN_VOL = 0.05
+BROADCAST_AUDIO_MAX_VOL = 0.09
+OUTRO_CTA_LINE1_TA = "மேலும் செய்திகளுக்கு"
+OUTRO_CTA_LINE2 = "Follow @news.isma"
 
 # Explicit non-overlapping vertical bands on 1080x1920 (Instagram Reels safe margins)
-# Top bar: y=76..176 (100px prominent channel logo + ISMA TAMIL NEWS header)
+# Top bar: y=76..176 (100px prominent channel logo + IsmaNEWS header)
 # Badge row: y=194..252 (58px localized EN/TA/HI category badge + date)
 # Visual media stage: y=268..958 (690px = 35.9% of canvas height, crisp 952x690 photo/visual frame!)
 # Headline hook/body: y=986..1188 (tightly anchored right beneath media stage — zero empty void)
 # Supporting text: y=1198..1278 (concise kicker/fact strictly above subtitle safe zone)
 # Subtitle safe band: y=1296..1554 (preserved lower-middle 2-line ASS v4+ zone with word highlight)
 # Source attribution: y=1592..1686 (94px high-contrast lower-third clearing IG right rail)
-# Progress bar: y=1712..1722 (10px animated left->right progress bar clearing IG bottom chrome)
+# News ticker strip (v2): y=1692..1738 (clean lower-third ticker) — progress bar shifts to y=1744..1752 on v2
+# Progress bar (legacy): y=1712..1722 (10px animated left->right progress bar clearing IG bottom chrome)
 ZONE_TOP_BAR = (76, 176)
 ZONE_BADGE_ROW = (194, 252)
 ZONE_MEDIA_STAGE = (268, 958)
@@ -48,7 +60,9 @@ ZONE_SUPPORT_HOOK = (1198, 1278)
 ZONE_SUPPORT_BODY = (1182, 1274)
 ZONE_SUBTITLE_SAFE = (1296, 1554)
 ZONE_ATTRIBUTION = (1592, 1686)
+ZONE_TICKER_STRIP = (1692, 1736)
 ZONE_PROGRESS_BAR = (1712, 1722)
+ZONE_PROGRESS_BAR_V2 = (1742, 1750)
 
 # Allowed subtitle vertical offsets (MarginV from bottom of 1920px frame)
 SUBTITLE_POSITION_MARGIN_V = {
@@ -60,9 +74,9 @@ SUBTITLE_POSITION_MARGIN_V = {
 ALLOWED_TRANSITIONS = ("crossfade", "slide", "fade", "cut")
 
 CLOSING_CTA_BY_LANG = {
-    "en": "Follow for daily news updates",
-    "ta": "தினசரி செய்தி புதுப்பிப்புகளுக்கு பின்தொடரவும்",
-    "hi": "दैनिक समाचार अपडेट के लिए फ़ॉलो करें",
+    "en": f"For more updates · {OUTRO_CTA_LINE2}",
+    "ta": OUTRO_CTA_LINE1_TA,
+    "hi": "अधिक समाचारों के लिए फ़ॉलो करें",
 }
 
 BADGE_DEFAULT_BY_LANG = {
@@ -121,7 +135,7 @@ def localize_category_badge(category: str | None, language: str = "en", template
         lang = "en"
     raw = (category or "").strip()
     key = raw.lower().replace("-", "_").replace("&", "").replace("  ", " ").replace(" ", "_")
-    if template_id == "breaking_news" and (not key or key in {"news", "general", "daily_recap", "top_story"}):
+    if template_id in ("breaking_news", "ismanews_breaking") and (not key or key in {"news", "general", "daily_recap", "top_story"}):
         return BREAKING_BADGE_BY_LANG[lang]
     if key in CATEGORY_BADGES_BY_LANG:
         return CATEGORY_BADGES_BY_LANG[key][lang]
@@ -134,8 +148,18 @@ def localize_category_badge(category: str | None, language: str = "en", template
             return raw.replace("_", " ").upper()
         if not raw.isascii():
             return raw.replace("_", " ")
-    if template_id == "breaking_news":
+    if template_id in ("breaking_news", "ismanews_breaking"):
         return BREAKING_BADGE_BY_LANG[lang]
+    if template_id == "ismanews_tamil_nadu":
+        return {"en": "TAMIL NADU", "ta": "தமிழ்நாடு", "hi": "तमिलनाडु"}[lang]
+    if template_id == "ismanews_india":
+        return {"en": "INDIA NEWS", "ta": "இந்தியச் செய்திகள்", "hi": "भारत समाचार"}[lang]
+    if template_id == "ismanews_world":
+        return {"en": "WORLD NEWS", "ta": "உலக செய்திகள்", "hi": "विश्व समाचार"}[lang]
+    if template_id == "ismanews_tech_business":
+        return {"en": "TECH & BUSINESS", "ta": "தொழில்நுட்பம் & வணிகம்", "hi": "टेक & व्यापार"}[lang]
+    if template_id == "ismanews_sports":
+        return {"en": "SPORTS", "ta": "விளையாட்டு", "hi": "खेल"}[lang]
     if template_id == "tamil_news" and lang == "ta":
         return "தமிழ் செய்தி"
     return BADGE_DEFAULT_BY_LANG[lang]
@@ -294,9 +318,198 @@ VIDEO_TEMPLATES: dict[str, VideoTemplateConfig] = {
         badge_font_size=26,
         line_spacing_mult=1.26,
     ),
+    # --- IsmaNEWS Broadcast v2 Styles (6 category-matched TV-style templates) ---
+    "ismanews_breaking": VideoTemplateConfig(
+        id="ismanews_breaking",
+        name="IsmaNEWS Breaking News",
+        description="High-urgency IsmaNEWS TV broadcast style strictly for verified breaking news alerts.",
+        primary_color="#081225",
+        secondary_color="#1A0912",
+        accent_color="#F01832",
+        text_color="#F8FAFC",
+        muted_color="#CBD5E1",
+        badge_text_color="#FFFFFF",
+        subtitle_bg_color="#081225",
+        subtitle_bg_alpha=215,
+        gradient_style="diagonal",
+        default_badge="BREAKING NEWS",
+        headline_font_size=64,
+        scene_title_font_size=50,
+        supporting_font_size=34,
+        subtitle_font_size=44,
+        badge_font_size=26,
+        line_spacing_mult=1.38,
+    ),
+    "ismanews_tamil_nadu": VideoTemplateConfig(
+        id="ismanews_tamil_nadu",
+        name="IsmaNEWS Tamil Nadu",
+        description="Authoritative midnight navy and news blue broadcast look tailored for Tamil Nadu stories.",
+        primary_color="#081225",
+        secondary_color="#0B1D3E",
+        accent_color="#1259E8",
+        text_color="#F8FAFC",
+        muted_color="#CBD5E1",
+        badge_text_color="#FFFFFF",
+        subtitle_bg_color="#081225",
+        subtitle_bg_alpha=212,
+        gradient_style="editorial",
+        default_badge="தமிழ்நாடு",
+        headline_font_size=62,
+        scene_title_font_size=48,
+        supporting_font_size=34,
+        subtitle_font_size=44,
+        badge_font_size=26,
+        line_spacing_mult=1.38,
+    ),
+    "ismanews_india": VideoTemplateConfig(
+        id="ismanews_india",
+        name="IsmaNEWS India",
+        description="Balanced national newsroom styling with midnight navy, crisp blue, and clean red accent line.",
+        primary_color="#081225",
+        secondary_color="#0D1E3F",
+        accent_color="#1259E8",
+        text_color="#F8FAFC",
+        muted_color="#CBD5E1",
+        badge_text_color="#FFFFFF",
+        subtitle_bg_color="#081225",
+        subtitle_bg_alpha=212,
+        gradient_style="vertical",
+        default_badge="இந்தியச் செய்திகள்",
+        headline_font_size=62,
+        scene_title_font_size=48,
+        supporting_font_size=34,
+        subtitle_font_size=44,
+        badge_font_size=26,
+        line_spacing_mult=1.38,
+    ),
+    "ismanews_world": VideoTemplateConfig(
+        id="ismanews_world",
+        name="IsmaNEWS World",
+        description="Global desk television layout with rotating globe opening, deep navy, and electric news blue.",
+        primary_color="#081225",
+        secondary_color="#092149",
+        accent_color="#1259E8",
+        text_color="#F8FAFC",
+        muted_color="#BFDBFE",
+        badge_text_color="#FFFFFF",
+        subtitle_bg_color="#081225",
+        subtitle_bg_alpha=215,
+        gradient_style="vignette",
+        default_badge="உலக செய்திகள்",
+        headline_font_size=62,
+        scene_title_font_size=48,
+        supporting_font_size=34,
+        subtitle_font_size=44,
+        badge_font_size=26,
+        line_spacing_mult=1.38,
+    ),
+    "ismanews_tech_business": VideoTemplateConfig(
+        id="ismanews_tech_business",
+        name="IsmaNEWS Tech & Business",
+        description="Modern precision broadcast styling with subtle grid geometry for tech, science, and markets.",
+        primary_color="#081225",
+        secondary_color="#081C3A",
+        accent_color="#1259E8",
+        text_color="#F8FAFC",
+        muted_color="#CBD5E1",
+        badge_text_color="#FFFFFF",
+        subtitle_bg_color="#081225",
+        subtitle_bg_alpha=215,
+        gradient_style="tech_grid",
+        default_badge="தொழில்நுட்பம் & வணிகம்",
+        headline_font_size=62,
+        scene_title_font_size=48,
+        supporting_font_size=34,
+        subtitle_font_size=44,
+        badge_font_size=26,
+        line_spacing_mult=1.38,
+    ),
+    "ismanews_sports": VideoTemplateConfig(
+        id="ismanews_sports",
+        name="IsmaNEWS Sports",
+        description="Dynamic high-energy sports broadcast frame pairing midnight navy with crisp red motion accents.",
+        primary_color="#081225",
+        secondary_color="#111C38",
+        accent_color="#F01832",
+        text_color="#F8FAFC",
+        muted_color="#E2E8F0",
+        badge_text_color="#FFFFFF",
+        subtitle_bg_color="#081225",
+        subtitle_bg_alpha=215,
+        gradient_style="diagonal",
+        default_badge="விளையாட்டு",
+        headline_font_size=64,
+        scene_title_font_size=50,
+        supporting_font_size=34,
+        subtitle_font_size=44,
+        badge_font_size=26,
+        line_spacing_mult=1.38,
+    ),
 }
 
+LEGACY_TEMPLATE_IDS = (
+    "breaking_news",
+    "modern_news",
+    "tamil_news",
+    "cinematic_news",
+    "technology_news",
+    "business_news",
+)
+
+BROADCAST_V2_TEMPLATE_IDS = (
+    "ismanews_breaking",
+    "ismanews_tamil_nadu",
+    "ismanews_india",
+    "ismanews_world",
+    "ismanews_tech_business",
+    "ismanews_sports",
+)
+
 DEFAULT_TEMPLATE_ID = "modern_news"
+
+
+def is_broadcast_v2_template(template_id: str | None) -> bool:
+    return (template_id or "").strip().lower() in BROADCAST_V2_TEMPLATE_IDS
+
+
+def is_genuinely_breaking(
+    category: str | None = "",
+    *,
+    video_type: str | None = "",
+    is_breaking: bool = False,
+) -> bool:
+    """Strictly verify whether a story qualifies for the BREAKING NEWS treatment."""
+    if bool(is_breaking):
+        return True
+    vt = (video_type or "").strip().lower()
+    if vt == "breaking":
+        return True
+    cat = (category or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return cat in {"breaking", "breaking_news", "urgent_alert"}
+
+
+def pick_ismanews_reel_style(
+    category: str | None = "",
+    *,
+    is_breaking: bool = False,
+    video_type: str = "single",
+) -> str:
+    """Automatically map a news category to one of the 6 IsmaNEWS Broadcast v2 styles."""
+    if is_genuinely_breaking(category, video_type=video_type, is_breaking=is_breaking):
+        return "ismanews_breaking"
+    cat = (category or "").strip().lower().replace("-", "_").replace("&", " ").replace("  ", " ")
+    tokens = set(cat.replace("_", " ").split())
+    if tokens & {"sports", "sport", "cricket", "odi", "t20", "t20i", "ipl", "football", "soccer", "tennis", "badminton", "hockey", "athletics"}:
+        return "ismanews_sports"
+    if tokens & {"technology", "tech", "ai", "science", "space", "startup", "business", "finance", "economy", "markets", "market", "corporate", "auto"}:
+        return "ismanews_tech_business"
+    if tokens & {"world", "international", "global", "foreign", "geopolitics"}:
+        return "ismanews_world"
+    if "tamil_nadu" in cat.replace(" ", "_") or (tokens & {"tamil", "nadu", "chennai", "coimbatore", "madurai", "regional", "state"}):
+        return "ismanews_tamil_nadu"
+    if tokens & {"india", "national", "delhi", "parliament", "politics", "economy"}:
+        return "ismanews_india"
+    return "ismanews_tamil_nadu"
 
 
 def list_video_templates() -> list[dict[str, Any]]:
@@ -396,9 +609,41 @@ def resolve_effective_design(
     default_support = int(round(tpl.supporting_font_size * indic_scale))
     default_sub = int(round(tpl.subtitle_font_size * (0.94 if lang in ("ta", "hi") else 1.0)))
 
+    is_v2 = is_broadcast_v2_template(tpl.id)
+    broadcast_sequence_enabled = bool(ds.get("broadcast_sequence_enabled", is_v2))
+    outro_enabled = bool(ds.get("outro_enabled", ds.get("include_closing_card", True))) and intro_outro_style != "none"
+    intro_sound_enabled = bool(ds.get("intro_sound_enabled", True)) and intro_outro_style != "none"
+    background_audio_enabled = bool(ds.get("background_audio_enabled", True))
+    ticker_enabled = bool(ds.get("ticker_enabled", is_v2))
+    is_breaking_story = bool(ds.get("is_breaking_story", False))
+    intro_dur = _clamp_float(ds.get("intro_duration_seconds"), 1.0, 3.0, INTRO_SCENE_DURATION)
+    outro_dur = _clamp_float(ds.get("outro_duration_seconds"), 1.5, 3.5, OUTRO_SCENE_DURATION)
+    default_bgm_vol = BROADCAST_AUDIO_DEFAULT_VOL if is_v2 else 0.09
+    raw_bgm_vol = _clamp_float(ds.get("background_music_volume"), 0.0, 0.30, default_bgm_vol)
+    # Keep IsmaNEWS v2 background bed subtle (5-9%) when enabled
+    if is_v2 and "background_music_volume" not in ds:
+        raw_bgm_vol = BROADCAST_AUDIO_DEFAULT_VOL
+
+    default_badge_val = (
+        BREAKING_BADGE_BY_LANG.get(lang, tpl.default_badge)
+        if tpl.id in ("breaking_news", "ismanews_breaking")
+        else (
+            tpl.default_badge
+            if (is_v2 or (tpl.id == "tamil_news" and lang == "ta"))
+            else BADGE_DEFAULT_BY_LANG.get(lang, tpl.default_badge)
+        )
+    )
+    default_handle = DEFAULT_INSTAGRAM_HANDLE if is_v2 else ""
+    default_cta = (
+        OUTRO_CTA_LINE1_TA
+        if (is_v2 and lang == "ta")
+        else CLOSING_CTA_BY_LANG.get(lang, CLOSING_CTA_BY_LANG["en"])
+    )
+
     return {
         "template_id": tpl.id,
         "template_name": tpl.name,
+        "is_broadcast_v2": is_v2,
         "gradient_style": tpl.gradient_style,
         "primary_color": _valid_hex(ds.get("primary_color"), tpl.primary_color),
         "secondary_color": _valid_hex(ds.get("secondary_color"), tpl.secondary_color),
@@ -410,11 +655,9 @@ def resolve_effective_design(
         "subtitle_bg_alpha": 225 if subtitle_style == "high_contrast" else (110 if subtitle_style == "minimal_shadow" else tpl.subtitle_bg_alpha),
         "subtitle_style": subtitle_style,
         "intro_outro_style": intro_outro_style,
-        "default_badge": BREAKING_BADGE_BY_LANG.get(lang, tpl.default_badge) if tpl.id == "breaking_news" else (
-            tpl.default_badge if tpl.id == "tamil_news" and lang == "ta" else BADGE_DEFAULT_BY_LANG.get(lang, tpl.default_badge)
-        ),
-        "brand_name": str(ds.get("brand_name") or bk.get("brand_name") or DEFAULT_BRAND_NAME).strip()[:48] or DEFAULT_BRAND_NAME,
-        "instagram_handle": str(ds.get("instagram_handle") or bk.get("instagram_username") or "").strip()[:48],
+        "default_badge": default_badge_val,
+        "brand_name": str(ds.get("brand_name") or bk.get("brand_name") or ("IsmaNEWS" if is_v2 else DEFAULT_BRAND_NAME)).strip()[:48] or DEFAULT_BRAND_NAME,
+        "instagram_handle": str(ds.get("instagram_handle") or bk.get("instagram_username") or default_handle).strip()[:48],
         "brand_logo_url": str(ds.get("brand_logo_url") or bk.get("logo_url") or "").strip(),
         "headline_font_size": _clamp_int(ds.get("headline_font_size"), 48, 72, min(default_headline, 64)),
         "scene_title_font_size": _clamp_int(ds.get("scene_title_font_size"), 40, 58, min(default_scene_title, 52)),
@@ -428,9 +671,17 @@ def resolve_effective_design(
         "transition_style": transition_style,
         "narration_speed": _clamp_float(ds.get("narration_speed"), 0.8, 1.25, 1.0),
         "background_music_url": str(ds.get("background_music_url") or "").strip(),
-        "background_music_volume": _clamp_float(ds.get("background_music_volume"), 0.0, 0.30, 0.09),
+        "background_music_volume": raw_bgm_vol,
         "background_image_url": str(ds.get("background_image_url") or "").strip(),
-        "include_closing_card": bool(ds.get("include_closing_card", True)) and intro_outro_style != "none",
-        "closing_cta_text": str(ds.get("closing_cta_text") or CLOSING_CTA_BY_LANG.get(lang, CLOSING_CTA_BY_LANG["en"])).strip()[:80],
+        "broadcast_sequence_enabled": broadcast_sequence_enabled,
+        "intro_sound_enabled": intro_sound_enabled,
+        "background_audio_enabled": background_audio_enabled,
+        "outro_enabled": outro_enabled,
+        "ticker_enabled": ticker_enabled,
+        "intro_duration_seconds": intro_dur,
+        "outro_duration_seconds": outro_dur,
+        "is_breaking_story": is_breaking_story,
+        "include_closing_card": outro_enabled,
+        "closing_cta_text": str(ds.get("closing_cta_text") or default_cta).strip()[:80],
         "scene_image_overrides": ds.get("scene_image_overrides") if isinstance(ds.get("scene_image_overrides"), dict) else {},
     }

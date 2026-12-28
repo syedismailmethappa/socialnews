@@ -869,7 +869,14 @@ def _create_single_article_tamil_reel_project(
 
     _ensure_workspace_default_voices(workspace)
     voice_cfg = _pick_tamil_voice(workspace)
-    template_id = pick_default_template_id("ta", video_type="single", category=article.category or "")
+    art_cat_norm = (article.category or "").strip().lower().replace("-", "_").replace(" ", "_")
+    is_breaking_story = art_cat_norm in {"breaking", "breaking_news", "urgent_alert"}
+    template_id = pick_default_template_id(
+        "ta",
+        video_type="single",
+        category=article.category or "",
+        is_breaking=is_breaking_story,
+    )
 
     _discover_wikimedia_if_needed(workspace, article)
     summary = _ensure_tamil_summary(article)
@@ -920,6 +927,7 @@ def _create_single_article_tamil_reel_project(
         "slot_batch": slot.batch,
         "cycle_index": slot.cycle_index,
         "brand_label": "ISMA TAMIL NEWS",
+        "is_breaking_story": is_breaking_story,
     }
     if text_only_approved:
         design_settings["background_image_url"] = ""

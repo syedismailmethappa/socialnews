@@ -167,6 +167,127 @@ const FALLBACK_TEMPLATES: VideoBroadcastTemplate[] = [
     subtitle_font_size: 46,
     badge_font_size: 26,
   },
+  // --- IsmaNEWS Broadcast v2 (6 category-matched TV-style designs) ---
+  {
+    id: 'ismanews_breaking',
+    name: 'IsmaNEWS Breaking News',
+    description: 'TV-style alert design strictly for genuinely breaking stories.',
+    primary_color: '#081225',
+    secondary_color: '#1A0912',
+    accent_color: '#F01832',
+    text_color: '#F8FAFC',
+    muted_color: '#CBD5E1',
+    badge_text_color: '#FFFFFF',
+    subtitle_bg_color: '#081225',
+    gradient_style: 'diagonal',
+    default_badge: 'BREAKING NEWS',
+    headline_font_size: 64,
+    scene_title_font_size: 50,
+    supporting_font_size: 34,
+    subtitle_font_size: 44,
+    badge_font_size: 26,
+    is_broadcast_v2: true,
+  },
+  {
+    id: 'ismanews_tamil_nadu',
+    name: 'IsmaNEWS Tamil Nadu',
+    description: 'Midnight navy & news blue style for Tamil Nadu coverage.',
+    primary_color: '#081225',
+    secondary_color: '#0B1D3E',
+    accent_color: '#1259E8',
+    text_color: '#F8FAFC',
+    muted_color: '#CBD5E1',
+    badge_text_color: '#FFFFFF',
+    subtitle_bg_color: '#081225',
+    gradient_style: 'editorial',
+    default_badge: 'தமிழ்நாடு',
+    headline_font_size: 62,
+    scene_title_font_size: 48,
+    supporting_font_size: 34,
+    subtitle_font_size: 44,
+    badge_font_size: 26,
+    is_broadcast_v2: true,
+  },
+  {
+    id: 'ismanews_india',
+    name: 'IsmaNEWS India',
+    description: 'Balanced national newsroom styling for India stories.',
+    primary_color: '#081225',
+    secondary_color: '#0D1E3F',
+    accent_color: '#1259E8',
+    text_color: '#F8FAFC',
+    muted_color: '#CBD5E1',
+    badge_text_color: '#FFFFFF',
+    subtitle_bg_color: '#081225',
+    gradient_style: 'vertical',
+    default_badge: 'இந்தியச் செய்திகள்',
+    headline_font_size: 62,
+    scene_title_font_size: 48,
+    supporting_font_size: 34,
+    subtitle_font_size: 44,
+    badge_font_size: 26,
+    is_broadcast_v2: true,
+  },
+  {
+    id: 'ismanews_world',
+    name: 'IsmaNEWS World',
+    description: 'Global news desk layout with animated globe opening.',
+    primary_color: '#081225',
+    secondary_color: '#092149',
+    accent_color: '#1259E8',
+    text_color: '#F8FAFC',
+    muted_color: '#BFDBFE',
+    badge_text_color: '#FFFFFF',
+    subtitle_bg_color: '#081225',
+    gradient_style: 'vignette',
+    default_badge: 'உலக செய்திகள்',
+    headline_font_size: 62,
+    scene_title_font_size: 48,
+    supporting_font_size: 34,
+    subtitle_font_size: 44,
+    badge_font_size: 26,
+    is_broadcast_v2: true,
+  },
+  {
+    id: 'ismanews_tech_business',
+    name: 'IsmaNEWS Tech & Business',
+    description: 'Precision navy & blue grid frame for tech and markets.',
+    primary_color: '#081225',
+    secondary_color: '#081C3A',
+    accent_color: '#1259E8',
+    text_color: '#F8FAFC',
+    muted_color: '#CBD5E1',
+    badge_text_color: '#FFFFFF',
+    subtitle_bg_color: '#081225',
+    gradient_style: 'tech_grid',
+    default_badge: 'தொழில்நுட்பம் & வணிகம்',
+    headline_font_size: 62,
+    scene_title_font_size: 48,
+    supporting_font_size: 34,
+    subtitle_font_size: 44,
+    badge_font_size: 26,
+    is_broadcast_v2: true,
+  },
+  {
+    id: 'ismanews_sports',
+    name: 'IsmaNEWS Sports',
+    description: 'High-energy sports broadcast frame in navy & red.',
+    primary_color: '#081225',
+    secondary_color: '#111C38',
+    accent_color: '#F01832',
+    text_color: '#F8FAFC',
+    muted_color: '#E2E8F0',
+    badge_text_color: '#FFFFFF',
+    subtitle_bg_color: '#081225',
+    gradient_style: 'diagonal',
+    default_badge: 'விளையாட்டு',
+    headline_font_size: 64,
+    scene_title_font_size: 50,
+    supporting_font_size: 34,
+    subtitle_font_size: 44,
+    badge_font_size: 26,
+    is_broadcast_v2: true,
+  },
 ];
 
 const DEFAULT_BRAND_NAME = 'ISMA TAMIL NEWS';
@@ -305,7 +426,7 @@ export function VideoStudioPage() {
   const [design, setDesign] = useState<VideoDesignSettings>({});
   const [dryRun, setDryRun] = useState(true);
   const [activeSceneIndex, setActiveSceneIndex] = useState(0);
-  const [previewMode, setPreviewMode] = useState<'scene' | 'closing' | 'video'>('scene');
+  const [previewMode, setPreviewMode] = useState<'opening' | 'headline' | 'scene' | 'closing' | 'video'>('scene');
   const [activeTab, setActiveTab] = useState<'design' | 'script' | 'audio'>('design');
   const [isPlayingPreview, setIsPlayingPreview] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -446,18 +567,56 @@ export function VideoStudioPage() {
     }
   }, [language, voices, selectedVoiceId, project?.voiceId, activeWorkspace?.defaultAutomationVoiceId]);
 
-  // Cycle scene preview when "Preview overlay" is playing
+  // Cycle full 4-scene broadcast sequence (Opening -> Headline -> News scenes -> Outro) when previewing
   useEffect(() => {
-    if (!isPlayingPreview || scenes.length === 0) return;
-    const t = window.setInterval(() => {
-      setActiveSceneIndex((prev) => {
-        if (prev + 1 < scenes.length) return prev + 1;
-        setPreviewMode('closing');
-        return 0;
-      });
-    }, 3200);
-    return () => window.clearInterval(t);
-  }, [isPlayingPreview, scenes.length]);
+    if (!isPlayingPreview) return;
+    const seqEnabled = design.broadcast_sequence_enabled ?? templateId.startsWith('ismanews_');
+    const outroEnabled = design.outro_enabled ?? design.include_closing_card ?? true;
+    const introMs = Math.round((design.intro_duration_seconds ?? 2.0) * 1000);
+    const headlineMs = 2600;
+    const outroMs = Math.round((design.outro_duration_seconds ?? 2.0) * 1000);
+
+    let stepDelay = 3200;
+    if (previewMode === 'opening') stepDelay = Math.max(1200, introMs);
+    else if (previewMode === 'headline') stepDelay = headlineMs;
+    else if (previewMode === 'closing') stepDelay = Math.max(1400, outroMs);
+
+    const timer = window.setTimeout(() => {
+      if (previewMode === 'opening') {
+        setPreviewMode('headline');
+      } else if (previewMode === 'headline') {
+        setActiveSceneIndex(0);
+        setPreviewMode(scenes.length > 0 ? 'scene' : outroEnabled ? 'closing' : 'opening');
+      } else if (previewMode === 'scene') {
+        if (activeSceneIndex + 1 < scenes.length) {
+          setActiveSceneIndex(activeSceneIndex + 1);
+        } else if (outroEnabled) {
+          setPreviewMode('closing');
+        } else if (seqEnabled) {
+          setActiveSceneIndex(0);
+          setPreviewMode('opening');
+        } else {
+          setActiveSceneIndex(0);
+        }
+      } else {
+        setIsPlayingPreview(false);
+        setActiveSceneIndex(0);
+        setPreviewMode(seqEnabled ? 'opening' : 'scene');
+      }
+    }, stepDelay);
+    return () => window.clearTimeout(timer);
+  }, [
+    isPlayingPreview,
+    previewMode,
+    activeSceneIndex,
+    scenes.length,
+    templateId,
+    design.broadcast_sequence_enabled,
+    design.outro_enabled,
+    design.include_closing_card,
+    design.intro_duration_seconds,
+    design.outro_duration_seconds,
+  ]);
 
   const refreshMediaAndDrafts = useCallback(async () => {
     if (isDemoMode || !backendConnected) return;
@@ -1348,26 +1507,38 @@ export function VideoStudioPage() {
           <div className="grid lg:grid-cols-12 gap-6 items-start">
             {/* Live 9:16 Broadcast Preview */}
             <div className="lg:col-span-4 rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-4 flex flex-col items-center space-y-3">
-              {/* Preview mode switcher */}
-              <div className="w-full flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#081225] border border-slate-200 dark:border-[#1E325C] text-[11px]">
+              {/* Preview mode switcher (4-scene broadcast sequence + rendered MP4) */}
+              <div className="w-full flex flex-wrap items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#081225] border border-slate-200 dark:border-[#1E325C] text-[10px]">
+                <button
+                  onClick={() => setPreviewMode('opening')}
+                  className={`flex-1 min-w-[46px] py-1 rounded ${previewMode === 'opening' ? 'bg-white dark:bg-[#132548] font-semibold shadow-sm' : 'text-slate-500'}`}
+                >
+                  Open
+                </button>
+                <button
+                  onClick={() => setPreviewMode('headline')}
+                  className={`flex-1 min-w-[54px] py-1 rounded ${previewMode === 'headline' ? 'bg-white dark:bg-[#132548] font-semibold shadow-sm' : 'text-slate-500'}`}
+                >
+                  Headline
+                </button>
                 <button
                   onClick={() => setPreviewMode('scene')}
-                  className={`flex-1 py-1 rounded ${previewMode === 'scene' ? 'bg-white dark:bg-[#132548] font-semibold shadow-sm' : 'text-slate-500'}`}
+                  className={`flex-1 min-w-[50px] py-1 rounded ${previewMode === 'scene' ? 'bg-white dark:bg-[#132548] font-semibold shadow-sm' : 'text-slate-500'}`}
                 >
-                  Scene {activeSceneIndex + 1}
+                  News {activeSceneIndex + 1}
                 </button>
                 <button
                   onClick={() => setPreviewMode('closing')}
-                  className={`flex-1 py-1 rounded ${previewMode === 'closing' ? 'bg-white dark:bg-[#132548] font-semibold shadow-sm' : 'text-slate-500'}`}
+                  className={`flex-1 min-w-[46px] py-1 rounded ${previewMode === 'closing' ? 'bg-white dark:bg-[#132548] font-semibold shadow-sm' : 'text-slate-500'}`}
                 >
-                  Closing CTA
+                  Outro
                 </button>
                 {project.outputMediaUrl && (
                   <button
                     onClick={() => setPreviewMode('video')}
-                    className={`flex-1 py-1 rounded ${previewMode === 'video' ? 'bg-emerald-600 text-white font-semibold' : 'text-slate-500'}`}
+                    className={`flex-1 min-w-[44px] py-1 rounded ${previewMode === 'video' ? 'bg-emerald-600 text-white font-semibold' : 'text-slate-500'}`}
                   >
-                    Rendered MP4
+                    MP4
                   </button>
                 )}
               </div>
@@ -1380,6 +1551,102 @@ export function VideoStudioPage() {
               >
                 {previewMode === 'video' && project.outputMediaUrl ? (
                   <video src={project.outputMediaUrl} controls className="w-full h-full object-cover" />
+                ) : previewMode === 'opening' ? (
+                  <div
+                    className="relative w-full h-full flex flex-col items-center justify-center overflow-hidden text-center px-5"
+                    style={{
+                      background:
+                        'radial-gradient(circle at 50% 42%, rgba(18,89,232,0.34) 0%, rgba(240,24,50,0.12) 45%, #081225 78%)',
+                    }}
+                  >
+                    <div className="absolute top-0 left-0 right-0 h-1.5 bg-[#F01832]" />
+                    <div className="absolute bottom-0 left-0 right-0 h-1.5 bg-[#1259E8]" />
+                    {/* Subtle animated light streaks */}
+                    <div
+                      className="absolute -left-12 top-[30%] w-[150%] h-1.5 -rotate-12 opacity-60 animate-pulse"
+                      style={{ background: 'linear-gradient(90deg, transparent, #1259E8, transparent)' }}
+                    />
+                    <div
+                      className="absolute -left-12 top-[62%] w-[150%] h-1 -rotate-12 opacity-70 animate-pulse"
+                      style={{ background: 'linear-gradient(90deg, transparent, #F01832, transparent)' }}
+                    />
+                    {/* Rotating digital globe wireframe */}
+                    <div className="relative w-40 h-40 mb-4 flex items-center justify-center">
+                      <div className="absolute inset-0 rounded-full border-2 border-[#1259E8]/70 animate-[spin_10s_linear_infinite]">
+                        <div className="absolute inset-x-4 inset-y-0 rounded-full border border-[#1259E8]/45" />
+                        <div className="absolute inset-y-5 inset-x-0 rounded-full border border-sky-300/35" />
+                        <div className="absolute -top-1 left-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full bg-[#F01832]" />
+                      </div>
+                      <div className="absolute -inset-2 rounded-full border border-[#F01832]/40 animate-[spin_16s_linear_infinite_reverse]" />
+                      <img
+                        src="/assets/aistudio/IsmaNEWS_global_broadcast_logo_c12937e7.png"
+                        alt="IsmaNEWS"
+                        className="relative w-20 h-20 rounded-2xl object-contain bg-[#081225]/85 p-1.5 border border-white/20 shadow-xl"
+                      />
+                    </div>
+                    <p className="font-display font-black text-2xl tracking-tight text-[#F8FAFC]">
+                      {effBrandName}
+                    </p>
+                    <div className="flex w-20 h-1 rounded overflow-hidden my-2.5">
+                      <span className="flex-1 bg-[#1259E8]" />
+                      <span className="flex-1 bg-[#F01832]" />
+                    </div>
+                    <p className="text-[11px] font-semibold text-slate-200">
+                      {language === 'ta' ? 'தமிழ் செய்திகள்' : 'TAMIL DIGITAL NEWSROOM'}
+                    </p>
+                    <span className="absolute bottom-3 text-[9px] font-mono text-slate-400">
+                      Scene 1 · Opening (0–{(design.intro_duration_seconds ?? 2).toFixed(1)}s)
+                    </span>
+                  </div>
+                ) : previewMode === 'headline' ? (
+                  <div
+                    className="relative w-full h-full flex flex-col justify-between p-5 overflow-hidden"
+                    style={{
+                      background: `radial-gradient(circle at 80% 20%, ${effAccent}26 0%, transparent 50%), linear-gradient(180deg, #081225 0%, ${effSecondary} 100%)`,
+                    }}
+                  >
+                    <div
+                      className="absolute top-0 left-0 right-0 h-1.5"
+                      style={{ backgroundColor: design.is_breaking_story ? '#F01832' : effAccent }}
+                    />
+                    <div className="flex items-center justify-between pt-2">
+                      <div className="flex items-center gap-2">
+                        <img
+                          src="/assets/aistudio/IsmaNEWS_global_broadcast_logo_c12937e7.png"
+                          alt="IsmaNEWS"
+                          className="w-7 h-7 rounded-lg object-contain bg-white/10 p-0.5"
+                        />
+                        <span className="font-display font-bold text-xs text-white">IsmaNEWS</span>
+                      </div>
+                      <span className="text-[9px] font-mono text-slate-300">2–5s</span>
+                    </div>
+                    <div className="space-y-3 my-auto">
+                      <div
+                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-[10px] font-extrabold text-white tracking-wider shadow"
+                        style={{ backgroundColor: design.is_breaking_story ? '#F01832' : '#1259E8' }}
+                      >
+                        <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
+                        <span>
+                          {design.is_breaking_story
+                            ? language === 'ta'
+                              ? 'முக்கிய செய்தி'
+                              : 'BREAKING NEWS'
+                            : effBadgeLabel}
+                        </span>
+                      </div>
+                      <div
+                        className="rounded-xl p-4 border-l-4 bg-[#081225]/90 border border-white/10 shadow-xl"
+                        style={{ borderLeftColor: design.is_breaking_story ? '#F01832' : '#1259E8' }}
+                      >
+                        <p className="text-[15px] font-bold leading-snug text-[#F8FAFC]">
+                          {activeScene?.headline || project.title}
+                        </p>
+                      </div>
+                    </div>
+                    <span className="text-[9px] font-mono text-slate-400 text-center">
+                      Scene 2 · Headline + Narration Start
+                    </span>
+                  </div>
                 ) : previewMode === 'closing' ? (
                   <div
                     className="relative w-full h-full flex flex-col items-center justify-center px-5 text-center overflow-hidden"
@@ -1409,27 +1676,25 @@ export function VideoStudioPage() {
                           className="relative w-14 h-14 rounded-xl object-contain bg-white/95 p-1.5 shadow-lg"
                         />
                       ) : (
-                        <div
-                          className="relative w-14 h-14 rounded-xl flex items-center justify-center font-display font-black text-xl text-white shadow-lg border"
-                          style={{ backgroundColor: effAccent, borderColor: 'rgba(255,255,255,0.45)' }}
-                        >
-                          {brandMonogram}
-                          <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-white" />
-                        </div>
+                        <img
+                          src="/assets/aistudio/IsmaNEWS_global_broadcast_logo_c12937e7.png"
+                          alt={effBrandName}
+                          className="relative w-14 h-14 rounded-xl object-contain bg-[#081225]/90 p-1 shadow-lg border border-white/20"
+                        />
                       )}
                     </div>
                     <p className="font-display font-extrabold text-xl tracking-wide" style={{ color: effText }}>
                       {effBrandName}
                     </p>
-                    {effHandle && (
-                      <p className="text-[11px] font-semibold mt-1" style={{ color: effAccent }}>
-                        {effHandle}
-                      </p>
-                    )}
-                    <div className="w-12 h-0.5 rounded my-3.5" style={{ backgroundColor: effAccent }} />
+                    <div className="w-12 h-0.5 rounded my-3" style={{ backgroundColor: effAccent }} />
                     <p className="text-xs font-semibold leading-snug max-w-[215px]" style={{ color: effText }}>
-                      {effCtaText}
+                      {templateId.startsWith('ismanews_') && !design.closing_cta_text
+                        ? 'மேலும் செய்திகளுக்கு'
+                        : effCtaText}
                     </p>
+                    <div className="mt-3 px-4 py-1.5 rounded-full bg-[#1259E8] text-white text-[11px] font-bold shadow">
+                      Follow {effHandle || '@news.isma'}
+                    </div>
                     <p
                       className="absolute left-[5.9%] right-[5.9%] text-[9px] truncate"
                       style={{ top: '82.9%', color: effMuted }}
@@ -1696,10 +1961,30 @@ export function VideoStudioPage() {
                       </span>
                     </div>
 
-                    {/* Animated Progress Bar Track (y=1712..1722 -> 89.2%) */}
+                    {/* Optional lower-third news ticker strip (v2) */}
+                    {(design.ticker_enabled ?? templateId.startsWith('ismanews_')) && (
+                      <div
+                        className="absolute left-[5.9%] right-[5.9%] flex items-center rounded overflow-hidden border border-[#1259E8]/60 bg-[#081225]/95 text-[8px] text-white"
+                        style={{ top: '88.1%', height: '2.3%' }}
+                      >
+                        <span
+                          className="px-1.5 h-full flex items-center font-extrabold shrink-0"
+                          style={{ backgroundColor: design.is_breaking_story ? '#F01832' : '#1259E8' }}
+                        >
+                          {design.is_breaking_story ? 'BREAKING' : 'NEWS'}
+                        </span>
+                        <span className="px-1.5 truncate">{activeScene?.headline || project.title}</span>
+                      </div>
+                    )}
+
+                    {/* Animated Progress Bar Track */}
                     <div
                       className="absolute left-[5.9%] right-[5.9%] rounded-full overflow-hidden"
-                      style={{ top: '89.2%', height: '0.52%', backgroundColor: 'rgba(255,255,255,0.24)' }}
+                      style={{
+                        top: (design.ticker_enabled ?? templateId.startsWith('ismanews_')) ? '90.8%' : '89.2%',
+                        height: '0.52%',
+                        backgroundColor: 'rgba(255,255,255,0.24)',
+                      }}
                     >
                       <div
                         className="h-full transition-all duration-500"
@@ -1713,18 +1998,40 @@ export function VideoStudioPage() {
               <div className="w-full flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
                 <button
                   onClick={() => {
-                    setPreviewMode('scene');
-                    setIsPlayingPreview((p) => !p);
+                    if (isPlayingPreview) {
+                      setIsPlayingPreview(false);
+                    } else {
+                      const seqEnabled = design.broadcast_sequence_enabled ?? templateId.startsWith('ismanews_');
+                      setActiveSceneIndex(0);
+                      setPreviewMode(seqEnabled ? 'opening' : 'scene');
+                      setIsPlayingPreview(true);
+                    }
                   }}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#1E325C] hover:bg-slate-100 dark:hover:bg-[#132548]"
                 >
                   {isPlayingPreview ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                  <span>{isPlayingPreview ? 'Stop cycle' : 'Preview scenes'}</span>
+                  <span>
+                    {isPlayingPreview
+                      ? 'Stop sequence'
+                      : (design.broadcast_sequence_enabled ?? templateId.startsWith('ismanews_'))
+                        ? 'Preview 4-scene'
+                        : 'Preview scenes'}
+                  </span>
                 </button>
                 <span className="font-mono tabular-nums">
                   {project.actualDurationSeconds
                     ? `Actual: ${project.actualDurationSeconds.toFixed(1)}s`
-                    : `Est: ${(totalSeconds + (design.include_closing_card !== false ? 2.8 : 0)).toFixed(1)}s`}
+                    : `Est: ${(
+                        totalSeconds +
+                        ((design.broadcast_sequence_enabled ?? templateId.startsWith('ismanews_'))
+                          ? design.intro_duration_seconds ?? 2.0
+                          : 0) +
+                        ((design.outro_enabled ?? design.include_closing_card ?? true)
+                          ? (design.broadcast_sequence_enabled ?? templateId.startsWith('ismanews_'))
+                            ? design.outro_duration_seconds ?? 2.0
+                            : 2.8
+                          : 0)
+                      ).toFixed(1)}s`}
                 </span>
               </div>
 
@@ -1941,11 +2248,42 @@ export function VideoStudioPage() {
                       <label className="inline-flex items-center gap-2 text-xs pb-2">
                         <input
                           type="checkbox"
-                          checked={design.include_closing_card ?? true}
-                          onChange={(e) => updateDesign({ include_closing_card: e.target.checked })}
+                          checked={design.outro_enabled ?? design.include_closing_card ?? true}
+                          onChange={(e) =>
+                            updateDesign({ outro_enabled: e.target.checked, include_closing_card: e.target.checked })
+                          }
                           className="rounded border-slate-300"
                         />
-                        <span>Include branded closing card (2.8s)</span>
+                        <span>Enable outro card (2s)</span>
+                      </label>
+                    </div>
+                    <div className="sm:col-span-2 flex flex-wrap gap-x-5 gap-y-2 pt-1">
+                      <label className="inline-flex items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={design.broadcast_sequence_enabled ?? templateId.startsWith('ismanews_')}
+                          onChange={(e) => updateDesign({ broadcast_sequence_enabled: e.target.checked })}
+                          className="rounded border-slate-300"
+                        />
+                        <span>4-scene TV sequence (Open → Headline → News → Outro)</span>
+                      </label>
+                      <label className="inline-flex items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={design.ticker_enabled ?? templateId.startsWith('ismanews_')}
+                          onChange={(e) => updateDesign({ ticker_enabled: e.target.checked })}
+                          className="rounded border-slate-300"
+                        />
+                        <span>Lower-third news ticker</span>
+                      </label>
+                      <label className="inline-flex items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={design.is_breaking_story ?? false}
+                          onChange={(e) => updateDesign({ is_breaking_story: e.target.checked })}
+                          className="rounded border-slate-300"
+                        />
+                        <span>Mark as genuinely Breaking News</span>
                       </label>
                     </div>
                     <div className="sm:col-span-2">
@@ -1953,7 +2291,7 @@ export function VideoStudioPage() {
                       <input
                         value={design.closing_cta_text ?? DEFAULT_CLOSING_CTA[language]}
                         onChange={(e) => updateDesign({ closing_cta_text: e.target.value })}
-                        placeholder="Follow for daily news updates"
+                        placeholder="மேலும் செய்திகளுக்கு"
                         className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-white dark:bg-[#081225] px-3 py-2 text-xs"
                       />
                     </div>
@@ -2434,23 +2772,55 @@ export function VideoStudioPage() {
                         className="w-full"
                       />
                     </div>
+                    <div className="sm:col-span-2 flex flex-wrap gap-x-5 gap-y-2 pb-1">
+                      <label className="inline-flex items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={design.intro_sound_enabled ?? true}
+                          onChange={(e) => updateDesign({ intro_sound_enabled: e.target.checked })}
+                          className="rounded border-slate-300"
+                        />
+                        <span>Intro &amp; headline sound sting</span>
+                      </label>
+                      <label className="inline-flex items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={design.background_audio_enabled ?? true}
+                          onChange={(e) => updateDesign({ background_audio_enabled: e.target.checked })}
+                          className="rounded border-slate-300"
+                        />
+                        <span>Background audio (auto-ducked during speech)</span>
+                      </label>
+                      <label className="inline-flex items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={design.outro_enabled ?? design.include_closing_card ?? true}
+                          onChange={(e) =>
+                            updateDesign({ outro_enabled: e.target.checked, include_closing_card: e.target.checked })
+                          }
+                          className="rounded border-slate-300"
+                        />
+                        <span>Outro closing sting</span>
+                      </label>
+                    </div>
                     <div>
                       <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                        Background music volume ({Math.round((design.background_music_volume ?? 0.09) * 100)}%)
+                        Background audio volume ({Math.round((design.background_music_volume ?? 0.07) * 100)}% — 5–9% recommended)
                       </label>
                       <input
                         type="range"
                         min={0}
                         max={0.3}
                         step={0.01}
-                        value={design.background_music_volume ?? 0.09}
+                        disabled={design.background_audio_enabled === false}
+                        value={design.background_music_volume ?? 0.07}
                         onChange={(e) => updateDesign({ background_music_volume: Number(e.target.value) })}
-                        className="w-full"
+                        className="w-full disabled:opacity-40"
                       />
                     </div>
                     <div className="sm:col-span-2">
                       <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                        Optional licensed background music HTTPS URL (MP3 / WAV / AAC)
+                        Optional custom licensed background audio HTTPS URL (defaults to original IsmaNEWS bed)
                       </label>
                       <input
                         value={design.background_music_url || ''}
@@ -2459,7 +2829,7 @@ export function VideoStudioPage() {
                         className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-white dark:bg-[#081225] px-3 py-2 text-xs font-mono"
                       />
                       <p className="text-[11px] text-slate-500 mt-1">
-                        Narration is loudness-normalized (-16 LUFS) with fade-in/out and peak limiter; BGM stays softly mixed underneath.
+                        Narration is loudness-normalized (-16 LUFS) with original broadcast stings, sidechain speech ducking, fade-out, and peak limiter.
                       </p>
                     </div>
                   </div>

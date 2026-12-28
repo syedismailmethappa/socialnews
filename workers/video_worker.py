@@ -36,7 +36,9 @@ import requests
 if __package__:
     from .renderer_utils import (
         render_closing_card_layers,
+        render_headline_scene_layers,
         render_media_stage_layer,
+        render_opening_scene_layers,
         render_scene_background,
         render_scene_badge_layer,
         render_scene_overlay_layer,
@@ -57,23 +59,33 @@ if __package__:
         build_ass_subtitles,
         build_srt_subtitles,
         get_tts_provider,
+        validate_ass_subtitles,
     )
     from .video_templates import (
+        BROADCAST_AUDIO_DEFAULT_VOL,
         CONTENT_WIDTH,
+        HEADLINE_SCENE_DURATION,
+        INTRO_SCENE_DURATION,
+        OUTRO_SCENE_DURATION,
         SAFE_MARGIN_LEFT,
         TARGET_FPS,
         TARGET_HEIGHT,
         TARGET_WIDTH,
         ZONE_MEDIA_STAGE,
         ZONE_PROGRESS_BAR,
+        ZONE_PROGRESS_BAR_V2,
         hex_to_rgb,
+        is_genuinely_breaking,
+        localize_category_badge,
         resolve_effective_design,
     )
     from .worker_client import WorkerClient
 else:
     from renderer_utils import (
         render_closing_card_layers,
+        render_headline_scene_layers,
         render_media_stage_layer,
+        render_opening_scene_layers,
         render_scene_background,
         render_scene_badge_layer,
         render_scene_overlay_layer,
@@ -94,16 +106,24 @@ else:
         build_ass_subtitles,
         build_srt_subtitles,
         get_tts_provider,
+        validate_ass_subtitles,
     )
     from video_templates import (
+        BROADCAST_AUDIO_DEFAULT_VOL,
         CONTENT_WIDTH,
+        HEADLINE_SCENE_DURATION,
+        INTRO_SCENE_DURATION,
+        OUTRO_SCENE_DURATION,
         SAFE_MARGIN_LEFT,
         TARGET_FPS,
         TARGET_HEIGHT,
         TARGET_WIDTH,
         ZONE_MEDIA_STAGE,
         ZONE_PROGRESS_BAR,
+        ZONE_PROGRESS_BAR_V2,
         hex_to_rgb,
+        is_genuinely_breaking,
+        localize_category_badge,
         resolve_effective_design,
     )
     from worker_client import WorkerClient
@@ -111,6 +131,24 @@ else:
 IMAGE_FORMATS = {"png", "jpg", "webp"}
 AUDIO_FORMATS = {"mp3", "wav", "aac"}
 CLOSING_CARD_SECONDS = 2.8
+BROADCAST_AUDIO_DIR = Path(__file__).resolve().parent / "assets" / "audio"
+
+
+def resolve_broadcast_audio_assets(audio_dir: Path | None = None) -> dict[str, Path | None]:
+    """Locate bundled original royalty-free IsmaNEWS broadcast WAV assets."""
+    base = audio_dir or BROADCAST_AUDIO_DIR
+    names = {
+        "opening_sting": "opening_sting.wav",
+        "headline_impact": "headline_impact.wav",
+        "transition_whoosh": "transition_whoosh.wav",
+        "news_bed_loop": "news_bed_loop.wav",
+        "closing_sting": "closing_sting.wav",
+    }
+    out: dict[str, Path | None] = {}
+    for key, filename in names.items():
+        candidate = base / filename
+        out[key] = candidate if (candidate.exists() and candidate.stat().st_size > 1000) else None
+    return out
 
 _URL_QUERY_RE = re.compile(r"(https?://[^\s'\"?]+)\?[^\s'\"]+")
 _LEADING_LABELS_RE = re.compile(r"^(?:\[[^\[\]]+\])+")
@@ -301,6 +339,8 @@ def validate_video_with_ffprobe(mp4_path: Path) -> dict[str, Any]:
         raise VideoWorkerError(
             f"Invalid dimensions {info['width']}x{info['height']} (expected {TARGET_WIDTH}x{TARGET_HEIGHT})."
         )
+    if info["fps"] and not (24.0 <= info["fps"] <= 60.0):
+        raise VideoWorkerError(f"Invalid frame rate {info['fps']} FPS (expected ~{TARGET_FPS} FPS).")
     if info["duration"] <= 0.5:
         raise VideoWorkerError(f"Invalid duration {info['duration']}s.")
     return info
@@ -894,6 +934,165 @@ def _join_scene_clips(
         return sum(durations)
 
 
+def _build_opening_clip_filter_graph(*, duration_sec: float) -> tuple[str, float, int]:
+    """
+    Build the FFmpeg `-filter_complex` graph for Scene 1 (News Opening, 0-2s):
+      - Subtle studio zoom on midnight navy backdrop
+      - Smooth rotating digital wireframe globe
+      - Sweeping blue & red diagonal light streaks
+      - Crisp IsmaNEWS logo reveal with ease-in
+    """
+    dur = max(1.0, min(3.5, float(duration_sec)))
+    frames = max(30, int(round(dur * TARGET_FPS)))
+    chains: list[str] = [
+        _build_filter_chain(
+            "[0:v]",
+            [
+                f"scale={TARGET_WIDTH * 2}:{TARGET_HEIGHT * 2}",
+                f"zoompan=z='min(zoom+0.0008,1.05)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                f"s={TARGET_WIDTH}x{TARGET_HEIGHT}:fps={TARGET_FPS}",
+                "format=rgba",
+            ],
+            "[bg]",
+        ),
+        _build_filter_chain(
+            "[1:v]",
+            [
+                "format=rgba",
+                "rotate='t*0.75':ow=760:oh=760:c=none",
+                "fade=t=in:st=0.0:d=0.30:alpha=1",
+            ],
+            "[globe]",
+        ),
+        _build_filter_chain(
+            ["[bg]", "[globe]"],
+            [f"overlay=x={(TARGET_WIDTH - 760) // 2}:y={int(TARGET_HEIGHT * 0.25)}:shortest=1"],
+            "[with_globe]",
+        ),
+        _build_filter_chain(
+            "[2:v]",
+            ["format=rgba", "fade=t=in:st=0.0:d=0.20:alpha=1", f"fade=t=out:st={max(0.4, dur - 0.35):.2f}:d=0.30:alpha=1"],
+            "[streaks]",
+        ),
+        _build_filter_chain(
+            ["[with_globe]", "[streaks]"],
+            [f"overlay=x='-{TARGET_WIDTH}+{TARGET_WIDTH}*(t/{dur:.3f})':y=0:eval=frame:shortest=1"],
+            "[with_streaks]",
+        ),
+        _build_filter_chain(
+            "[3:v]",
+            ["format=rgba", "fade=t=in:st=0.18:d=0.38:alpha=1"],
+            "[logo]",
+        ),
+        _build_filter_chain(
+            ["[with_streaks]", "[logo]"],
+            [
+                "overlay=x=0:y='if(lt(t,0.58),28*pow(1-t/0.58,3),0)':eval=frame:shortest=1",
+                f"fade=t=out:st={max(0.5, dur - 0.24):.2f}:d=0.24",
+                "format=yuv420p",
+            ],
+            "[vout]",
+        ),
+    ]
+    return _join_filter_graph(chains, label="scene_opening"), dur, frames
+
+
+def _render_opening_scene_clip(
+    bg_png: Path,
+    globe_png: Path,
+    streaks_png: Path,
+    logo_overlay_png: Path,
+    out_mp4: Path,
+    *,
+    duration_sec: float = INTRO_SCENE_DURATION,
+) -> float:
+    graph, dur, _frames = _build_opening_clip_filter_graph(duration_sec=duration_sec)
+    _run_ffmpeg(
+        [
+            "-i", str(bg_png),
+            "-loop", "1", "-t", f"{dur:.3f}", "-i", str(globe_png),
+            "-loop", "1", "-t", f"{dur:.3f}", "-i", str(streaks_png),
+            "-loop", "1", "-t", f"{dur:.3f}", "-i", str(logo_overlay_png),
+            "-filter_complex", graph,
+            "-map", "[vout]",
+            "-t", f"{dur:.3f}",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-r", str(TARGET_FPS), "-an",
+            str(out_mp4),
+        ],
+        "scene_opening",
+    )
+    return dur
+
+
+def _build_headline_clip_filter_graph(*, duration_sec: float) -> tuple[str, float, int]:
+    """Build FFmpeg `-filter_complex` graph for Scene 2 (Headline Reveal, 2-5s)."""
+    dur = max(1.8, min(5.5, float(duration_sec)))
+    frames = max(54, int(round(dur * TARGET_FPS)))
+    chains: list[str] = [
+        _build_filter_chain(
+            "[0:v]",
+            [
+                f"scale={TARGET_WIDTH * 2}:{TARGET_HEIGHT * 2}",
+                f"zoompan=z='min(zoom+0.0004,1.035)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                f"s={TARGET_WIDTH}x{TARGET_HEIGHT}:fps={TARGET_FPS}",
+                "format=rgba",
+            ],
+            "[bg]",
+        ),
+        _build_filter_chain(
+            "[1:v]",
+            ["format=rgba", "fade=t=in:st=0.05:d=0.30:alpha=1"],
+            "[ov]",
+        ),
+        _build_filter_chain(
+            ["[bg]", "[ov]"],
+            ["overlay=x=0:y='if(lt(t,0.48),34*pow(1-t/0.48,3),0)':eval=frame:shortest=1"],
+            "[with_ov]",
+        ),
+        _build_filter_chain(
+            "[2:v]",
+            ["format=rgba", "fade=t=in:st=0.0:d=0.22:alpha=1"],
+            "[bdg]",
+        ),
+        _build_filter_chain(
+            ["[with_ov]", "[bdg]"],
+            [
+                "overlay=x='if(lt(t,0.40),-480+480*(1-pow(1-t/0.40,3)),0)':y=0:eval=frame:shortest=1",
+                "format=yuv420p",
+            ],
+            "[vout]",
+        ),
+    ]
+    return _join_filter_graph(chains, label="scene_headline"), dur, frames
+
+
+def _render_headline_scene_clip(
+    bg_png: Path,
+    banner_png: Path,
+    overlay_png: Path,
+    out_mp4: Path,
+    *,
+    duration_sec: float = HEADLINE_SCENE_DURATION,
+) -> float:
+    graph, dur, _frames = _build_headline_clip_filter_graph(duration_sec=duration_sec)
+    _run_ffmpeg(
+        [
+            "-i", str(bg_png),
+            "-loop", "1", "-t", f"{dur:.3f}", "-i", str(overlay_png),
+            "-loop", "1", "-t", f"{dur:.3f}", "-i", str(banner_png),
+            "-filter_complex", graph,
+            "-map", "[vout]",
+            "-t", f"{dur:.3f}",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-r", str(TARGET_FPS), "-an",
+            str(out_mp4),
+        ],
+        "scene_headline",
+    )
+    return dur
+
+
 def _build_final_mux_filter_graph(
     *,
     ass_path: Path,
@@ -901,22 +1100,41 @@ def _build_final_mux_filter_graph(
     design: dict[str, Any],
     include_bgm: bool = False,
     fonts_dir: Path | None = None,
+    intro_offset_sec: float = 0.0,
+    outro_duration_sec: float = 0.0,
+    has_opening_sting: bool = False,
+    has_headline_impact: bool = False,
+    has_closing_sting: bool = False,
+    transition_offsets_sec: list[float] | None = None,
+    use_speech_ducking: bool = True,
 ) -> tuple[str, float]:
-    """Build and validate the final video+ASS+progress-bar+audio `-filter_complex` graph."""
+    """
+    Build and validate the final video + ASS + progress-bar + multi-layer broadcast audio graph.
+    Audio input indexing contract:
+      - [0:v] joined video
+      - [1:a] narration audio (delayed by intro_offset_sec when broadcast opening is enabled)
+      - Optional inputs appended strictly in order:
+          * bgm (looped) if include_bgm
+          * opening_sting if has_opening_sting
+          * headline_impact if has_headline_impact
+          * closing_sting if has_closing_sting
+          * transition_whoosh (1 input split via asplit) if transition_offsets_sec
+    """
     accent_rgb = hex_to_rgb(design["accent_color"], (59, 130, 246))
     accent_hex = f"0x{accent_rgb[0]:02X}{accent_rgb[1]:02X}{accent_rgb[2]:02X}"
-    py0, py1 = ZONE_PROGRESS_BAR
+    use_v2_bar = bool(design.get("ticker_enabled", design.get("is_broadcast_v2", False)))
+    py0, py1 = ZONE_PROGRESS_BAR_V2 if use_v2_bar else ZONE_PROGRESS_BAR
     bar_h = max(6, py1 - py0)
     bar_w = CONTENT_WIDTH
     dur_safe = max(1.0, total_video_duration)
-    fade_out_start = max(0.5, dur_safe - 0.85)
+    fade_out_start = max(0.5, dur_safe - 0.75)
+    intro_ms = max(0, int(round(max(0.0, float(intro_offset_sec or 0.0)) * 1000)))
+    outro_dur = max(0.0, float(outro_duration_sec or 0.0))
 
     bundled_fonts_dir = fonts_dir or (Path(__file__).resolve().parents[1] / "backend" / "assets" / "fonts")
     fontsdir_opt = f":fontsdir='{_escape_ffmpeg_sub_path(bundled_fonts_dir)}'" if bundled_fonts_dir.exists() else ""
     ass_filter = f"ass='{_escape_ffmpeg_sub_path(ass_path)}'{fontsdir_opt}"
 
-    # Animated left->right progress bar clipped cleanly inside a 952x10 transparent sub-canvas
-    # (works identically on FFmpeg 4.x through 9.1 on both Windows and Linux)
     chains: list[str] = [
         _build_filter_chain("[0:v]", [ass_filter], "[vsub]"),
         _build_filter_chain(
@@ -941,56 +1159,185 @@ def _build_final_mux_filter_graph(
         ),
     ]
 
-    bgm_vol = max(0.0, min(0.30, float(design.get("background_music_volume", 0.09))))
-    if include_bgm and bgm_vol > 0.005:
+    # Allocate optional audio input indices deterministically
+    next_idx = 2
+    bgm_idx: int | None = None
+    if include_bgm:
+        bgm_idx = next_idx
+        next_idx += 1
+    opening_idx: int | None = None
+    if has_opening_sting:
+        opening_idx = next_idx
+        next_idx += 1
+    impact_idx: int | None = None
+    if has_headline_impact:
+        impact_idx = next_idx
+        next_idx += 1
+    closing_idx: int | None = None
+    if has_closing_sting:
+        closing_idx = next_idx
+        next_idx += 1
+    whoosh_idx: int | None = None
+    whoosh_times = [round(max(0.2, min(dur_safe - 0.5, float(t))), 3) for t in (transition_offsets_sec or [])][:5]
+    if whoosh_times:
+        whoosh_idx = next_idx
+        next_idx += 1
+
+    bgm_vol = max(0.0, min(0.30, float(design.get("background_music_volume", BROADCAST_AUDIO_DEFAULT_VOL))))
+    active_bgm = (bgm_idx is not None) and (bgm_vol > 0.005)
+    has_any_sfx = any(x is not None for x in (opening_idx, impact_idx, closing_idx, whoosh_idx))
+
+    narr_filters = [
+        "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo",
+        "loudnorm=I=-16:TP=-1.5:LRA=11",
+        "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo",
+    ]
+    if intro_ms > 0:
+        narr_filters.append(f"adelay={intro_ms}|{intro_ms}")
+    narr_filters.extend(
+        [
+            f"apad=whole_dur={dur_safe:.3f}",
+            f"atrim=0:{dur_safe:.3f}",
+            "asetpts=PTS-STARTPTS",
+            "afade=t=in:st=0:d=0.12",
+            f"afade=t=out:st={fade_out_start:.2f}:d=0.65",
+        ]
+    )
+
+    if not active_bgm and not has_any_sfx:
+        narr_filters.append("alimiter=limit=0.95")
+        chains.append(_build_filter_chain("[1:a]", narr_filters, "[aout]"))
+        return _join_filter_graph(chains, label="mux_broadcast_video_ass"), dur_safe
+
+    mix_labels: list[str] = ["[narr_mix]"]
+    if active_bgm and use_speech_ducking:
+        chains.append(_build_filter_chain("[1:a]", [*narr_filters, "asplit=2[narr_mix][narr_sc]"], ""))
+    else:
+        chains.append(_build_filter_chain("[1:a]", narr_filters, "[narr_mix]"))
+
+    if active_bgm and bgm_idx is not None:
+        bgm_pre_filters = [
+            "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo",
+            f"volume={bgm_vol:.3f}",
+            f"atrim=0:{dur_safe:.3f}",
+            "asetpts=PTS-STARTPTS",
+            "afade=t=in:st=0:d=0.65",
+            f"afade=t=out:st={fade_out_start:.2f}:d=0.75",
+        ]
+        if use_speech_ducking:
+            chains.append(_build_filter_chain(f"[{bgm_idx}:a]", bgm_pre_filters, "[bgm_pre]"))
+            chains.append(
+                _build_filter_chain(
+                    ["[bgm_pre]", "[narr_sc]"],
+                    [
+                        "sidechaincompress=threshold=0.035:ratio=6:attack=45:release=340:makeup=1",
+                        "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo",
+                    ],
+                    "[bgm_out]",
+                )
+            )
+            mix_labels.append("[bgm_out]")
+        else:
+            chains.append(_build_filter_chain(f"[{bgm_idx}:a]", bgm_pre_filters, "[bgm_out]"))
+            mix_labels.append("[bgm_out]")
+
+    if opening_idx is not None:
+        open_trim = max(0.8, min(dur_safe, float(intro_offset_sec) if intro_offset_sec > 0 else 2.0))
+        open_fade_st = max(0.3, open_trim - 0.35)
         chains.append(
             _build_filter_chain(
-                "[1:a]",
+                f"[{opening_idx}:a]",
                 [
-                    "loudnorm=I=-16:TP=-1.5:LRA=11",
-                    f"apad=whole_dur={dur_safe:.3f}",
-                    "afade=t=in:st=0:d=0.35",
-                    f"afade=t=out:st={fade_out_start:.2f}:d=0.75",
+                    "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo",
+                    "volume=0.72",
+                    f"atrim=0:{open_trim:.3f}",
+                    "asetpts=PTS-STARTPTS",
+                    f"afade=t=out:st={open_fade_st:.2f}:d=0.35",
                 ],
-                "[narr]",
+                "[sfx_open]",
             )
         )
+        mix_labels.append("[sfx_open]")
+
+    if impact_idx is not None:
         chains.append(
             _build_filter_chain(
-                "[2:a]",
+                f"[{impact_idx}:a]",
                 [
-                    f"volume={bgm_vol:.3f}",
+                    "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo",
+                    "volume=0.52",
+                    f"adelay={intro_ms}|{intro_ms}",
+                    "asetpts=PTS-STARTPTS",
+                ],
+                "[sfx_impact]",
+            )
+        )
+        mix_labels.append("[sfx_impact]")
+
+    if closing_idx is not None:
+        close_start_ms = max(0, int(round(max(0.0, dur_safe - max(1.8, outro_dur)) * 1000)))
+        chains.append(
+            _build_filter_chain(
+                f"[{closing_idx}:a]",
+                [
+                    "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo",
+                    "volume=0.68",
+                    f"adelay={close_start_ms}|{close_start_ms}",
                     f"atrim=0:{dur_safe:.3f}",
                     "asetpts=PTS-STARTPTS",
-                    "afade=t=in:st=0:d=0.80",
-                    f"afade=t=out:st={fade_out_start:.2f}:d=0.85",
                 ],
-                "[bgm]",
+                "[sfx_close]",
             )
         )
-        chains.append(
-            _build_filter_chain(
-                ["[narr]", "[bgm]"],
-                ["amix=inputs=2:duration=first:dropout_transition=2", "alimiter=limit=0.95"],
-                "[aout]",
-            )
-        )
-    else:
-        chains.append(
-            _build_filter_chain(
-                "[1:a]",
-                [
-                    "loudnorm=I=-16:TP=-1.5:LRA=11",
-                    f"apad=whole_dur={dur_safe:.3f}",
-                    "afade=t=in:st=0:d=0.35",
-                    f"afade=t=out:st={fade_out_start:.2f}:d=0.75",
-                    "alimiter=limit=0.95",
-                ],
-                "[aout]",
-            )
-        )
+        mix_labels.append("[sfx_close]")
 
-    label = "mux_broadcast_video_bgm_ass" if (include_bgm and bgm_vol > 0.005) else "mux_broadcast_video_ass"
+    if whoosh_idx is not None and whoosh_times:
+        if len(whoosh_times) == 1:
+            tms = int(round(whoosh_times[0] * 1000))
+            chains.append(
+                _build_filter_chain(
+                    f"[{whoosh_idx}:a]",
+                    [
+                        "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo",
+                        "volume=0.36",
+                        f"adelay={tms}|{tms}",
+                        "asetpts=PTS-STARTPTS",
+                    ],
+                    "[sfx_w0]",
+                )
+            )
+            mix_labels.append("[sfx_w0]")
+        else:
+            split_targets = "".join(f"[wsrc{i}]" for i in range(len(whoosh_times)))
+            chains.append(
+                _build_filter_chain(
+                    f"[{whoosh_idx}:a]",
+                    ["aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo", f"asplit={len(whoosh_times)}{split_targets}"],
+                    "",
+                )
+            )
+            for i, wt in enumerate(whoosh_times):
+                tms = int(round(wt * 1000))
+                chains.append(
+                    _build_filter_chain(
+                        f"[wsrc{i}]",
+                        ["volume=0.34", f"adelay={tms}|{tms}", "asetpts=PTS-STARTPTS"],
+                        f"[sfx_w{i}]",
+                    )
+                )
+                mix_labels.append(f"[sfx_w{i}]")
+
+    chains.append(
+        _build_filter_chain(
+            mix_labels,
+            [
+                f"amix=inputs={len(mix_labels)}:duration=first:dropout_transition=2:normalize=0",
+                "alimiter=limit=0.95",
+            ],
+            "[aout]",
+        )
+    )
+    label = "mux_broadcast_v2_ducked" if (active_bgm and use_speech_ducking) else "mux_broadcast_video_bgm_ass"
     return _join_filter_graph(chains, label=label), dur_safe
 
 
@@ -1003,26 +1350,61 @@ def _mux_final_broadcast_mp4(
     total_video_duration: float,
     design: dict[str, Any],
     bgm_path: Path | None = None,
+    intro_offset_sec: float = 0.0,
+    outro_duration_sec: float = 0.0,
+    opening_sting_path: Path | None = None,
+    headline_impact_path: Path | None = None,
+    closing_sting_path: Path | None = None,
+    transition_whoosh_path: Path | None = None,
+    transition_offsets_sec: list[float] | None = None,
 ) -> None:
     """
     Mux joined scenes + animated progress bar + pixel-exact ASS subtitles + mastered audio:
       - Narration loudness normalized (loudnorm I=-16 LUFS, TP=-1.5 dBTP)
-      - Quiet background music mixed below narration (user volume 0..0.30, default 0.09)
-      - Smooth fade-in/fade-out and final peak limiter to prevent clipping
-      - Video padded cleanly to hold closing card while subtitles end strictly after narration
+      - Optional intro offset delay aligned with Scene 1 opening
+      - Original newsroom bed mixed at 5-9% with automatic sidechain speech ducking
+      - Original opening/headline/transition/closing stings when enabled
+      - Smooth fade-in/fade-out and peak limiter to prevent clipping
     """
-    bgm_vol = max(0.0, min(0.30, float(design.get("background_music_volume", 0.09))))
-    use_bgm = bool(bgm_path and bgm_path.exists() and bgm_vol > 0.005)
+    bgm_enabled = bool(design.get("background_audio_enabled", True))
+    bgm_vol = max(0.0, min(0.30, float(design.get("background_music_volume", BROADCAST_AUDIO_DEFAULT_VOL))))
+    use_bgm = bool(bgm_enabled and bgm_path and bgm_path.exists() and bgm_vol > 0.005)
+    intro_sfx_enabled = bool(design.get("intro_sound_enabled", True))
+    use_opening = bool(opening_sting_path and opening_sting_path.exists() and intro_sfx_enabled)
+    use_impact = bool(headline_impact_path and headline_impact_path.exists() and intro_sfx_enabled)
+    use_closing = bool(closing_sting_path and closing_sting_path.exists() and design.get("outro_enabled", True))
+    use_whoosh = bool(
+        transition_whoosh_path
+        and transition_whoosh_path.exists()
+        and transition_offsets_sec
+        and (intro_sfx_enabled or bgm_enabled)
+    )
+
     filter_graph, dur_safe = _build_final_mux_filter_graph(
         ass_path=ass_path,
         total_video_duration=total_video_duration,
         design=design,
         include_bgm=use_bgm,
+        intro_offset_sec=intro_offset_sec,
+        outro_duration_sec=outro_duration_sec,
+        has_opening_sting=use_opening,
+        has_headline_impact=use_impact,
+        has_closing_sting=use_closing,
+        transition_offsets_sec=transition_offsets_sec if use_whoosh else None,
+        use_speech_ducking=True,
     )
 
     inputs = ["-i", str(joined_video), "-i", str(narration_audio)]
     if use_bgm and bgm_path is not None:
         inputs.extend(["-stream_loop", "-1", "-i", str(bgm_path)])
+    if use_opening and opening_sting_path is not None:
+        inputs.extend(["-i", str(opening_sting_path)])
+    if use_impact and headline_impact_path is not None:
+        inputs.extend(["-i", str(headline_impact_path)])
+    if use_closing and closing_sting_path is not None:
+        inputs.extend(["-i", str(closing_sting_path)])
+    if use_whoosh and transition_whoosh_path is not None:
+        inputs.extend(["-i", str(transition_whoosh_path)])
 
     _run_ffmpeg(
         [
@@ -1037,7 +1419,7 @@ def _mux_final_broadcast_mp4(
             "-movflags", "+faststart",
             str(final_mp4),
         ],
-        "mux_broadcast_video_bgm_ass" if use_bgm else "mux_broadcast_video_ass",
+        "mux_broadcast_v2_ducked" if use_bgm else "mux_broadcast_video_ass",
     )
 
 
@@ -1147,12 +1529,16 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
         if logo_warn:
             warnings.append(logo_warn)
 
+        broadcast_audio = resolve_broadcast_audio_assets()
         bgm_path = None
-        bgm_url = (design.get("background_music_url") or payload.get("background_music_url") or os.getenv("LICENSED_BGM_URL", "")).strip()
-        if bgm_url:
-            bgm_path, bgm_warn = _try_download(bgm_url, cache_dir, AUDIO_FORMATS, MAX_AUDIO_BYTES)
-            if bgm_warn:
-                warnings.append(bgm_warn)
+        if design.get("background_audio_enabled", True):
+            bgm_url = (design.get("background_music_url") or payload.get("background_music_url") or os.getenv("LICENSED_BGM_URL", "")).strip()
+            if bgm_url:
+                bgm_path, bgm_warn = _try_download(bgm_url, cache_dir, AUDIO_FORMATS, MAX_AUDIO_BYTES)
+                if bgm_warn:
+                    warnings.append(bgm_warn)
+            if not bgm_path and broadcast_audio.get("news_bed_loop"):
+                bgm_path = broadcast_audio["news_bed_loop"]
 
         # Synthesize required narration via configured TTS provider
         client.heartbeat(job_id, progress_percent=24, status_label="generating_voice")
@@ -1181,15 +1567,30 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             raise VideoWorkerError(f"Required narration synthesis failed ({provider_name}): {exc}") from exc
 
         narration_duration = tts_result.duration_seconds
-        include_closing = bool(design.get("include_closing_card", True))
-        closing_duration = CLOSING_CARD_SECONDS if include_closing else 0.0
+        broadcast_seq_on = bool(design.get("broadcast_sequence_enabled", False))
+        intro_duration = float(design.get("intro_duration_seconds", INTRO_SCENE_DURATION)) if broadcast_seq_on else 0.0
+        headline_duration = min(HEADLINE_SCENE_DURATION, max(2.2, narration_duration * 0.16)) if broadcast_seq_on else 0.0
+        include_closing = bool(design.get("outro_enabled", design.get("include_closing_card", True)))
+        closing_duration = (
+            float(design.get("outro_duration_seconds", OUTRO_SCENE_DURATION))
+            if broadcast_seq_on
+            else CLOSING_CARD_SECONDS
+        ) if include_closing else 0.0
+        story_is_breaking = is_genuinely_breaking(
+            category=str((articles[0].get("category") if articles else "") or ""),
+            video_type=str(video_project.get("video_type") or ""),
+            is_breaking=bool(design.get("is_breaking_story", False)),
+        )
+        design["is_breaking_story"] = story_is_breaking
 
         # Build both SRT (for download/storage) and pixel-exact ASS (for burned-in rendering)
+        # Shift subtitle timestamps past Scene 1 opening so speech & captions remain perfectly aligned
         client.heartbeat(job_id, progress_percent=38, status_label="generating_subtitles")
         srt_text, srt_method = build_srt_subtitles(
             full_script,
             narration_duration,
             word_timings=tts_result.word_timings,
+            start_offset_seconds=intro_duration,
         )
         # Convert Pillow background alpha (0..255 opaque) -> ASS transparency (0x00 opaque..0xFF transparent)
         ass_alpha = max(35, min(145, 255 - int(design.get("subtitle_bg_alpha", 200))))
@@ -1205,26 +1606,31 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             bg_alpha_byte=ass_alpha,
             highlight_active_word=bool(design.get("subtitle_highlight_enabled", True)),
             max_end_seconds=narration_duration,
+            start_offset_seconds=intro_duration,
         )
+        ass_stats = validate_ass_subtitles(ass_text, max_lines=2)
+        if not ass_stats["valid"]:
+            warnings.append(f"Subtitle check detected {ass_stats['over_limit_cues']} cues exceeding 2 lines.")
         ass_path = work_dir / "subtitles.ass"
         ass_path.write_text(ass_text, encoding="utf-8")
 
-        # Distribute real narration duration across story scenes by text weight
-        # respecting user-configured relative scene durations when provided
+        # Distribute remaining narration duration across main news scenes (after Scene 2 headline card)
+        main_news_target_dur = max(2.4, narration_duration - headline_duration)
         weights = []
         for s in scenes:
             user_dur = float(s.get("duration_seconds") or 0.0)
             text_w = max(12, len((s.get("narration_text") or s.get("headline") or "").strip()))
             weights.append(user_dur * 18.0 if user_dur >= 2.0 else float(text_w))
         weight_sum = max(1.0, sum(weights))
-        scene_durations = [max(2.4, (w / weight_sum) * narration_duration) for w in weights]
-        scale_factor = narration_duration / sum(scene_durations)
+        scene_durations = [max(2.4, (w / weight_sum) * main_news_target_dur) for w in weights]
+        scale_factor = main_news_target_dur / sum(scene_durations)
         scene_durations = [d * scale_factor for d in scene_durations]
 
         # Compensate for xfade overlap so audio and visual timeline match closely
         transition_style = design.get("transition_style", "crossfade")
         xfade_overlap = 0.45 if transition_style in ("crossfade", "slide") else 0.0
-        total_visual_scenes = len(scenes) + (1 if include_closing else 0)
+        extra_seq_clips = 2 if broadcast_seq_on else 0
+        total_visual_scenes = extra_seq_clips + len(scenes) + (1 if include_closing else 0)
         if xfade_overlap > 0 and total_visual_scenes > 1:
             scene_durations = [d + xfade_overlap * 0.65 for d in scene_durations]
 
@@ -1232,11 +1638,52 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
         client.heartbeat(job_id, progress_percent=48, status_label="rendering")
         clip_paths: list[Path] = []
         final_durations: list[float] = []
+        transition_offsets_sec: list[float] = []
         all_sources = sorted({str(s.get("source_credit") or "").strip() for s in scenes if s.get("source_credit")})
         sources_summary = ", ".join(all_sources[:4]) or "Verified Source"
 
+        if broadcast_seq_on:
+            # Scene 1: News Opening (0-2s) — rotating globe, blue/red streaks, logo reveal
+            o_bg, o_globe, o_streaks, o_logo = render_opening_scene_layers(
+                work_dir / "opening_bg.png",
+                work_dir / "opening_globe.png",
+                work_dir / "opening_streaks.png",
+                work_dir / "opening_logo.png",
+                language=language,
+                design=design,
+                logo_path=logo_path,
+            )
+            o_mp4 = work_dir / "clip_00_opening.mp4"
+            _render_opening_scene_clip(o_bg, o_globe, o_streaks, o_logo, o_mp4, duration_sec=intro_duration)
+            clip_paths.append(o_mp4)
+            final_durations.append(intro_duration)
+
+            # Scene 2: Headline Reveal (2-5s) — gated BREAKING NEWS banner + bold Tamil headline
+            lead_scene = scenes[0] if scenes else {}
+            lead_cat = str(lead_scene.get("category") or (articles[0].get("category") if articles else "") or "")
+            lead_badge = localize_category_badge(lead_cat, language=language, template_id=design["template_id"])
+            lead_headline = str(lead_scene.get("headline") or video_project.get("title") or "Verified News Update").strip()
+            h_bg, h_banner, h_ov = render_headline_scene_layers(
+                work_dir / "headline_bg.png",
+                work_dir / "headline_banner.png",
+                work_dir / "headline_overlay.png",
+                headline=lead_headline,
+                category_label=lead_badge,
+                date_label=date_label,
+                language=language,
+                design=design,
+                is_breaking=story_is_breaking,
+                logo_path=logo_path,
+            )
+            h_mp4 = work_dir / "clip_00_headline.mp4"
+            _render_headline_scene_clip(h_bg, h_banner, h_ov, h_mp4, duration_sec=headline_duration)
+            clip_paths.append(h_mp4)
+            final_durations.append(headline_duration)
+            transition_offsets_sec.append(intro_duration + headline_duration)
+
         image_diagnostics: list[dict[str, Any]] = []
         og_cache: dict[str, tuple[list[tuple[int, str, str]], str]] = {}
+        used_stage_urls: set[str] = set()
         for idx, (scene, clip_dur) in enumerate(zip(scenes, scene_durations), start=1):
             scene_id = str(scene.get("id") or idx)
             sc_article_id = str(scene.get("source_article_id") or "").strip()
@@ -1313,6 +1760,16 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                         "rendered_output_blocked",
                         "Previously rendered news graphic URL cannot be reused as raw scene media.",
                     )
+                elif chosen_url and origin != "scene_override" and chosen_url in used_stage_urls:
+                    warnings.append(f"Skipped duplicate photo URL on scene {idx} to avoid repeating imagery.")
+                    chosen_url = ""
+                    photo_credit = ""
+                    bg_photo_path, bg_warn, diag_status, diag_reason = (
+                        None,
+                        "",
+                        "duplicate_photo_skipped",
+                        "Duplicate photo URL skipped so each scene shows distinct imagery.",
+                    )
                 elif is_stock_video_scene:
                     bg_photo_path, bg_warn, diag_status, diag_reason = None, "", "video_pending", ""
                 else:
@@ -1344,7 +1801,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                     best_og: tuple[int, Path, Path, tuple[int, int], str, str] | None = None
                     last_og_err = og_err
                     for _w_hint, og_url, og_origin in og_candidates[:5]:
-                        if not og_url or og_url == chosen_url:
+                        if not og_url or og_url == chosen_url or og_url in used_stage_urls:
                             continue
                         og_path, og_warn, _og_status, og_dl_reason = _try_download_diag(
                             og_url, cache_dir, IMAGE_FORMATS, MAX_IMAGE_BYTES
@@ -1435,6 +1892,8 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 diag_status = "download_failed"
                 diag_reason = "Downloaded image could not be rendered onto the media stage; fell back to broadcast graphic."
 
+            if used_real_photo and chosen_url:
+                used_stage_urls.add(chosen_url)
             final_dims = norm_dims if (norm_dims[0] and norm_dims[1]) else src_dims
             # Normalize status cleanly while keeping reason clear for Video Studio & auto-publish checks
             if scene_text_only:
@@ -1548,6 +2007,8 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             )
             clip_paths.append(clip_mp4)
             final_durations.append(clip_dur)
+            if broadcast_seq_on and idx < len(scenes):
+                transition_offsets_sec.append(sum(final_durations))
             pct = 48 + int((idx / max(1, total_visual_scenes)) * 28)
             client.heartbeat(job_id, progress_percent=pct, status_label="rendering")
 
@@ -1588,15 +2049,27 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             total_video_duration=total_video_duration,
             design=design,
             bgm_path=bgm_path,
+            intro_offset_sec=intro_duration,
+            outro_duration_sec=closing_duration,
+            opening_sting_path=broadcast_audio.get("opening_sting") if broadcast_seq_on else None,
+            headline_impact_path=broadcast_audio.get("headline_impact") if broadcast_seq_on else None,
+            closing_sting_path=broadcast_audio.get("closing_sting") if include_closing else None,
+            transition_whoosh_path=broadcast_audio.get("transition_whoosh") if broadcast_seq_on else None,
+            transition_offsets_sec=transition_offsets_sec if broadcast_seq_on else None,
         )
 
         # Validate final MP4 strictly with FFprobe before upload
         client.heartbeat(job_id, progress_percent=84, status_label="validating")
         ffprobe_report = validate_video_with_ffprobe(final_mp4)
         ffprobe_report["template_id"] = design["template_id"]
+        ffprobe_report["broadcast_sequence_enabled"] = broadcast_seq_on
+        ffprobe_report["intro_duration_seconds"] = intro_duration
+        ffprobe_report["outro_duration_seconds"] = closing_duration
+        ffprobe_report["is_breaking_story"] = story_is_breaking
         ffprobe_report["brand_name"] = brand_name
         ffprobe_report["subtitle_format"] = "ass_v4plus"
         ffprobe_report["subtitle_alignment"] = ass_method
+        ffprobe_report["subtitle_validation"] = ass_stats
         ffprobe_report["image_diagnostics"] = image_diagnostics
         text_only_scenes_count = sum(1 for d in image_diagnostics if d.get("text_only_approved"))
         pure_text_only_render = bool(

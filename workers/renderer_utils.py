@@ -20,6 +20,9 @@ if __package__:
         CONTENT_WIDTH,
         CONTENT_WIDTH_IG,
         DEFAULT_BRAND_NAME,
+        DEFAULT_INSTAGRAM_HANDLE,
+        OUTRO_CTA_LINE1_TA,
+        OUTRO_CTA_LINE2,
         SAFE_MARGIN_LEFT,
         SAFE_MARGIN_RIGHT,
         TARGET_HEIGHT,
@@ -30,8 +33,10 @@ if __package__:
         ZONE_HEADLINE_HOOK,
         ZONE_MEDIA_STAGE,
         ZONE_PROGRESS_BAR,
+        ZONE_PROGRESS_BAR_V2,
         ZONE_SUPPORT_BODY,
         ZONE_SUPPORT_HOOK,
+        ZONE_TICKER_STRIP,
         ZONE_TOP_BAR,
         hex_to_rgb,
         localize_category_badge,
@@ -42,6 +47,9 @@ else:
         CONTENT_WIDTH,
         CONTENT_WIDTH_IG,
         DEFAULT_BRAND_NAME,
+        DEFAULT_INSTAGRAM_HANDLE,
+        OUTRO_CTA_LINE1_TA,
+        OUTRO_CTA_LINE2,
         SAFE_MARGIN_LEFT,
         SAFE_MARGIN_RIGHT,
         TARGET_HEIGHT,
@@ -52,8 +60,10 @@ else:
         ZONE_HEADLINE_HOOK,
         ZONE_MEDIA_STAGE,
         ZONE_PROGRESS_BAR,
+        ZONE_PROGRESS_BAR_V2,
         ZONE_SUPPORT_BODY,
         ZONE_SUPPORT_HOOK,
+        ZONE_TICKER_STRIP,
         ZONE_TOP_BAR,
         hex_to_rgb,
         localize_category_badge,
@@ -953,7 +963,7 @@ def render_scene_overlay_layer(
     name_x = SAFE_MARGIN_LEFT + logo_size + 24
 
     # Right-aligned LIVE / HD mini pill in top bar (measure first so brand title never overlaps)
-    pill_label = "LIVE" if design.get("template_id") == "breaking_news" else "HD"
+    pill_label = "LIVE" if bool(design.get("is_breaking_story", False)) else "HD"
     pw = int(_measure_text_width(draw, pill_label, "en", 20, True)) + 40
     px0 = width - SAFE_MARGIN_RIGHT - pw
     py_mid = top_y + 30
@@ -1123,13 +1133,289 @@ def render_scene_overlay_layer(
         fill=accent + (255,),
     )
 
-    # 5. Progress Track (animated fill drawn smoothly by FFmpeg across full Reel duration)
-    py0, py1 = ZONE_PROGRESS_BAR
-    draw.rounded_rectangle([SAFE_MARGIN_LEFT, py0, width - SAFE_MARGIN_RIGHT, py1], radius=5, fill=(255, 255, 255, 70))
+    # 5. Optional lower-third news ticker strip (v2) + Progress Track
+    is_v2 = bool(design.get("is_broadcast_v2", False))
+    ticker_on = bool(design.get("ticker_enabled", is_v2))
+    if ticker_on:
+        ty0, ty1 = ZONE_TICKER_STRIP
+        draw.rounded_rectangle(
+            [SAFE_MARGIN_LEFT, ty0, width - SAFE_MARGIN_RIGHT, ty1],
+            radius=6,
+            fill=(8, 18, 37, 238),
+            outline=(18, 89, 232, 165),
+            width=1,
+        )
+        # Left red/blue tag block inside ticker
+        tag_text = "NEWS" if not bool(design.get("is_breaking_story", False)) else "BREAKING"
+        tag_bg = (240, 24, 50, 255) if tag_text == "BREAKING" else (18, 89, 232, 255)
+        tag_w = 112 if tag_text == "NEWS" else 148
+        draw.rounded_rectangle([SAFE_MARGIN_LEFT, ty0, SAFE_MARGIN_LEFT + tag_w, ty1], radius=6, fill=tag_bg)
+        tw = _measure_text_width(draw, tag_text, "en", 19, True)
+        _draw_text(
+            layer,
+            draw,
+            (int(SAFE_MARGIN_LEFT + (tag_w - tw) / 2), ty0 + 11),
+            tag_text,
+            language="en",
+            size=19,
+            bold=True,
+            fill=(248, 250, 252, 255),
+        )
+        ticker_summary = _truncate_to_width(
+            draw,
+            (headline or brand_name).strip(),
+            language,
+            21,
+            False,
+            max(180, (width - SAFE_MARGIN_RIGHT) - (SAFE_MARGIN_LEFT + tag_w + 30)),
+        )
+        _draw_text(
+            layer,
+            draw,
+            (SAFE_MARGIN_LEFT + tag_w + 18, ty0 + 10),
+            ticker_summary,
+            language=language,
+            size=21,
+            bold=False,
+            fill=(248, 250, 252, 240),
+        )
+        py0, py1 = ZONE_PROGRESS_BAR_V2
+    else:
+        py0, py1 = ZONE_PROGRESS_BAR
+    draw.rounded_rectangle([SAFE_MARGIN_LEFT, py0, width - SAFE_MARGIN_RIGHT, py1], radius=4, fill=(255, 255, 255, 70))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     layer.save(output_path, format="PNG")
     return output_path
+
+
+def render_opening_scene_layers(
+    bg_path: Path,
+    globe_path: Path,
+    streaks_path: Path,
+    logo_overlay_path: Path,
+    *,
+    language: str,
+    design: dict[str, Any],
+    logo_path: Path | None = None,
+    width: int = TARGET_WIDTH,
+    height: int = TARGET_HEIGHT,
+) -> tuple[Path, Path, Path, Path]:
+    """
+    Generate Scene 1 (News Opening, 0-2s) assets for FFmpeg animation:
+      - bg_path: Midnight navy (#081225) studio canvas with blue/red radial glow
+      - globe_path: Transparent wireframe digital globe (rotated smoothly by FFmpeg)
+      - streaks_path: Transparent blue (#1259E8) & red (#F01832) diagonal light streaks
+      - logo_overlay_path: Centered IsmaNEWS logo reveal + tagline
+    """
+    navy = (8, 18, 37)
+    news_blue = (18, 89, 232)
+    breaking_red = (240, 24, 50)
+    white = (248, 250, 252)
+
+    # 1. Studio navy backdrop with dual blue/red horizon glow
+    bg = Image.new("RGBA", (width, height), navy + (255,))
+    glow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    cx, cy = width // 2, int(height * 0.44)
+    gd.ellipse([cx - 460, cy - 460, cx + 460, cy + 460], fill=news_blue + (62,))
+    gd.ellipse([cx - 120, cy + 120, cx + 520, cy + 640], fill=breaking_red + (34,))
+    gd.ellipse([cx - 560, cy - 520, cx + 60, cy + 80], fill=news_blue + (40,))
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=95))
+    bg = Image.alpha_composite(bg, glow)
+    bd = ImageDraw.Draw(bg)
+    bd.rectangle([0, 0, width, 14], fill=breaking_red + (255,))
+    bd.rectangle([0, height - 14, width, height], fill=news_blue + (255,))
+    # Subtle studio grid lines
+    for gx in range(0, width, 90):
+        bd.line([(gx, 0), (gx, height)], fill=(18, 89, 232, 18), width=1)
+    for gy in range(0, height, 90):
+        bd.line([(0, gy), (width, gy)], fill=(18, 89, 232, 18), width=1)
+    bg_path.parent.mkdir(parents=True, exist_ok=True)
+    bg.convert("RGB").save(bg_path, format="PNG")
+
+    # 2. Digital wireframe globe (square canvas so FFmpeg can rotate seamlessly)
+    g_size = 760
+    globe = Image.new("RGBA", (g_size, g_size), (0, 0, 0, 0))
+    g_draw = ImageDraw.Draw(globe)
+    gc = g_size // 2
+    rad = 290
+    g_draw.ellipse([gc - rad, gc - rad, gc + rad, gc + rad], fill=(8, 18, 37, 85), outline=news_blue + (210,), width=4)
+    # Outer orbital rings
+    g_draw.ellipse([gc - rad - 36, gc - rad - 36, gc + rad + 36, gc + rad + 36], outline=breaking_red + (115,), width=2)
+    g_draw.ellipse([gc - rad - 68, gc - rad - 68, gc + rad + 68, gc + rad + 68], outline=news_blue + (70,), width=2)
+    # Latitude arcs
+    for frac in (-0.72, -0.42, -0.14, 0.14, 0.42, 0.72):
+        ly = int(gc + rad * frac)
+        rx = int(rad * math.sqrt(max(0.05, 1.0 - frac * frac)))
+        ry = max(14, int(rx * 0.22))
+        g_draw.ellipse([gc - rx, ly - ry, gc + rx, ly + ry], outline=(148, 197, 255, 115), width=2)
+    # Longitude ellipses
+    for rx_mult in (0.18, 0.42, 0.68, 0.90):
+        rx = int(rad * rx_mult)
+        g_draw.ellipse([gc - rx, gc - rad, gc + rx, gc + rad], outline=(18, 89, 232, 130), width=2)
+    # Subtle bright node dots across globe
+    for ang_deg in range(0, 360, 30):
+        ang = math.radians(ang_deg)
+        nx = int(gc + math.cos(ang) * rad * 0.76)
+        ny = int(gc + math.sin(ang) * rad * 0.56)
+        dot_col = breaking_red + (220,) if ang_deg % 90 == 0 else (248, 250, 252, 190)
+        g_draw.ellipse([nx - 5, ny - 5, nx + 5, ny + 5], fill=dot_col)
+    globe.save(globe_path, format="PNG")
+
+    # 3. Moving blue & red diagonal light streaks (wide strip for horizontal glide)
+    s_w = width * 2
+    streaks = Image.new("RGBA", (s_w, height), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(streaks)
+    streak_specs = [
+        (160, 520, 12, news_blue + (190,)),
+        (320, 620, 6, breaking_red + (220,)),
+        (640, 1080, 10, news_blue + (140,)),
+        (860, 1240, 8, breaking_red + (180,)),
+        (1240, 1520, 12, news_blue + (160,)),
+    ]
+    for sx_start, y_pos, thick, col in streak_specs:
+        for offset_x in (0, width):
+            x0 = sx_start + offset_x
+            sd.line([(x0 - 260, y_pos + 110), (x0 + 420, y_pos - 110)], fill=col, width=thick)
+            sd.line([(x0 - 180, y_pos + 135), (x0 + 360, y_pos - 45)], fill=col[:3] + (80,), width=max(2, thick // 2))
+    streaks = streaks.filter(ImageFilter.GaussianBlur(radius=3))
+    streaks.save(streaks_path, format="PNG")
+
+    # 4. Centered IsmaNEWS logo reveal overlay
+    ov = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov)
+    logo_y = int(height * 0.36)
+    if logo_path and logo_path.exists():
+        _paste_rounded_logo(ov, logo_path, (cx - 108, logo_y), 216)
+    else:
+        _draw_brand_emblem(ov, od, (cx - 104, logo_y), 208, "IsmaNEWS", news_blue, white)
+
+    title_y = logo_y + 258
+    brand_display = (design.get("brand_name") or "IsmaNEWS").strip() or "IsmaNEWS"
+    bw = _measure_text_width(od, brand_display, "en", 82, True)
+    _draw_text(ov, od, (int(cx - bw / 2) + 2, title_y + 4), brand_display, language="en", size=82, bold=True, fill=(0, 0, 0, 175))
+    _draw_text(ov, od, (int(cx - bw / 2), title_y), brand_display, language="en", size=82, bold=True, fill=white + (255,))
+
+    bar_y = title_y + 106
+    od.rounded_rectangle([cx - 140, bar_y, cx, bar_y + 8], radius=4, fill=news_blue + (255,))
+    od.rounded_rectangle([cx, bar_y, cx + 140, bar_y + 8], radius=4, fill=breaking_red + (255,))
+
+    tagline = "தமிழ் செய்திகள்" if language == "ta" else ("समाचार बुलेटिन" if language == "hi" else "TAMIL DIGITAL NEWSROOM")
+    tw = _measure_text_width(od, tagline, language if language in ("ta", "hi") else "en", 36, True)
+    _draw_text(
+        ov,
+        od,
+        (int(cx - tw / 2), bar_y + 32),
+        tagline,
+        language=language if language in ("ta", "hi") else "en",
+        size=36,
+        bold=True,
+        fill=(226, 232, 240, 245),
+    )
+    ov.save(logo_overlay_path, format="PNG")
+    return bg_path, globe_path, streaks_path, logo_overlay_path
+
+
+def render_headline_scene_layers(
+    bg_path: Path,
+    banner_path: Path,
+    overlay_path: Path,
+    *,
+    headline: str,
+    category_label: str,
+    date_label: str,
+    language: str,
+    design: dict[str, Any],
+    is_breaking: bool = False,
+    logo_path: Path | None = None,
+    width: int = TARGET_WIDTH,
+    height: int = TARGET_HEIGHT,
+) -> tuple[Path, Path, Path]:
+    """
+    Generate Scene 2 (Headline Reveal, 2-5s) assets.
+    Shows animated BREAKING NEWS banner ONLY when is_breaking=True; ordinary stories
+    show category badge or NEWS UPDATE cleanly.
+    """
+    render_scene_background(bg_path, design=design, scene_index=0, background_image_path=None, width=width, height=height)
+    navy = hex_to_rgb(design["primary_color"], (8, 18, 37))
+    accent = (240, 24, 50) if is_breaking else hex_to_rgb(design["accent_color"], (18, 89, 232))
+    white = (248, 250, 252)
+
+    # Sliding top/mid banner layer
+    banner = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(banner)
+    by0 = 560
+    banner_text = (
+        ("BREAKING NEWS" if language != "ta" else "முக்கிய செய்தி")
+        if is_breaking
+        else (category_label.strip() or ("செய்தி புதுப்பிப்பு" if language == "ta" else "NEWS UPDATE"))
+    )
+    b_lang = "ta" if any("\u0B80" <= ch <= "\u0BFF" for ch in banner_text) else "en"
+    bw = int(_measure_text_width(bd, banner_text, b_lang, 36, True)) + 68
+    bw = min(width - SAFE_MARGIN_LEFT * 2, max(280, bw))
+    bx0 = SAFE_MARGIN_LEFT
+    bd.rounded_rectangle([bx0, by0, bx0 + bw, by0 + 76], radius=12, fill=accent + (255,))
+    bd.ellipse([bx0 + 22, by0 + 28, bx0 + 42, by0 + 48], fill=white + (255,))
+    _draw_text(
+        banner,
+        bd,
+        (bx0 + 56, by0 + 16),
+        banner_text,
+        language=b_lang,
+        size=36,
+        bold=True,
+        fill=white + (255,),
+    )
+    banner.save(banner_path, format="PNG")
+
+    # Main bold Tamil headline overlay
+    ov = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov)
+    od.rectangle([0, 0, width, 12], fill=accent + (255,))
+    top_y = ZONE_TOP_BAR[0]
+    brand_name = (design.get("brand_name") or "IsmaNEWS").strip() or "IsmaNEWS"
+    if logo_path and logo_path.exists():
+        _paste_rounded_logo(ov, logo_path, (SAFE_MARGIN_LEFT, top_y + 4), 84)
+    else:
+        _draw_brand_emblem(ov, od, (SAFE_MARGIN_LEFT, top_y + 4), 84, brand_name, accent, white)
+    _draw_text(ov, od, (SAFE_MARGIN_LEFT + 108, top_y + 18), brand_name, language="en", size=44, bold=True, fill=white + (255,))
+    if date_label:
+        dw = _measure_text_width(od, date_label, "en", 26, True)
+        _draw_text(ov, od, (int(width - SAFE_MARGIN_RIGHT - dw), top_y + 28), date_label, language="en", size=26, bold=True, fill=(203, 213, 225, 240))
+
+    # Bold headline card directly below banner
+    hy0 = 678
+    od.rounded_rectangle(
+        [SAFE_MARGIN_LEFT, hy0, width - SAFE_MARGIN_RIGHT, hy0 + 470],
+        radius=20,
+        fill=navy + (210,),
+        outline=accent + (185,),
+        width=3,
+    )
+    od.rounded_rectangle([SAFE_MARGIN_LEFT, hy0 + 28, SAFE_MARGIN_LEFT + 12, hy0 + 442], radius=6, fill=accent + (255,))
+    h_size, h_lines, h_step = _fit_text_block(
+        od,
+        headline,
+        language,
+        CONTENT_WIDTH - 80,
+        390,
+        start_size=64,
+        min_size=36,
+        bold=True,
+        line_spacing=1.38 if language in ("ta", "hi") else 1.24,
+        max_lines=4,
+    )
+    cy = hy0 + max(42, (470 - len(h_lines) * h_step) // 2)
+    for line in h_lines:
+        _draw_text(ov, od, (SAFE_MARGIN_LEFT + 44, cy + 3), line, language=language, size=h_size, bold=True, fill=(0, 0, 0, 150))
+        _draw_text(ov, od, (SAFE_MARGIN_LEFT + 42, cy), line, language=language, size=h_size, bold=True, fill=white + (255,))
+        cy += h_step
+
+    py0, py1 = ZONE_PROGRESS_BAR_V2 if bool(design.get("ticker_enabled", True)) else ZONE_PROGRESS_BAR
+    od.rounded_rectangle([SAFE_MARGIN_LEFT, py0, width - SAFE_MARGIN_RIGHT, py1], radius=4, fill=(255, 255, 255, 70))
+    ov.save(overlay_path, format="PNG")
+    return bg_path, banner_path, overlay_path
 
 
 def render_closing_card_layers(
@@ -1150,11 +1436,12 @@ def render_closing_card_layers(
     badge_fg = hex_to_rgb(design["badge_text_color"], (255, 255, 255))
     text_rgb = hex_to_rgb(design["text_color"], (248, 250, 252))
     muted_rgb = hex_to_rgb(design["muted_color"], (203, 213, 225))
-    brand_name = (design.get("brand_name") or DEFAULT_BRAND_NAME).strip() or DEFAULT_BRAND_NAME
-    handle = design.get("instagram_handle") or ""
+    is_v2 = bool(design.get("is_broadcast_v2", False))
+    brand_name = (design.get("brand_name") or ("IsmaNEWS" if is_v2 else DEFAULT_BRAND_NAME)).strip() or DEFAULT_BRAND_NAME
+    handle = design.get("instagram_handle") or (DEFAULT_INSTAGRAM_HANDLE if is_v2 else "")
     if handle and not handle.startswith("@"):
         handle = f"@{handle}"
-    cta_text = design.get("closing_cta_text") or "Follow for daily news updates"
+    cta_text = design.get("closing_cta_text") or (OUTRO_CTA_LINE1_TA if is_v2 else "Follow for daily news updates")
 
     layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
@@ -1173,18 +1460,12 @@ def render_closing_card_layers(
         _draw_brand_emblem(layer, draw, (center_x - 80, y), 160, brand_name, accent, badge_fg)
         y += 210
 
-    bn_display = brand_name.upper() if brand_name.isascii() else brand_name
+    bn_display = brand_name if is_v2 else (brand_name.upper() if brand_name.isascii() else brand_name)
     bn_size, bn_lines, bn_step = _fit_text_block(draw, bn_display, "en", CONTENT_WIDTH, 150, start_size=72, min_size=44, bold=True, max_lines=2)
     for line in bn_lines:
         lw = _measure_text_width(draw, line, "en", bn_size, True)
         _draw_text(layer, draw, (int(center_x - lw / 2), y), line, language="en", size=bn_size, bold=True, fill=text_rgb + (255,))
         y += bn_step
-
-    if handle:
-        y += 10
-        hw = _measure_text_width(draw, handle, "en", 36, True)
-        _draw_text(layer, draw, (int(center_x - hw / 2), y), handle, language="en", size=36, bold=True, fill=accent + (255,))
-        y += 64
 
     y += 22
     draw.rounded_rectangle([center_x - 110, y, center_x + 110, y + 6], radius=3, fill=accent + (255,))
@@ -1198,13 +1479,22 @@ def render_closing_card_layers(
         _draw_text(layer, draw, (int(center_x - cw / 2), y), line, language=language, size=cta_size, bold=True, fill=text_rgb + (255,))
         y += cta_step
 
+    follow_line = f"Follow {handle}" if (is_v2 and handle) else (handle or (OUTRO_CTA_LINE2 if is_v2 else ""))
+    if follow_line:
+        y += 20
+        pill_w = int(_measure_text_width(draw, follow_line, "en", 36, True)) + 68
+        pill_x0 = int(center_x - pill_w / 2)
+        draw.rounded_rectangle([pill_x0, y, pill_x0 + pill_w, y + 68], radius=34, fill=(18, 89, 232, 240))
+        hw = _measure_text_width(draw, follow_line, "en", 36, True)
+        _draw_text(layer, draw, (int(center_x - hw / 2), y + 14), follow_line, language="en", size=36, bold=True, fill=(248, 250, 252, 255))
+
     if sources_text:
         s_line = f"Sources: {sources_text[:84]}"
         sw = _measure_text_width(draw, s_line, language, 28, False)
         _draw_text(layer, draw, (int(max(SAFE_MARGIN_LEFT, center_x - sw / 2)), 1598), s_line, language=language, size=28, bold=False, fill=muted_rgb + (245,))
 
-    py0, py1 = ZONE_PROGRESS_BAR
-    draw.rounded_rectangle([SAFE_MARGIN_LEFT, py0, width - SAFE_MARGIN_RIGHT, py1], radius=5, fill=accent + (255,))
+    py0, py1 = ZONE_PROGRESS_BAR_V2 if (is_v2 and bool(design.get("ticker_enabled", True))) else ZONE_PROGRESS_BAR
+    draw.rounded_rectangle([SAFE_MARGIN_LEFT, py0, width - SAFE_MARGIN_RIGHT, py1], radius=4, fill=accent + (255,))
 
     overlay_path.parent.mkdir(parents=True, exist_ok=True)
     layer.save(overlay_path, format="PNG")

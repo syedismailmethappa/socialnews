@@ -86,12 +86,14 @@ def build_srt_subtitles(
     duration_seconds: float,
     word_timings: list[WordTiming] | None = None,
     words_per_cue: int = 8,
+    start_offset_seconds: float = 0.0,
 ) -> tuple[str, str]:
     """
     Generate synchronized SRT subtitles.
     Uses real WordBoundary timestamps when provided; otherwise uses a clearly labeled
     proportional character-weighted alignment method across total FFprobe duration.
     """
+    offset = max(0.0, float(start_offset_seconds or 0.0))
     cues: list[tuple[float, float, str]] = []
     if word_timings:
         method = "word_boundary"
@@ -99,7 +101,7 @@ def build_srt_subtitles(
             chunk = word_timings[i:i + words_per_cue]
             start = chunk[0].start_sec
             end = max(chunk[-1].end_sec, start + 0.4)
-            cues.append((start, end, " ".join(w.text for w in chunk)))
+            cues.append((start + offset, end + offset, " ".join(w.text for w in chunk)))
     else:
         method = "proportional_estimate"
         words = [w for w in text.split() if w.strip()]
@@ -111,7 +113,7 @@ def build_srt_subtitles(
         for chunk_text in chunks:
             share = (len(chunk_text) / total_chars) * duration_seconds
             end = min(duration_seconds, cursor + max(0.8, share))
-            cues.append((cursor, end, chunk_text))
+            cues.append((cursor + offset, end + offset, chunk_text))
             cursor = end
 
     srt_lines = []
@@ -203,6 +205,7 @@ def build_ass_subtitles(
     bg_alpha_byte: int = 90,
     highlight_active_word: bool = True,
     max_end_seconds: float | None = None,
+    start_offset_seconds: float = 0.0,
 ) -> tuple[str, str]:
     """
     Generate pixel-exact ASS v4+ subtitles rendered on PlayRes 1080x1920.
@@ -221,6 +224,7 @@ def build_ass_subtitles(
         "en": "Noto Sans",
     }.get(lang, "Noto Sans")
 
+    offset = max(0.0, float(start_offset_seconds or 0.0))
     # Conservative character/word caps prevent overflow on 852px safe subtitle width
     words_per_cue = 6 if lang in ("ta", "hi") else 8
     max_chars_line = 22 if lang in ("ta", "hi") else 30
@@ -298,12 +302,12 @@ def build_ass_subtitles(
                     else:
                         text_line = " ".join(styled_words)
                     events.append(
-                        f"Dialogue: 0,{format_ass_timestamp(ev_start)},{format_ass_timestamp(ev_end)},BroadcastSub,,0,0,0,,{text_line}"
+                        f"Dialogue: 0,{format_ass_timestamp(ev_start + offset)},{format_ass_timestamp(ev_end + offset)},BroadcastSub,,0,0,0,,{text_line}"
                     )
             else:
                 text_line = _split_two_lines([t.text for t in phrase], max_chars_line)
                 events.append(
-                    f"Dialogue: 0,{format_ass_timestamp(p_start)},{format_ass_timestamp(p_end)},BroadcastSub,,0,0,0,,{text_line}"
+                    f"Dialogue: 0,{format_ass_timestamp(p_start + offset)},{format_ass_timestamp(p_end + offset)},BroadcastSub,,0,0,0,,{text_line}"
                 )
     else:
         method = "proportional_estimate_ass"
@@ -323,11 +327,37 @@ def build_ass_subtitles(
             end = min(cutoff, cursor + max(0.9, share))
             line = _split_two_lines(p, max_chars_line)
             events.append(
-                f"Dialogue: 0,{format_ass_timestamp(cursor)},{format_ass_timestamp(end)},BroadcastSub,,0,0,0,,{line}"
+                f"Dialogue: 0,{format_ass_timestamp(cursor + offset)},{format_ass_timestamp(end + offset)},BroadcastSub,,0,0,0,,{line}"
             )
             cursor = end
 
     return header + "\n".join(events) + "\n", method
+
+
+def validate_ass_subtitles(ass_text: str, *, max_lines: int = 2) -> dict[str, Any]:
+    """Validate ASS subtitle cues respect the strict max-lines-per-cue safeguard."""
+    cue_count = 0
+    max_lines_seen = 0
+    over_limit_cues = 0
+    for line in (ass_text or "").splitlines():
+        if not line.startswith("Dialogue:"):
+            continue
+        cue_count += 1
+        parts = line.split(",", 9)
+        if len(parts) < 10:
+            continue
+        body = parts[9]
+        line_count = body.count(r"\N") + 1
+        if line_count > max_lines_seen:
+            max_lines_seen = line_count
+        if line_count > max_lines:
+            over_limit_cues += 1
+    return {
+        "cue_count": cue_count,
+        "max_lines_seen": max_lines_seen,
+        "over_limit_cues": over_limit_cues,
+        "valid": over_limit_cues == 0,
+    }
 
 
 
