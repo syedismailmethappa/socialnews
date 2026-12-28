@@ -333,6 +333,27 @@ export function mapApiTemplate(raw: Record<string, unknown>): ContentTemplate {
     headlineSample: String(canvas.headlineSample || 'Top Verified News Headline'),
     summarySample: String(canvas.summarySample || 'Verified summary generated from workspace news sources.'),
     isSystemPreset: Boolean(raw.is_system_preset),
+    isActive: typeof raw.is_active === 'boolean' ? raw.is_active : true,
+    templateSuite: canvas.templateSuite ? String(canvas.templateSuite) : undefined,
+    showBreakingLabel: typeof canvas.showBreakingLabel === 'boolean' ? canvas.showBreakingLabel : undefined,
+    scrimStrength: typeof canvas.scrimStrength === 'number' ? canvas.scrimStrength : undefined,
+    logoPlacement: (['top_left', 'top_right', 'top_center'].includes(String(canvas.logoPlacement))
+      ? String(canvas.logoPlacement)
+      : undefined) as ContentTemplate['logoPlacement'],
+    photoCrop: (['center', 'top', 'bottom', 'face_bias'].includes(String(canvas.photoCrop))
+      ? String(canvas.photoCrop)
+      : undefined) as ContentTemplate['photoCrop'],
+    subtitleStyle: (['clean_box', 'minimal_shadow', 'high_contrast'].includes(String(canvas.subtitleStyle))
+      ? String(canvas.subtitleStyle)
+      : undefined) as ContentTemplate['subtitleStyle'],
+    transitionStyle: (['crossfade', 'slide', 'fade', 'cut'].includes(String(canvas.transitionStyle))
+      ? String(canvas.transitionStyle)
+      : undefined) as ContentTemplate['transitionStyle'],
+    introOutroStyle: (['broadcast_sting', 'minimal_fade', 'none'].includes(String(canvas.introOutroStyle))
+      ? String(canvas.introOutroStyle)
+      : undefined) as ContentTemplate['introOutroStyle'],
+    illustrativeLabelTa: canvas.illustrativeLabelTa ? String(canvas.illustrativeLabelTa) : undefined,
+    footerAttribution: canvas.footerAttribution ? String(canvas.footerAttribution) : undefined,
     version: Number(raw.version || 1),
     canvasObjectsJson: canvas.fabricObjects ? (canvas.fabricObjects as Record<string, unknown>) : null,
   };

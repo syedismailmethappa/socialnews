@@ -226,6 +226,17 @@ export interface ContentTemplate {
   headlineSample: string;
   summarySample: string;
   isSystemPreset: boolean;
+  isActive?: boolean;
+  templateSuite?: string;
+  showBreakingLabel?: boolean;
+  scrimStrength?: number;
+  logoPlacement?: 'top_left' | 'top_right' | 'top_center';
+  photoCrop?: 'center' | 'top' | 'bottom' | 'face_bias';
+  subtitleStyle?: 'clean_box' | 'minimal_shadow' | 'high_contrast';
+  transitionStyle?: 'crossfade' | 'slide' | 'fade' | 'cut';
+  introOutroStyle?: 'broadcast_sting' | 'minimal_fade' | 'none';
+  illustrativeLabelTa?: string;
+  footerAttribution?: string;
   version: number;
   canvasObjectsJson?: Record<string, unknown> | null;
 }

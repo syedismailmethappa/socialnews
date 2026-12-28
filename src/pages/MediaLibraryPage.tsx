@@ -129,20 +129,20 @@ export function MediaLibraryPage() {
             }
             fileInputRef.current?.click();
           }}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold hover:bg-[#2563EB] disabled:opacity-60"
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#1259E8] text-white text-xs font-semibold hover:bg-[#0F49BD] disabled:opacity-60"
         >
           <Upload className="w-3.5 h-3.5" />
           <span>{uploading ? 'Uploading…' : 'Upload media'}</span>
         </button>
       </div>
 
-      <div className="flex items-center gap-1 p-1 w-fit rounded-lg bg-slate-100 dark:bg-[#0F1624] border border-slate-200 dark:border-[#1F2A40]">
+      <div className="flex items-center gap-1 p-1 w-fit rounded-lg bg-slate-100 dark:bg-[#0D1B36] border border-slate-200 dark:border-[#1E325C]">
         {(['all', 'image', 'video', 'audio'] as const).map((t) => (
           <button
             key={t}
             onClick={() => setFilter(t)}
             className={`px-3 py-1.5 rounded-md text-xs font-medium capitalize ${
-              filter === t ? 'bg-white dark:bg-[#151E30] text-slate-900 dark:text-white shadow-sm' : 'text-slate-500'
+              filter === t ? 'bg-white dark:bg-[#132548] text-slate-900 dark:text-white shadow-sm' : 'text-slate-500'
             }`}
           >
             {t}
@@ -151,7 +151,7 @@ export function MediaLibraryPage() {
       </div>
 
       {items.length === 0 ? (
-        <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-10 text-center text-sm text-slate-500">
+        <div className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-10 text-center text-sm text-slate-500">
           No media assets stored in this workspace yet. Generate a news graphic in Template Studio or upload media above.
         </div>
       ) : (
@@ -164,7 +164,7 @@ export function MediaLibraryPage() {
             return (
               <div
                 key={item.id}
-                className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] overflow-hidden flex flex-col"
+                className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] overflow-hidden flex flex-col"
               >
                 {item.url && item.assetType === 'image' ? (
                   <button
@@ -186,7 +186,7 @@ export function MediaLibraryPage() {
                     <video src={item.url} controls className="w-full h-full object-cover" />
                   </div>
                 ) : (
-                  <div className="h-52 bg-slate-100 dark:bg-[#090D16] flex items-center justify-center text-xs font-mono text-slate-500 uppercase">
+                  <div className="h-52 bg-slate-100 dark:bg-[#081225] flex items-center justify-center text-xs font-mono text-slate-500 uppercase">
                     {item.assetType} · {item.duration || item.dimensions}
                   </div>
                 )}
@@ -207,7 +207,7 @@ export function MediaLibraryPage() {
                     )}
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-[#1F2A40]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-[#1E325C]">
                     <div className="flex flex-wrap items-center gap-2">
                       {item.url && item.assetType === 'image' && (
                         <a
@@ -215,7 +215,7 @@ export function MediaLibraryPage() {
                           download={`${item.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40)}.png`}
                           target="_blank"
                           rel="noreferrer"
-                          className="inline-flex items-center gap-1 text-xs text-slate-600 dark:text-slate-300 hover:text-[#3B82F6]"
+                          className="inline-flex items-center gap-1 text-xs text-slate-600 dark:text-slate-300 hover:text-[#1259E8]"
                         >
                           <Download className="w-3.5 h-3.5" />
                           <span>PNG</span>
@@ -227,7 +227,7 @@ export function MediaLibraryPage() {
                             onClick={() =>
                               navigate(`/app/templates?articleId=${encodeURIComponent(linkedArticleId)}&lang=${lang}`)
                             }
-                            className="inline-flex items-center gap-1 text-xs text-[#3B82F6] hover:underline"
+                            className="inline-flex items-center gap-1 text-xs text-[#1259E8] hover:underline"
                           >
                             <Layers className="w-3.5 h-3.5" />
                             <span>Edit</span>
@@ -263,15 +263,15 @@ export function MediaLibraryPage() {
       {/* Fullscreen Preview Modal */}
       {previewItem && previewItem.url && (
         <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-[#0F1624] border border-slate-200 dark:border-[#1F2A40] rounded-2xl max-w-2xl w-full overflow-hidden shadow-2xl">
-            <div className="px-4 py-3 border-b border-slate-200 dark:border-[#1F2A40] flex items-center justify-between gap-4">
+          <div className="bg-white dark:bg-[#0D1B36] border border-slate-200 dark:border-[#1E325C] rounded-2xl max-w-2xl w-full overflow-hidden shadow-2xl">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-[#1E325C] flex items-center justify-between gap-4">
               <div className="min-w-0">
                 <h3 className="text-sm font-semibold truncate">{previewItem.title}</h3>
                 <p className="text-[11px] text-slate-500 font-mono">{previewItem.dimensions} · {previewItem.fileSize}</p>
               </div>
               <button
                 onClick={() => setPreviewItem(null)}
-                className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#151E30]"
+                className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#132548]"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -284,14 +284,14 @@ export function MediaLibraryPage() {
                 className="max-h-[65vh] w-auto rounded"
               />
             </div>
-            <div className="px-4 py-3 border-t border-slate-200 dark:border-[#1F2A40] flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="px-4 py-3 border-t border-slate-200 dark:border-[#1E325C] flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="text-slate-500 truncate">{previewItem.attribution || previewItem.license}</span>
               <a
                 href={previewItem.url}
                 download={`${previewItem.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40)}.png`}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#3B82F6] text-white font-semibold hover:bg-[#2563EB]"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1259E8] text-white font-semibold hover:bg-[#0F49BD]"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Download PNG</span>

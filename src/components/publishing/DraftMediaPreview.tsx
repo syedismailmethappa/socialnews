@@ -27,13 +27,13 @@ export function DraftMediaPreview({ mediaItems = [], postType, fallbackUrl, comp
   if (compact) {
     if (!current?.url || loadError) {
       return (
-        <div className="w-12 h-16 rounded-lg bg-slate-100 dark:bg-[#151E30] border border-slate-200 dark:border-[#1F2A40] flex items-center justify-center shrink-0 text-slate-400">
+        <div className="w-12 h-16 rounded-lg bg-slate-100 dark:bg-[#132548] border border-slate-200 dark:border-[#1E325C] flex items-center justify-center shrink-0 text-slate-400">
           {postType === 'reel' ? <Film className="w-4 h-4" /> : postType === 'carousel' ? <Layers className="w-4 h-4" /> : <ImageIcon className="w-4 h-4" />}
         </div>
       );
     }
     return (
-      <div className="w-12 h-16 rounded-lg overflow-hidden bg-slate-950 border border-slate-200 dark:border-[#1F2A40] shrink-0 relative">
+      <div className="w-12 h-16 rounded-lg overflow-hidden bg-slate-950 border border-slate-200 dark:border-[#1E325C] shrink-0 relative">
         {isVideo ? (
           <>
             <video
@@ -78,7 +78,7 @@ export function DraftMediaPreview({ mediaItems = [], postType, fallbackUrl, comp
 
   return (
     <div className="space-y-2">
-      <div className="rounded-xl overflow-hidden bg-slate-950 border border-slate-200 dark:border-[#1F2A40] flex items-center justify-center max-h-[380px]">
+      <div className="rounded-xl overflow-hidden bg-slate-950 border border-slate-200 dark:border-[#1E325C] flex items-center justify-center max-h-[380px]">
         {isVideo ? (
           <video
             key={current.url}
@@ -112,8 +112,8 @@ export function DraftMediaPreview({ mediaItems = [], postType, fallbackUrl, comp
               }}
               className={`px-2.5 py-1 rounded-md text-xs border transition shrink-0 ${
                 idx === activeIndex
-                  ? 'border-[#3B82F6] bg-[#3B82F6]/10 text-[#3B82F6] font-medium'
-                  : 'border-slate-200 dark:border-[#1F2A40] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                  ? 'border-[#1259E8] bg-[#1259E8]/10 text-[#1259E8] font-medium'
+                  : 'border-slate-200 dark:border-[#1E325C] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
               }`}
             >
               Slide {idx + 1}

@@ -346,7 +346,7 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
   };
 
   return (
-    <div className="px-6 py-4 border-b border-slate-200 dark:border-[#1F2A40] bg-slate-50/70 dark:bg-[#090D16] space-y-3">
+    <div className="px-6 py-4 border-b border-slate-200 dark:border-[#1E325C] bg-slate-50/70 dark:bg-[#081225] space-y-3">
       {/* Summary Row */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-100">
@@ -369,28 +369,28 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
               type="button"
               disabled={busy !== null}
               onClick={() => void handleDiscoverLicensed()}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-[#151E30] disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-300 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-[#132548] disabled:opacity-50"
             >
               {busy === 'discover' ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#3B82F6]" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1259E8]" />
               ) : (
-                <Search className="w-3.5 h-3.5 text-[#3B82F6]" />
+                <Search className="w-3.5 h-3.5 text-[#1259E8]" />
               )}
               <span>Find Licensed Photo</span>
             </button>
             <button
               type="button"
               onClick={() => setOpenSection(openSection === 'replace' ? 'none' : 'replace')}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-[#151E30]"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-300 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-[#132548]"
             >
-              <ImagePlus className="w-3.5 h-3.5 text-[#3B82F6]" />
+              <ImagePlus className="w-3.5 h-3.5 text-[#1259E8]" />
               <span>Replace Photo / Upload</span>
             </button>
             <button
               type="button"
               disabled={!hasPhoto}
               onClick={() => setOpenSection(openSection === 'permission' ? 'none' : 'permission')}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-[#151E30] disabled:opacity-45"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-300 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-[#132548] disabled:opacity-45"
             >
               <FileCheck2 className="w-3.5 h-3.5 text-emerald-500" />
               <span>Record Permission</span>
@@ -398,7 +398,7 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
             <button
               type="button"
               onClick={() => setOpenSection(openSection === 'text_only' ? 'none' : 'text_only')}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-[#151E30]"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-300 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-[#132548]"
             >
               <FileText className="w-3.5 h-3.5 text-sky-500" />
               <span>{article.textOnlyApproved ? 'Text-Only Settings' : 'Text-Only Coverage'}</span>
@@ -410,7 +410,7 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
                 setOpenSection(next);
                 if (next === 'audit') void loadAudit();
               }}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 dark:border-[#1F2A40] text-[11px] text-slate-500 hover:bg-slate-100 dark:hover:bg-[#151E30]"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 dark:border-[#1E325C] text-[11px] text-slate-500 hover:bg-slate-100 dark:hover:bg-[#132548]"
               title="Image rights audit log"
             >
               <History className="w-3.5 h-3.5" />
@@ -443,7 +443,7 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
                   href={article.imageUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="text-[#3B82F6] shrink-0"
+                  className="text-[#1259E8] shrink-0"
                   title="Open image URL"
                 >
                   <ExternalLink className="w-3 h-3" />
@@ -461,7 +461,7 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
               href={article.imageSourcePageUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 font-mono text-[10px] text-[#3B82F6] hover:underline truncate"
+              className="inline-flex items-center gap-1 font-mono text-[10px] text-[#1259E8] hover:underline truncate"
             >
               <span className="truncate">{article.imageSourcePageUrl}</span>
               <ExternalLink className="w-3 h-3 shrink-0" />
@@ -475,7 +475,7 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
               href={article.imageLicenseUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 font-mono text-[10px] text-[#3B82F6] hover:underline truncate"
+              className="inline-flex items-center gap-1 font-mono text-[10px] text-[#1259E8] hover:underline truncate"
             >
               <span className="truncate">{article.imageLicenseUrl}</span>
               <ExternalLink className="w-3 h-3 shrink-0" />
@@ -505,21 +505,21 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
 
       {/* Replace Photo / Upload Licensed Photo */}
       {openSection === 'replace' && (
-        <div className="rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-3.5 space-y-3">
+        <div className="rounded-lg border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-3.5 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <p className="text-xs font-semibold">Replace Photo / Upload Licensed Photo</p>
-            <div className="inline-flex rounded-md border border-slate-200 dark:border-[#1F2A40] p-0.5 text-[11px]">
+            <div className="inline-flex rounded-md border border-slate-200 dark:border-[#1E325C] p-0.5 text-[11px]">
               <button
                 type="button"
                 onClick={() => setReplaceTab('upload')}
-                className={`px-2 py-0.5 rounded ${replaceTab === 'upload' ? 'bg-[#3B82F6] text-white' : 'text-slate-500'}`}
+                className={`px-2 py-0.5 rounded ${replaceTab === 'upload' ? 'bg-[#1259E8] text-white' : 'text-slate-500'}`}
               >
                 Upload file
               </button>
               <button
                 type="button"
                 onClick={() => setReplaceTab('url')}
-                className={`px-2 py-0.5 rounded ${replaceTab === 'url' ? 'bg-[#3B82F6] text-white' : 'text-slate-500'}`}
+                className={`px-2 py-0.5 rounded ${replaceTab === 'url' ? 'bg-[#1259E8] text-white' : 'text-slate-500'}`}
               >
                 HTTPS URL
               </button>
@@ -535,13 +535,13 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
               value={replaceCredit}
               onChange={(e) => setReplaceCredit(e.target.value)}
               placeholder="Optional photo credit / photographer"
-              className="rounded-md border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-[11px]"
+              className="rounded-md border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-[11px]"
             />
             <input
               value={replaceNote}
               onChange={(e) => setReplaceNote(e.target.value)}
               placeholder="Optional editorial note"
-              className="rounded-md border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-[11px]"
+              className="rounded-md border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-[11px]"
             />
           </div>
 
@@ -561,7 +561,7 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
                 type="button"
                 disabled={busy !== null}
                 onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#3B82F6] text-white text-[11px] font-medium disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#1259E8] text-white text-[11px] font-medium disabled:opacity-50"
               >
                 {busy === 'upload' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
                 <span>{busy === 'upload' ? 'Uploading…' : 'Choose PNG / JPEG / WebP'}</span>
@@ -574,13 +574,13 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
                 value={replaceUrl}
                 onChange={(e) => setReplaceUrl(e.target.value)}
                 placeholder="https://example.com/licensed-news-photo.jpg"
-                className="flex-1 rounded-md border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-[11px] font-mono"
+                className="flex-1 rounded-md border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-[11px] font-mono"
               />
               <button
                 type="button"
                 disabled={busy !== null || !replaceUrl.trim()}
                 onClick={() => void handleReplaceUrl()}
-                className="px-3 py-1.5 rounded-md bg-[#3B82F6] text-white text-[11px] font-medium disabled:opacity-50"
+                className="px-3 py-1.5 rounded-md bg-[#1259E8] text-white text-[11px] font-medium disabled:opacity-50"
               >
                 {busy === 'replace-url' ? 'Saving…' : 'Replace'}
               </button>
@@ -591,7 +591,7 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
 
       {/* Record Image Permission */}
       {openSection === 'permission' && (
-        <div className="rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-3.5 space-y-3">
+        <div className="rounded-lg border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-3.5 space-y-3">
           <p className="text-xs font-semibold">Record Image Permission</p>
           <div className="grid sm:grid-cols-2 gap-2.5">
             <div>
@@ -599,7 +599,7 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
               <select
                 value={licenseType}
                 onChange={(e) => setLicenseType(e.target.value)}
-                className="w-full rounded-md border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-2.5 py-1.5 text-[11px]"
+                className="w-full rounded-md border border-slate-300 dark:border-[#1E325C] bg-white dark:bg-[#081225] px-2.5 py-1.5 text-[11px]"
               >
                 {LICENSE_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -614,7 +614,7 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
                 value={attribution}
                 onChange={(e) => setAttribution(e.target.value)}
                 placeholder="e.g. Photo by Jane Doe / Reuters"
-                className="w-full rounded-md border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-[11px]"
+                className="w-full rounded-md border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-[11px]"
               />
             </div>
             <div className="sm:col-span-2">
@@ -623,7 +623,7 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
                 value={evidence}
                 onChange={(e) => setEvidence(e.target.value)}
                 placeholder="e.g. https://commons.wikimedia.org/wiki/File:... or Email permission ref #4821"
-                className="w-full rounded-md border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-[11px]"
+                className="w-full rounded-md border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-[11px]"
               />
             </div>
             <div className="sm:col-span-2">
@@ -632,7 +632,7 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
                 value={rightsNote}
                 onChange={(e) => setRightsNote(e.target.value)}
                 placeholder="Any usage restrictions or expiration notes"
-                className="w-full rounded-md border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-[11px]"
+                className="w-full rounded-md border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-[11px]"
               />
             </div>
           </div>
@@ -672,7 +672,7 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
 
       {/* Text-Only Coverage */}
       {openSection === 'text_only' && (
-        <div className="rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-3.5 space-y-3">
+        <div className="rounded-lg border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-3.5 space-y-3">
           <p className="text-xs font-semibold">Text-Only News Coverage</p>
           <p className="text-[11px] text-slate-500">
             Approve text-only publishing only when an authorized photograph is unavailable for this story.
@@ -681,7 +681,7 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
             value={textOnlyReason}
             onChange={(e) => setTextOnlyReason(e.target.value)}
             placeholder="Reason (e.g. No licensed press photo available from official source)"
-            className="w-full rounded-md border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-[11px]"
+            className="w-full rounded-md border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-[11px]"
           />
           <label className="inline-flex items-start gap-2 text-[11px] text-slate-700 dark:text-slate-200 cursor-pointer">
             <input
@@ -707,7 +707,7 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
                 type="button"
                 disabled={busy !== null}
                 onClick={() => void handleTextOnly(false)}
-                className="px-3 py-1.5 rounded-md border border-slate-300 dark:border-[#1F2A40] text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#151E30] disabled:opacity-50"
+                className="px-3 py-1.5 rounded-md border border-slate-300 dark:border-[#1E325C] text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#132548] disabled:opacity-50"
               >
                 Clear Text-Only Approval
               </button>
@@ -718,7 +718,7 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
 
       {/* Audit History */}
       {openSection === 'audit' && (
-        <div className="rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-3 space-y-2">
+        <div className="rounded-lg border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-3 space-y-2">
           <p className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">Image Rights Audit History</p>
           {auditLoading ? (
             <p className="text-[11px] text-slate-500 flex items-center gap-1.5">
@@ -727,7 +727,7 @@ export function ImageRightsPanel({ article, isDemoMode, onArticleUpdated }: Imag
           ) : auditEntries.length === 0 ? (
             <p className="text-[11px] text-slate-500">No image rights changes recorded yet.</p>
           ) : (
-            <ul className="divide-y divide-slate-200 dark:divide-[#1F2A40] text-[11px]">
+            <ul className="divide-y divide-slate-200 dark:divide-[#1E325C] text-[11px]">
               {auditEntries.slice(0, 12).map((entry) => (
                 <li key={entry.id} className="py-1.5 flex flex-wrap items-center justify-between gap-2">
                   <span className="font-medium text-slate-700 dark:text-slate-200">

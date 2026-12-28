@@ -36,6 +36,7 @@ import {
 } from '../components/templateStudio/buildFabricLayout';
 import {
   FORMAT_DIMENSIONS,
+  ISMANEWS_V2_TEMPLATES,
   NEWS_TEMPLATES_10,
   isLightHex,
   selectTemplateForCategory,
@@ -122,13 +123,26 @@ export function TemplateStudioPage() {
     upsertTemplate,
     removeTemplateLocal,
     upsertArticle,
+    workspaces,
+    activeWorkspaceId,
     addMediaAsset,
   } = useAppStore();
 
-  const availableTemplates = useMemo(
-    () => (templates.length > 0 ? templates : NEWS_TEMPLATES_10),
-    [templates]
-  );
+  const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0];
+  const canManageActivation =
+    !isDemoMode &&
+    Boolean(
+      activeWorkspace &&
+        (activeWorkspace.role?.toLowerCase() === 'owner' ||
+          activeWorkspace.role?.toLowerCase() === 'admin')
+    );
+
+  const availableTemplates = useMemo(() => {
+    const base = templates.length > 0 ? templates : NEWS_TEMPLATES_10;
+    const seenNames = new Set(base.map((t) => t.name.toLowerCase()));
+    const missingV2 = ISMANEWS_V2_TEMPLATES.filter((t) => !seenNames.has(t.name.toLowerCase()));
+    return [...base, ...missingV2];
+  }, [templates]);
 
   const queryArticleId = searchParams.get('articleId') || '';
   const queryLang = (searchParams.get('lang') as LanguageCode) || '';
@@ -167,6 +181,29 @@ export function TemplateStudioPage() {
   const [showLogo, setShowLogo] = useState(activeTemplate.showLogo ?? true);
   const [showDate, setShowDate] = useState(activeTemplate.showDate ?? true);
   const [showSource, setShowSource] = useState(activeTemplate.showSource ?? true);
+  const [showBreakingLabel, setShowBreakingLabel] = useState(
+    activeTemplate.showBreakingLabel ?? activeTemplate.category === 'breaking'
+  );
+  const [logoPlacement, setLogoPlacement] = useState<'top_left' | 'top_right' | 'top_center'>(
+    activeTemplate.logoPlacement || 'top_left'
+  );
+  const [photoCrop, setPhotoCrop] = useState<'center' | 'top' | 'bottom' | 'face_bias'>(
+    activeTemplate.photoCrop || 'center'
+  );
+  const [subtitleStyle, setSubtitleStyle] = useState<'clean_box' | 'minimal_shadow' | 'high_contrast'>(
+    activeTemplate.subtitleStyle || 'clean_box'
+  );
+  const [transitionStyle, setTransitionStyle] = useState<'crossfade' | 'slide' | 'fade' | 'cut'>(
+    activeTemplate.transitionStyle || 'crossfade'
+  );
+  const [introOutroStyle, setIntroOutroStyle] = useState<'broadcast_sting' | 'minimal_fade' | 'none'>(
+    activeTemplate.introOutroStyle || 'broadcast_sting'
+  );
+  const [footerAttribution, setFooterAttribution] = useState(
+    activeTemplate.footerAttribution || 'IsmaNEWS · Verified Source'
+  );
+  const [activating, setActivating] = useState(false);
+  const [rollingBackVersion, setRollingBackVersion] = useState<number | null>(null);
   const [showSafeGuides, setShowSafeGuides] = useState(false);
 
   // Canvas viewport & zoom state (scales CSS wrapper ONLY — never mutates Fabric object coordinates)
@@ -247,6 +284,13 @@ export function TemplateStudioPage() {
       setShowLogo(tpl.showLogo ?? true);
       setShowDate(tpl.showDate ?? true);
       setShowSource(tpl.showSource ?? true);
+      setShowBreakingLabel(tpl.showBreakingLabel ?? tpl.category === 'breaking');
+      setLogoPlacement(tpl.logoPlacement || 'top_left');
+      setPhotoCrop(tpl.photoCrop || 'center');
+      setSubtitleStyle(tpl.subtitleStyle || 'clean_box');
+      setTransitionStyle(tpl.transitionStyle || 'crossfade');
+      setIntroOutroStyle(tpl.introOutroStyle || 'broadcast_sting');
+      setFooterAttribution(tpl.footerAttribution || 'IsmaNEWS · Verified Source');
       if (!preserveArticleText) {
         setBadgeText(tpl.badgeText || tpl.category.replace(/_/g, ' ').toUpperCase());
         setKickerText(tpl.kickerText);
@@ -689,6 +733,13 @@ export function TemplateStudioPage() {
     safeMargin: 72,
     headlineSample: headlineText,
     summarySample: summaryText,
+    showBreakingLabel,
+    logoPlacement,
+    photoCrop,
+    subtitleStyle,
+    transitionStyle,
+    introOutroStyle,
+    footerAttribution,
     fabricObjects: fabricRef.current ? fabricRef.current.toJSON() : undefined,
   });
 
@@ -777,6 +828,60 @@ export function TemplateStudioPage() {
       toast.error(extractApiError(err, 'Failed to load version history.').message);
     } finally {
       setVersionsLoading(false);
+    }
+  };
+
+  const handleToggleActivateTemplate = async () => {
+    const nextActive = !(activeTemplate.isActive ?? !activeTemplate.templateSuite);
+    if (isDemoMode || activeTemplate.id.startsWith('preset-') || activeTemplate.id.startsWith('v2-')) {
+      toast.info('Save or load this template from a connected Django workspace to activate it for future posts.');
+      return;
+    }
+    if (!canManageActivation) {
+      toast.error('Only Workspace Owners and Admins can activate or deactivate broadcast templates.');
+      return;
+    }
+    setActivating(true);
+    try {
+      const resp = await newspilotApi.templates.activate(activeTemplate.id, nextActive);
+      const data = resp.data as { is_active?: boolean };
+      upsertTemplate({ ...activeTemplate, isActive: Boolean(data?.is_active ?? nextActive) });
+      toast.success(
+        nextActive
+          ? `"${activeTemplate.name}" activated for future content only.`
+          : `"${activeTemplate.name}" set inactive. Published content is unchanged.`
+      );
+    } catch (err) {
+      toast.error(extractApiError(err, 'Failed to update template activation status.').message);
+    } finally {
+      setActivating(false);
+    }
+  };
+
+  const handleRollbackVersion = async (versionNumber: number) => {
+    if (isDemoMode || activeTemplate.isSystemPreset || activeTemplate.id.startsWith('preset-') || activeTemplate.id.startsWith('v2-')) {
+      toast.info('Rollback requires a saved workspace template.');
+      return;
+    }
+    if (!canManageActivation) {
+      toast.error('Only Workspace Owners and Admins can roll back templates.');
+      return;
+    }
+    setRollingBackVersion(versionNumber);
+    try {
+      const resp = await newspilotApi.templates.rollback(activeTemplate.id, versionNumber);
+      const data = resp.data as { template?: Record<string, unknown>; new_version?: number };
+      if (data.template) {
+        const mapped = mapApiTemplate(data.template);
+        upsertTemplate(mapped);
+        applyTemplateToStyle(mapped, Boolean(loadedArticle));
+      }
+      setVersionsOpen(false);
+      toast.success(`Rolled back to v${versionNumber} (saved as v${data.new_version ?? '?'} for future content only).`);
+    } catch (err) {
+      toast.error(extractApiError(err, 'Failed to roll back template version.').message);
+    } finally {
+      setRollingBackVersion(null);
     }
   };
 
@@ -916,16 +1021,36 @@ export function TemplateStudioPage() {
         <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={handleLoadVersions}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#151E30]"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#132548]"
           >
             <History className="w-3.5 h-3.5" />
             <span>Versions</span>
           </button>
-          {!isDemoMode && !activeTemplate.isSystemPreset && !activeTemplate.id.startsWith('preset-') && (
+          {canManageActivation && !activeTemplate.id.startsWith('preset-') && !activeTemplate.id.startsWith('v2-') && (
+            <button
+              disabled={activating}
+              onClick={() => void handleToggleActivateTemplate()}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-semibold disabled:opacity-60 ${
+                activeTemplate.isActive === false
+                  ? 'border-emerald-500/40 bg-emerald-600 text-white hover:bg-emerald-700'
+                  : 'border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#132548]'
+              }`}
+              title="Applies to future content only. Never alters published posts."
+            >
+              <span>
+                {activating
+                  ? 'Updating…'
+                  : activeTemplate.isActive === false
+                  ? 'Activate (future posts)'
+                  : 'Set Inactive'}
+              </span>
+            </button>
+          )}
+          {!isDemoMode && !activeTemplate.isSystemPreset && !activeTemplate.id.startsWith('preset-') && !activeTemplate.id.startsWith('v2-') && (
             <button
               disabled={saving}
               onClick={() => void handleDeleteTemplate()}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-red-500/25 text-red-600 dark:text-red-400 text-xs font-medium hover:bg-red-500/10 disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#F01832]/30 text-[#F01832] dark:text-[#FF5B6E] text-xs font-medium hover:bg-[#F01832]/10 disabled:opacity-60"
             >
               <Trash2 className="w-3.5 h-3.5" />
               <span>Delete</span>
@@ -934,7 +1059,7 @@ export function TemplateStudioPage() {
           <button
             disabled={saving}
             onClick={() => void handleSaveTemplate()}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#151E30] disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#132548] disabled:opacity-60"
           >
             <Save className="w-3.5 h-3.5" />
             <span>
@@ -948,14 +1073,14 @@ export function TemplateStudioPage() {
           <button
             disabled={renderingPreview}
             onClick={() => void handleServerRenderPreview()}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#151E30] disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#132548] disabled:opacity-60"
           >
             <Eye className="w-3.5 h-3.5" />
             <span>{renderingPreview ? 'Rendering…' : 'Server PNG'}</span>
           </button>
           <button
             onClick={handleExportClientPng}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#151E30]"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#132548]"
           >
             <Download className="w-3.5 h-3.5" />
             <span>Export PNG</span>
@@ -970,7 +1095,7 @@ export function TemplateStudioPage() {
                 ? 'Approve sensitive article in Editorial Newsroom first'
                 : 'Render via Django Pillow and upload to Cloudinary as a draft'
             }
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold hover:bg-[#2563EB] disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#1259E8] text-white text-xs font-semibold hover:bg-[#0F49BD] disabled:opacity-50"
           >
             <CloudUpload className="w-3.5 h-3.5" />
             <span>{generating ? 'Generating…' : 'Generate & Save'}</span>
@@ -979,13 +1104,13 @@ export function TemplateStudioPage() {
       </div>
 
       {/* Article source bar */}
-      <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-3.5 flex flex-wrap items-center justify-between gap-3">
+      <div className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-3.5 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[260px]">
-          <Newspaper className="w-4 h-4 text-[#3B82F6] shrink-0" />
+          <Newspaper className="w-4 h-4 text-[#1259E8] shrink-0" />
           <select
             value={selectedArticleId}
             onChange={(e) => handleSelectArticle(e.target.value)}
-            className="flex-1 min-w-[200px] max-w-md rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[#3B82F6]"
+            className="flex-1 min-w-[200px] max-w-md rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[#1259E8]"
           >
             <option value="">Template preview (no article linked)</option>
             {articles.map((art) => (
@@ -995,14 +1120,14 @@ export function TemplateStudioPage() {
             ))}
           </select>
 
-          <div className="flex items-center gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-[#090D16] border border-slate-200 dark:border-[#1F2A40]">
+          <div className="flex items-center gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-[#081225] border border-slate-200 dark:border-[#1E325C]">
             {(['en', 'ta', 'hi'] as LanguageCode[]).map((lang) => (
               <button
                 key={lang}
                 onClick={() => setLanguage(lang)}
                 className={`px-2.5 py-1 rounded text-[11px] font-semibold uppercase ${
                   language === lang
-                    ? 'bg-white dark:bg-[#151E30] text-slate-900 dark:text-white shadow-sm'
+                    ? 'bg-white dark:bg-[#132548] text-slate-900 dark:text-white shadow-sm'
                     : 'text-slate-500'
                 }`}
               >
@@ -1016,7 +1141,7 @@ export function TemplateStudioPage() {
 
         <div className="flex items-center gap-3 text-xs">
           {lastGeneratedAssetId && (
-            <Link to="/app/media" className="text-[#3B82F6] hover:underline font-medium">
+            <Link to="/app/media" className="text-[#1259E8] hover:underline font-medium">
               View in Media Library →
             </Link>
           )}
@@ -1049,7 +1174,7 @@ export function TemplateStudioPage() {
       {/* Main 3-Column Studio Workspace */}
       <div className="grid lg:grid-cols-12 gap-5 items-start">
         {/* Left: Template Library (10 presets + workspace copies) */}
-        <div className="lg:col-span-3 rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-3 max-h-[760px] overflow-y-auto space-y-1.5">
+        <div className="lg:col-span-3 rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-3 max-h-[760px] overflow-y-auto space-y-1.5">
           <p className="px-2 py-1 text-xs font-semibold text-slate-500">
             News templates ({availableTemplates.length})
           </p>
@@ -1061,8 +1186,8 @@ export function TemplateStudioPage() {
                 onClick={() => handleSelectTemplate(tpl)}
                 className={`w-full text-left px-3 py-2.5 rounded-lg text-xs transition-colors border ${
                   active
-                    ? 'border-[#3B82F6]/50 bg-[#3B82F6]/10 text-[#1D4ED8] dark:text-[#60A5FA] font-semibold'
-                    : 'border-transparent text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#151E30]'
+                    ? 'border-[#1259E8]/50 bg-[#1259E8]/10 text-[#1D4ED8] dark:text-[#60A5FA] font-semibold'
+                    : 'border-transparent text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#132548]'
                 }`}
               >
                 <div className="flex items-center gap-2">
@@ -1075,6 +1200,7 @@ export function TemplateStudioPage() {
                 <div className="text-[11px] opacity-65 mt-0.5 font-mono pl-4">
                   {tpl.format} · {tpl.language.toUpperCase()} · v{tpl.version}
                   {tpl.isSystemPreset ? ' · preset' : ''}
+                  {tpl.isActive === false ? ' · inactive' : ''}
                 </div>
               </button>
             );
@@ -1084,13 +1210,13 @@ export function TemplateStudioPage() {
         {/* Center: Toolbar + Exact 1080×1350 Scaled Fabric.js Preview */}
         <div className="lg:col-span-6 space-y-3">
           {/* Canvas Toolbar */}
-          <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] px-3 py-2 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1">
               <button
                 title="Undo"
                 disabled={!historyMeta.canUndo}
                 onClick={() => void handleUndo()}
-                className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#151E30] disabled:opacity-35"
+                className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#132548] disabled:opacity-35"
               >
                 <Undo2 className="w-3.5 h-3.5" />
               </button>
@@ -1098,15 +1224,15 @@ export function TemplateStudioPage() {
                 title="Redo"
                 disabled={!historyMeta.canRedo}
                 onClick={() => void handleRedo()}
-                className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#151E30] disabled:opacity-35"
+                className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#132548] disabled:opacity-35"
               >
                 <Redo2 className="w-3.5 h-3.5" />
               </button>
-              <span className="w-px h-4 bg-slate-200 dark:bg-[#1F2A40] mx-1" />
+              <span className="w-px h-4 bg-slate-200 dark:bg-[#1E325C] mx-1" />
               <button
                 title="Add editable text layer"
                 onClick={handleAddText}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-[#151E30]"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-[#132548]"
               >
                 <Type className="w-3.5 h-3.5" />
                 <span>Text</span>
@@ -1116,8 +1242,8 @@ export function TemplateStudioPage() {
                 onClick={() => setShowSafeGuides((v) => !v)}
                 className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium ${
                   showSafeGuides
-                    ? 'bg-[#3B82F6]/15 text-[#3B82F6]'
-                    : 'hover:bg-slate-100 dark:hover:bg-[#151E30]'
+                    ? 'bg-[#1259E8]/15 text-[#1259E8]'
+                    : 'hover:bg-slate-100 dark:hover:bg-[#132548]'
                 }`}
               >
                 <Grid className="w-3.5 h-3.5" />
@@ -1125,26 +1251,26 @@ export function TemplateStudioPage() {
               </button>
               {hasSelection && (
                 <>
-                  <span className="w-px h-4 bg-slate-200 dark:bg-[#1F2A40] mx-1" />
-                  <button title="Align left" onClick={() => handleAlign('left')} className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#151E30]">
+                  <span className="w-px h-4 bg-slate-200 dark:bg-[#1E325C] mx-1" />
+                  <button title="Align left" onClick={() => handleAlign('left')} className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#132548]">
                     <AlignLeft className="w-3.5 h-3.5" />
                   </button>
-                  <button title="Align center" onClick={() => handleAlign('center')} className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#151E30]">
+                  <button title="Align center" onClick={() => handleAlign('center')} className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#132548]">
                     <AlignCenter className="w-3.5 h-3.5" />
                   </button>
-                  <button title="Align right" onClick={() => handleAlign('right')} className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#151E30]">
+                  <button title="Align right" onClick={() => handleAlign('right')} className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#132548]">
                     <AlignRight className="w-3.5 h-3.5" />
                   </button>
-                  <button title="Bring forward" onClick={() => handleLayerOrder('forward')} className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#151E30]">
+                  <button title="Bring forward" onClick={() => handleLayerOrder('forward')} className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#132548]">
                     <ChevronUp className="w-3.5 h-3.5" />
                   </button>
-                  <button title="Send backward" onClick={() => handleLayerOrder('backward')} className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#151E30]">
+                  <button title="Send backward" onClick={() => handleLayerOrder('backward')} className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#132548]">
                     <ChevronDown className="w-3.5 h-3.5" />
                   </button>
-                  <button title="Bring to front" onClick={() => handleLayerOrder('front')} className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#151E30]">
+                  <button title="Bring to front" onClick={() => handleLayerOrder('front')} className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#132548]">
                     <ArrowUpToLine className="w-3.5 h-3.5" />
                   </button>
-                  <button title="Send to back" onClick={() => handleLayerOrder('back')} className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#151E30]">
+                  <button title="Send to back" onClick={() => handleLayerOrder('back')} className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#132548]">
                     <ArrowDownToLine className="w-3.5 h-3.5" />
                   </button>
                   <button title="Delete selected layer" onClick={handleDeleteSelected} className="p-1.5 rounded text-red-500 hover:bg-red-500/10">
@@ -1155,16 +1281,16 @@ export function TemplateStudioPage() {
             </div>
 
             <div className="flex items-center gap-1">
-              <button title="Zoom out" onClick={() => setZoomFactor((z) => Math.max(0.5, Number((z - 0.15).toFixed(2))))} className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#151E30]">
+              <button title="Zoom out" onClick={() => setZoomFactor((z) => Math.max(0.5, Number((z - 0.15).toFixed(2))))} className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#132548]">
                 <ZoomOut className="w-3.5 h-3.5" />
               </button>
               <span className="font-mono text-[11px] w-11 text-center tabular-nums">
                 {Math.round(effectiveScale * 100)}%
               </span>
-              <button title="Zoom in" onClick={() => setZoomFactor((z) => Math.min(2, Number((z + 0.15).toFixed(2))))} className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#151E30]">
+              <button title="Zoom in" onClick={() => setZoomFactor((z) => Math.min(2, Number((z + 0.15).toFixed(2))))} className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#132548]">
                 <ZoomIn className="w-3.5 h-3.5" />
               </button>
-              <button title="Fit to viewport" onClick={() => setZoomFactor(1)} className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#151E30]">
+              <button title="Fit to viewport" onClick={() => setZoomFactor(1)} className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#132548]">
                 <Maximize2 className="w-3.5 h-3.5" />
               </button>
             </div>
@@ -1190,7 +1316,7 @@ export function TemplateStudioPage() {
           {/* CSS-Scaled Canvas Container (Fabric internal coords remain 1080×1350!) */}
           <div
             ref={viewportRef}
-            className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-slate-100 dark:bg-[#0B101B] p-5 flex items-center justify-center overflow-auto min-h-[540px]"
+            className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-slate-100 dark:bg-[#0D1B36] p-5 flex items-center justify-center overflow-auto min-h-[540px]"
           >
             <div
               style={{
@@ -1214,12 +1340,12 @@ export function TemplateStudioPage() {
         </div>
 
         {/* Right: Content, Brand, Typography & Selected Layer Inspector */}
-        <div className="lg:col-span-3 rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-4 max-h-[760px] overflow-y-auto space-y-4">
+        <div className="lg:col-span-3 rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-4 max-h-[760px] overflow-y-auto space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="font-display font-semibold text-sm">Properties</h2>
             <button
               onClick={handleApplyBrandColors}
-              className="inline-flex items-center gap-1 text-[11px] text-[#3B82F6] hover:underline font-medium"
+              className="inline-flex items-center gap-1 text-[11px] text-[#1259E8] hover:underline font-medium"
             >
               <RotateCcw className="w-3 h-3" />
               <span>Apply Brand Kit</span>
@@ -1227,8 +1353,8 @@ export function TemplateStudioPage() {
           </div>
 
           {isTextSelected && (
-            <div className="rounded-lg border border-[#3B82F6]/30 bg-[#3B82F6]/5 p-3 space-y-2.5">
-              <p className="text-[11px] font-semibold text-[#3B82F6]">Selected text layer</p>
+            <div className="rounded-lg border border-[#1259E8]/30 bg-[#1259E8]/5 p-3 space-y-2.5">
+              <p className="text-[11px] font-semibold text-[#1259E8]">Selected text layer</p>
               <div className="grid grid-cols-3 gap-2 items-center">
                 <input
                   type="number"
@@ -1236,20 +1362,20 @@ export function TemplateStudioPage() {
                   max={110}
                   value={activeTextFontSize}
                   onChange={(e) => updateActiveTextProp({ fontSize: Number(e.target.value) || 24 })}
-                  className="rounded border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2 py-1 text-xs font-mono"
+                  className="rounded border border-slate-300 dark:border-[#1E325C] bg-transparent px-2 py-1 text-xs font-mono"
                 />
                 <input
                   type="color"
                   value={activeTextColor}
                   onChange={(e) => updateActiveTextProp({ fill: e.target.value })}
-                  className="h-7 w-full rounded border border-slate-300 dark:border-[#1F2A40] bg-transparent"
+                  className="h-7 w-full rounded border border-slate-300 dark:border-[#1E325C] bg-transparent"
                 />
                 <button
                   onClick={() => updateActiveTextProp({ fontWeight: activeTextBold ? 400 : 700 })}
                   className={`py-1 rounded border text-xs font-bold ${
                     activeTextBold
-                      ? 'bg-[#3B82F6] text-white border-[#3B82F6]'
-                      : 'border-slate-300 dark:border-[#1F2A40]'
+                      ? 'bg-[#1259E8] text-white border-[#1259E8]'
+                      : 'border-slate-300 dark:border-[#1E325C]'
                   }`}
                 >
                   B
@@ -1260,7 +1386,7 @@ export function TemplateStudioPage() {
                   <button
                     key={al}
                     onClick={() => updateActiveTextProp({ textAlign: al })}
-                    className="flex-1 py-1 rounded border border-slate-200 dark:border-[#1F2A40] text-[11px] capitalize hover:bg-slate-100 dark:hover:bg-[#151E30]"
+                    className="flex-1 py-1 rounded border border-slate-200 dark:border-[#1E325C] text-[11px] capitalize hover:bg-slate-100 dark:hover:bg-[#132548]"
                   >
                     {al}
                   </button>
@@ -1275,7 +1401,7 @@ export function TemplateStudioPage() {
               <input
                 value={templateName}
                 onChange={(e) => setTemplateName(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-xs"
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-xs"
               />
             </div>
             <div className="grid grid-cols-2 gap-2">
@@ -1284,7 +1410,7 @@ export function TemplateStudioPage() {
                 <select
                   value={format}
                   onChange={(e) => setFormat(e.target.value as ContentTemplate['format'])}
-                  className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2 py-1.5 text-xs font-mono"
+                  className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2 py-1.5 text-xs font-mono"
                 >
                   <option value="1080x1350">1080×1350</option>
                   <option value="1080x1080">1080×1080</option>
@@ -1296,7 +1422,7 @@ export function TemplateStudioPage() {
                 <input
                   value={badgeText}
                   onChange={(e) => setBadgeText(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-xs"
+                  className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-xs"
                 />
               </div>
             </div>
@@ -1305,7 +1431,7 @@ export function TemplateStudioPage() {
               <input
                 value={kickerText}
                 onChange={(e) => setKickerText(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-xs"
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-xs"
               />
             </div>
             <div>
@@ -1314,7 +1440,7 @@ export function TemplateStudioPage() {
                 rows={3}
                 value={headlineText}
                 onChange={(e) => setHeadlineText(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-xs"
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-xs"
               />
             </div>
             <div>
@@ -1323,7 +1449,7 @@ export function TemplateStudioPage() {
                 rows={3}
                 value={summaryText}
                 onChange={(e) => setSummaryText(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-xs"
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-xs"
               />
             </div>
             <div className="grid grid-cols-2 gap-2">
@@ -1332,7 +1458,7 @@ export function TemplateStudioPage() {
                 <input
                   value={dateText}
                   onChange={(e) => setDateText(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-xs"
+                  className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-xs"
                 />
               </div>
               <div>
@@ -1340,7 +1466,7 @@ export function TemplateStudioPage() {
                 <input
                   value={sourceText}
                   onChange={(e) => setSourceText(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-xs"
+                  className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-xs"
                 />
               </div>
             </div>
@@ -1349,7 +1475,7 @@ export function TemplateStudioPage() {
               <input
                 value={brandNameText}
                 onChange={(e) => setBrandNameText(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-xs"
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-xs"
               />
             </div>
             <div>
@@ -1361,11 +1487,11 @@ export function TemplateStudioPage() {
                 value={logoUrl}
                 onChange={(e) => setLogoUrl(e.target.value)}
                 placeholder="https://..."
-                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-xs"
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-xs"
               />
             </div>
 
-            <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-200 dark:border-[#1F2A40]">
+            <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-200 dark:border-[#1E325C]">
               <div>
                 <label className="block text-[11px] text-slate-500 mb-1">Headline size (px)</label>
                 <input
@@ -1374,7 +1500,7 @@ export function TemplateStudioPage() {
                   max={84}
                   value={headlineFontSize}
                   onChange={(e) => setHeadlineFontSize(Number(e.target.value) || 60)}
-                  className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-xs font-mono"
+                  className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-xs font-mono"
                 />
               </div>
               <div>
@@ -1385,7 +1511,7 @@ export function TemplateStudioPage() {
                   max={48}
                   value={summaryFontSize}
                   onChange={(e) => setSummaryFontSize(Number(e.target.value) || 32)}
-                  className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-xs font-mono"
+                  className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-xs font-mono"
                 />
               </div>
             </div>
@@ -1393,15 +1519,15 @@ export function TemplateStudioPage() {
             <div className="grid grid-cols-3 gap-2">
               <div>
                 <label className="block text-[10px] text-slate-500 mb-1">Accent</label>
-                <input type="color" value={accentColor} onChange={(e) => setAccentColor(e.target.value)} className="w-full h-8 rounded border border-slate-300 dark:border-[#1F2A40] bg-transparent" />
+                <input type="color" value={accentColor} onChange={(e) => setAccentColor(e.target.value)} className="w-full h-8 rounded border border-slate-300 dark:border-[#1E325C] bg-transparent" />
               </div>
               <div>
                 <label className="block text-[10px] text-slate-500 mb-1">Background</label>
-                <input type="color" value={bgColor} onChange={(e) => setBgColor(e.target.value)} className="w-full h-8 rounded border border-slate-300 dark:border-[#1F2A40] bg-transparent" />
+                <input type="color" value={bgColor} onChange={(e) => setBgColor(e.target.value)} className="w-full h-8 rounded border border-slate-300 dark:border-[#1E325C] bg-transparent" />
               </div>
               <div>
                 <label className="block text-[10px] text-slate-500 mb-1">Text</label>
-                <input type="color" value={textColor} onChange={(e) => setTextColor(e.target.value)} className="w-full h-8 rounded border border-slate-300 dark:border-[#1F2A40] bg-transparent" />
+                <input type="color" value={textColor} onChange={(e) => setTextColor(e.target.value)} className="w-full h-8 rounded border border-slate-300 dark:border-[#1E325C] bg-transparent" />
               </div>
             </div>
 
@@ -1418,6 +1544,99 @@ export function TemplateStudioPage() {
                 <input type="checkbox" checked={showSource} onChange={(e) => setShowSource(e.target.checked)} />
                 <span>Source</span>
               </label>
+              <label className="inline-flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={showBreakingLabel}
+                  onChange={(e) => setShowBreakingLabel(e.target.checked)}
+                />
+                <span>Breaking label</span>
+              </label>
+            </div>
+
+            {/* IsmaNEWS Broadcast Controls */}
+            <div className="space-y-3 pt-3 border-t border-slate-200 dark:border-[#1E325C]">
+              <p className="text-[11px] font-semibold uppercase tracking-[0.06em] text-slate-500 dark:text-slate-400">
+                Broadcast &amp; Reel Options (Future Posts)
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] text-slate-500 mb-1">Logo placement</label>
+                  <select
+                    value={logoPlacement}
+                    onChange={(e) => setLogoPlacement(e.target.value as 'top_left' | 'top_right' | 'top_center')}
+                    className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2 py-1.5 text-xs"
+                  >
+                    <option value="top_left">Top Left</option>
+                    <option value="top_center">Top Center</option>
+                    <option value="top_right">Top Right</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-500 mb-1">Photo crop</label>
+                  <select
+                    value={photoCrop}
+                    onChange={(e) => setPhotoCrop(e.target.value as 'center' | 'top' | 'bottom' | 'face_bias')}
+                    className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2 py-1.5 text-xs"
+                  >
+                    <option value="center">Center</option>
+                    <option value="face_bias">Face bias (upper)</option>
+                    <option value="top">Top</option>
+                    <option value="bottom">Bottom</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] text-slate-500 mb-1">Subtitle style</label>
+                  <select
+                    value={subtitleStyle}
+                    onChange={(e) => setSubtitleStyle(e.target.value as 'clean_box' | 'minimal_shadow' | 'high_contrast')}
+                    className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2 py-1.5 text-xs"
+                  >
+                    <option value="clean_box">Clean box</option>
+                    <option value="high_contrast">High contrast</option>
+                    <option value="minimal_shadow">Minimal shadow</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-500 mb-1">Transition</label>
+                  <select
+                    value={transitionStyle}
+                    onChange={(e) => setTransitionStyle(e.target.value as 'crossfade' | 'slide' | 'fade' | 'cut')}
+                    className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2 py-1.5 text-xs"
+                  >
+                    <option value="crossfade">Crossfade</option>
+                    <option value="slide">Slide</option>
+                    <option value="fade">Fade</option>
+                    <option value="cut">Cut</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-slate-500 mb-1">Intro / Outro style</label>
+                <select
+                  value={introOutroStyle}
+                  onChange={(e) => setIntroOutroStyle(e.target.value as 'broadcast_sting' | 'minimal_fade' | 'none')}
+                  className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2 py-1.5 text-xs"
+                >
+                  <option value="broadcast_sting">IsmaNEWS broadcast sting</option>
+                  <option value="minimal_fade">Minimal fade</option>
+                  <option value="none">No outro card</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-slate-500 mb-1">Footer attribution</label>
+                <input
+                  value={footerAttribution}
+                  onChange={(e) => setFooterAttribution(e.target.value)}
+                  placeholder="IsmaNEWS · Verified Source"
+                  className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-xs"
+                />
+              </div>
             </div>
           </div>
         </div>
@@ -1426,8 +1645,8 @@ export function TemplateStudioPage() {
       {/* Server-side Pillow PNG Preview Modal */}
       {serverPreview && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-[#0F1624] border border-slate-200 dark:border-[#1F2A40] rounded-2xl max-w-lg w-full overflow-hidden shadow-2xl">
-            <div className="px-4 py-3 border-b border-slate-200 dark:border-[#1F2A40] flex items-center justify-between">
+          <div className="bg-white dark:bg-[#0D1B36] border border-slate-200 dark:border-[#1E325C] rounded-2xl max-w-lg w-full overflow-hidden shadow-2xl">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-[#1E325C] flex items-center justify-between">
               <div>
                 <h3 className="text-sm font-semibold">Django Pillow PNG Preview</h3>
                 <p className="text-[11px] text-slate-500 font-mono">
@@ -1440,19 +1659,19 @@ export function TemplateStudioPage() {
                   URL.revokeObjectURL(serverPreview.url);
                   setServerPreview(null);
                 }}
-                className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#151E30]"
+                className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#132548]"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-4 flex justify-center bg-slate-100 dark:bg-[#090D16] max-h-[70vh] overflow-auto">
+            <div className="p-4 flex justify-center bg-slate-100 dark:bg-[#081225] max-h-[70vh] overflow-auto">
               <img src={serverPreview.url} alt="Server rendered PNG" className="max-h-[60vh] w-auto rounded shadow-lg" />
             </div>
-            <div className="px-4 py-3 border-t border-slate-200 dark:border-[#1F2A40] flex justify-end gap-2">
+            <div className="px-4 py-3 border-t border-slate-200 dark:border-[#1E325C] flex justify-end gap-2">
               <a
                 href={serverPreview.url}
                 download={`ismanews-server-${serverPreview.width}x${serverPreview.height}.png`}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold hover:bg-[#2563EB]"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1259E8] text-white text-xs font-semibold hover:bg-[#0F49BD]"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Download PNG</span>
@@ -1465,10 +1684,10 @@ export function TemplateStudioPage() {
       {/* Template Version History Modal */}
       {versionsOpen && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-[#0F1624] border border-slate-200 dark:border-[#1F2A40] rounded-2xl max-w-md w-full overflow-hidden shadow-2xl">
-            <div className="px-4 py-3 border-b border-slate-200 dark:border-[#1F2A40] flex items-center justify-between">
+          <div className="bg-white dark:bg-[#0D1B36] border border-slate-200 dark:border-[#1E325C] rounded-2xl max-w-md w-full overflow-hidden shadow-2xl">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-[#1E325C] flex items-center justify-between">
               <h3 className="text-sm font-semibold">Saved Versions — {activeTemplate.name}</h3>
-              <button onClick={() => setVersionsOpen(false)} className="p-1 rounded hover:bg-slate-100 dark:hover:bg-[#151E30]">
+              <button onClick={() => setVersionsOpen(false)} className="p-1 rounded hover:bg-slate-100 dark:hover:bg-[#132548]">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -1481,7 +1700,7 @@ export function TemplateStudioPage() {
                 versions.map((v) => (
                   <div
                     key={v.id}
-                    className="rounded-lg border border-slate-200 dark:border-[#1F2A40] p-3 flex items-start justify-between gap-3"
+                    className="rounded-lg border border-slate-200 dark:border-[#1E325C] p-3 flex items-start justify-between gap-3"
                   >
                     <div>
                       <p className="font-mono font-semibold">v{v.version_number}</p>
@@ -1490,23 +1709,40 @@ export function TemplateStudioPage() {
                         {v.created_by_email || 'Editor'} · {formatIstDateOnly(v.created_at)}
                       </p>
                     </div>
-                    <button
-                      onClick={() => {
-                        const cj = v.canvas_json || {};
-                        if (typeof cj.accentColor === 'string') setAccentColor(cj.accentColor);
-                        if (typeof cj.bgColor === 'string') setBgColor(cj.bgColor);
-                        if (typeof cj.textColor === 'string') setTextColor(cj.textColor);
-                        if (typeof cj.kickerText === 'string') setKickerText(cj.kickerText);
-                        if (typeof cj.badgeText === 'string') setBadgeText(cj.badgeText);
-                        if (typeof cj.headlineFontSize === 'number') setHeadlineFontSize(cj.headlineFontSize);
-                        if (typeof cj.summaryFontSize === 'number') setSummaryFontSize(cj.summaryFontSize);
-                        setVersionsOpen(false);
-                        toast.success(`Restored settings from v${v.version_number}.`);
-                      }}
-                      className="text-[#3B82F6] hover:underline font-medium shrink-0"
-                    >
-                      Restore
-                    </button>
+                    <div className="flex flex-col items-end gap-1.5 shrink-0">
+                      <button
+                        onClick={() => {
+                          const cj = v.canvas_json || {};
+                          if (typeof cj.accentColor === 'string') setAccentColor(cj.accentColor);
+                          if (typeof cj.bgColor === 'string') setBgColor(cj.bgColor);
+                          if (typeof cj.textColor === 'string') setTextColor(cj.textColor);
+                          if (typeof cj.kickerText === 'string') setKickerText(cj.kickerText);
+                          if (typeof cj.badgeText === 'string') setBadgeText(cj.badgeText);
+                          if (typeof cj.headlineFontSize === 'number') setHeadlineFontSize(cj.headlineFontSize);
+                          if (typeof cj.summaryFontSize === 'number') setSummaryFontSize(cj.summaryFontSize);
+                          if (typeof cj.logoPlacement === 'string') setLogoPlacement(cj.logoPlacement as 'top_left' | 'top_right' | 'top_center');
+                          if (typeof cj.photoCrop === 'string') setPhotoCrop(cj.photoCrop as 'center' | 'top' | 'bottom' | 'face_bias');
+                          if (typeof cj.subtitleStyle === 'string') setSubtitleStyle(cj.subtitleStyle as 'clean_box' | 'minimal_shadow' | 'high_contrast');
+                          if (typeof cj.transitionStyle === 'string') setTransitionStyle(cj.transitionStyle as 'crossfade' | 'slide' | 'fade' | 'cut');
+                          if (typeof cj.introOutroStyle === 'string') setIntroOutroStyle(cj.introOutroStyle as 'broadcast_sting' | 'minimal_fade' | 'none');
+                          if (typeof cj.footerAttribution === 'string') setFooterAttribution(cj.footerAttribution);
+                          setVersionsOpen(false);
+                          toast.success(`Loaded v${v.version_number} into editor draft.`);
+                        }}
+                        className="text-[#1259E8] dark:text-[#60A5FA] hover:underline font-medium"
+                      >
+                        Load draft
+                      </button>
+                      {canManageActivation && !activeTemplate.isSystemPreset && (
+                        <button
+                          disabled={rollingBackVersion === v.version_number}
+                          onClick={() => void handleRollbackVersion(v.version_number)}
+                          className="text-[#F01832] dark:text-[#FF5B6E] hover:underline font-semibold disabled:opacity-50"
+                        >
+                          {rollingBackVersion === v.version_number ? 'Rolling back…' : 'Rollback'}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ))
               )}

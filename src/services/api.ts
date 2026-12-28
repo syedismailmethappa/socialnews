@@ -351,6 +351,10 @@ export const newspilotApi = {
     update: (id: string, payload: Record<string, unknown>) => apiClient.patch(`/templates/${id}/`, payload),
     remove: (id: string) => apiClient.delete(`/templates/${id}/`),
     versions: (id: string) => apiClient.get(`/templates/${id}/versions/`),
+    activate: (id: string, is_active: boolean) =>
+      apiClient.post(`/templates/${id}/activate/`, { is_active }),
+    rollback: (id: string, version_number: number) =>
+      apiClient.post(`/templates/${id}/rollback/`, { version_number }),
     renderPng: (id: string, payload: Record<string, unknown>) =>
       apiClient.post(`/templates/${id}/render/`, payload, { responseType: 'blob' }),
     previewPng: (id: string, payload: Record<string, unknown>) =>

@@ -155,7 +155,7 @@ export function AutomationBuilderPage() {
         <div className="flex items-center gap-2">
           <button
             onClick={handleValidate}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-xs font-medium"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] text-xs font-medium"
           >
             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
             <span>Validate DAG</span>
@@ -163,7 +163,7 @@ export function AutomationBuilderPage() {
           <button
             disabled={busy || isDemoMode}
             onClick={() => void handleSaveWorkflow()}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-xs font-medium disabled:opacity-45"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] text-xs font-medium disabled:opacity-45"
           >
             <Save className="w-3.5 h-3.5" />
             <span>{busy ? 'Saving…' : 'Save workflow'}</span>
@@ -171,7 +171,7 @@ export function AutomationBuilderPage() {
           <button
             disabled={!backendConnected || isDemoMode || busy}
             onClick={() => void handleRunWorkflow()}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#1259E8] text-white text-xs font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
           >
             <Play className="w-3.5 h-3.5" />
             <span>{isDemoMode ? 'Run disabled (Demo)' : 'Run workflow'}</span>
@@ -179,7 +179,7 @@ export function AutomationBuilderPage() {
         </div>
       </div>
 
-      <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] overflow-hidden bg-white dark:bg-[#090D16] h-[440px]">
+      <div className="rounded-xl border border-slate-200 dark:border-[#1E325C] overflow-hidden bg-white dark:bg-[#081225] h-[440px]">
         <ReactFlow
           nodes={nodes}
           edges={edges}
@@ -199,14 +199,14 @@ export function AutomationBuilderPage() {
       </p>
 
       {/* Editable Daily IST Schedule Table */}
-      <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6">
+      <div className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6">
         <h2 className="font-display font-semibold text-base mb-4">Daily schedule (Asia/Kolkata)</h2>
-        <div className="divide-y divide-slate-100 dark:divide-[#1F2A40]">
+        <div className="divide-y divide-slate-100 dark:divide-[#1E325C]">
           {scheduleSlots.map((slot) => (
             <div key={slot.id} className="py-3 flex items-center justify-between gap-4">
               <div>
                 <p className="text-sm font-medium">
-                  <span className="font-mono text-xs text-[#3B82F6] mr-3 tabular-nums">{slot.timeIst}</span>
+                  <span className="font-mono text-xs text-[#1259E8] mr-3 tabular-nums">{slot.timeIst}</span>
                   {slot.task}
                 </p>
                 <p className="text-xs text-slate-500 mt-0.5">{slot.agent}</p>
@@ -216,7 +216,7 @@ export function AutomationBuilderPage() {
                 className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap ${
                   slot.enabled
                     ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                    : 'bg-slate-200 dark:bg-[#151E30] text-slate-500'
+                    : 'bg-slate-200 dark:bg-[#132548] text-slate-500'
                 }`}
               >
                 {slot.enabled ? 'Enabled' : 'Disabled'}

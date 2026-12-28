@@ -217,7 +217,7 @@ export function SourcesPage() {
       {/* Add Source Form */}
       <form
         onSubmit={handleAdd}
-        className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 grid md:grid-cols-12 gap-4 items-end"
+        className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6 grid md:grid-cols-12 gap-4 items-end"
       >
         <div className="md:col-span-3">
           <label className="block text-xs font-medium text-slate-500 mb-1.5">Source name</label>
@@ -227,7 +227,7 @@ export function SourcesPage() {
             onChange={(e) => setName(e.target.value)}
             placeholder="ISRO Press Feed"
             disabled={submitting}
-            className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm"
+            className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-3 py-2 text-sm"
           />
         </div>
         <div className="md:col-span-3">
@@ -246,7 +246,7 @@ export function SourcesPage() {
             }}
             placeholder="https://feeds.bbci.co.uk/news/world/rss.xml"
             disabled={submitting}
-            className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 font-mono text-xs"
+            className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-3 py-2 font-mono text-xs"
           />
         </div>
         <div className="md:col-span-2">
@@ -255,7 +255,7 @@ export function SourcesPage() {
             value={category}
             onChange={(e) => setCategory(e.target.value)}
             disabled={submitting}
-            className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-2.5 py-2 text-sm"
+            className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-white dark:bg-[#081225] px-2.5 py-2 text-sm"
           >
             <option value="world">World</option>
             <option value="breaking">Breaking</option>
@@ -275,7 +275,7 @@ export function SourcesPage() {
             onChange={(e) => setRegion(e.target.value)}
             placeholder="Global"
             disabled={submitting}
-            className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2 py-2 text-xs"
+            className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2 py-2 text-xs"
           />
         </div>
         <div className="md:col-span-1">
@@ -284,7 +284,7 @@ export function SourcesPage() {
             value={language}
             onChange={(e) => setLanguage(e.target.value as LanguageCode)}
             disabled={submitting}
-            className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-2 py-2 text-sm"
+            className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-white dark:bg-[#081225] px-2 py-2 text-sm"
           >
             <option value="en">EN</option>
             <option value="ta">TA</option>
@@ -295,7 +295,7 @@ export function SourcesPage() {
           <button
             type="submit"
             disabled={submitting}
-            className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 px-4 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold hover:bg-[#2563EB] transition-colors disabled:opacity-60"
+            className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 px-4 rounded-lg bg-[#1259E8] text-white text-xs font-semibold hover:bg-[#0F49BD] transition-colors disabled:opacity-60"
           >
             <Plus className="w-4 h-4" />
             <span>{submitting ? 'Saving…' : 'Add source'}</span>
@@ -304,11 +304,11 @@ export function SourcesPage() {
       </form>
 
       {/* Sources Table */}
-      <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] overflow-hidden">
+      <div className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead>
-              <tr className="border-b border-slate-200 dark:border-[#1F2A40] text-left text-xs text-slate-500">
+              <tr className="border-b border-slate-200 dark:border-[#1E325C] text-left text-xs text-slate-500">
                 <th className="py-3 px-6 font-medium">Publisher</th>
                 <th className="py-3 px-4 font-medium">Region / Lang</th>
                 <th className="py-3 px-4 font-medium">Last fetch (IST)</th>
@@ -316,7 +316,7 @@ export function SourcesPage() {
                 <th className="py-3 px-6 font-medium text-right">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-[#1F2A40]">
+            <tbody className="divide-y divide-slate-100 dark:divide-[#1E325C]">
               {sources.length === 0 ? (
                 <tr>
                   <td colSpan={5} className="py-10 px-6 text-center text-sm text-slate-500">
@@ -328,19 +328,19 @@ export function SourcesPage() {
                   const isEditing = editingId === src.id;
                   const isBusy = busyId === src.id;
                   return (
-                    <tr key={src.id} className="hover:bg-slate-50 dark:hover:bg-[#151E30]/50">
+                    <tr key={src.id} className="hover:bg-slate-50 dark:hover:bg-[#132548]/50">
                       <td className="py-4 px-6">
                         {isEditing ? (
                           <div className="space-y-2 max-w-md">
                             <input
                               value={editName}
                               onChange={(e) => setEditName(e.target.value)}
-                              className="w-full rounded border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-xs font-medium"
+                              className="w-full rounded border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-xs font-medium"
                             />
                             <input
                               value={editUrl}
                               onChange={(e) => setEditUrl(e.target.value)}
-                              className="w-full rounded border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 font-mono text-[11px]"
+                              className="w-full rounded border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 font-mono text-[11px]"
                             />
                           </div>
                         ) : (
@@ -357,7 +357,7 @@ export function SourcesPage() {
                             <select
                               value={editCategory}
                               onChange={(e) => setEditCategory(e.target.value)}
-                              className="rounded border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-1.5 py-1 text-xs"
+                              className="rounded border border-slate-300 dark:border-[#1E325C] bg-white dark:bg-[#081225] px-1.5 py-1 text-xs"
                             >
                               <option value="world">World</option>
                               <option value="breaking">Breaking</option>
@@ -373,12 +373,12 @@ export function SourcesPage() {
                               value={editRegion}
                               onChange={(e) => setEditRegion(e.target.value)}
                               placeholder="Region"
-                              className="w-24 rounded border border-slate-300 dark:border-[#1F2A40] bg-transparent px-1.5 py-1 text-xs"
+                              className="w-24 rounded border border-slate-300 dark:border-[#1E325C] bg-transparent px-1.5 py-1 text-xs"
                             />
                             <select
                               value={editLanguage}
                               onChange={(e) => setEditLanguage(e.target.value as LanguageCode)}
-                              className="rounded border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-1.5 py-1 text-xs"
+                              className="rounded border border-slate-300 dark:border-[#1E325C] bg-white dark:bg-[#081225] px-1.5 py-1 text-xs"
                             >
                               <option value="en">EN</option>
                               <option value="ta">TA</option>
@@ -401,14 +401,14 @@ export function SourcesPage() {
                             <button
                               disabled={isBusy}
                               onClick={() => void handleSaveEdit(src)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#3B82F6] text-white text-xs font-medium disabled:opacity-60"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#1259E8] text-white text-xs font-medium disabled:opacity-60"
                             >
                               <Check className="w-3.5 h-3.5" />
                               <span>Save</span>
                             </button>
                             <button
                               onClick={() => setEditingId(null)}
-                              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md border border-slate-200 dark:border-[#1F2A40] text-xs"
+                              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md border border-slate-200 dark:border-[#1E325C] text-xs"
                             >
                               <X className="w-3.5 h-3.5" />
                             </button>
@@ -418,7 +418,7 @@ export function SourcesPage() {
                             <button
                               disabled={isBusy}
                               onClick={() => void handleTest(src)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-[#1F2A40] text-xs hover:bg-slate-100 dark:hover:bg-[#151E30] disabled:opacity-60"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-[#1E325C] text-xs hover:bg-slate-100 dark:hover:bg-[#132548] disabled:opacity-60"
                             >
                               <Wifi className="w-3.5 h-3.5" />
                               <span>Test</span>
@@ -426,7 +426,7 @@ export function SourcesPage() {
                             <button
                               disabled={isBusy}
                               onClick={() => startEdit(src)}
-                              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md border border-slate-200 dark:border-[#1F2A40] text-xs hover:bg-slate-100 dark:hover:bg-[#151E30] disabled:opacity-60"
+                              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md border border-slate-200 dark:border-[#1E325C] text-xs hover:bg-slate-100 dark:hover:bg-[#132548] disabled:opacity-60"
                               title="Edit source"
                             >
                               <Pencil className="w-3.5 h-3.5" />
@@ -437,7 +437,7 @@ export function SourcesPage() {
                               className={`px-2.5 py-1.5 rounded-md text-xs font-medium disabled:opacity-60 ${
                                 src.enabled
                                   ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                                  : 'bg-slate-200 dark:bg-[#151E30] text-slate-500'
+                                  : 'bg-slate-200 dark:bg-[#132548] text-slate-500'
                               }`}
                             >
                               {src.enabled ? 'Active' : 'Paused'}

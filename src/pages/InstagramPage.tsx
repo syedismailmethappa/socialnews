@@ -74,10 +74,10 @@ export function InstagramPage() {
         </p>
       </div>
 
-      <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-5">
+      <div className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-lg bg-[#3B82F6]/10 text-[#3B82F6] flex items-center justify-center">
+            <div className="w-10 h-10 rounded-lg bg-[#1259E8]/10 text-[#1259E8] flex items-center justify-center">
               <Instagram className="w-5 h-5" />
             </div>
             <div>
@@ -95,14 +95,14 @@ export function InstagramPage() {
           <button
             disabled={!backendConnected || isDemoMode || busy}
             onClick={() => void handleConnect()}
-            className="px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
+            className="px-4 py-2 rounded-lg bg-[#1259E8] text-white text-xs font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
           >
             {busy ? 'Starting OAuth…' : 'Connect with Meta'}
           </button>
         </div>
 
         {instagramAccounts.length > 0 && (
-          <div className="divide-y divide-slate-100 dark:divide-[#1F2A40] pt-4 border-t border-slate-200 dark:border-[#1F2A40]">
+          <div className="divide-y divide-slate-100 dark:divide-[#1E325C] pt-4 border-t border-slate-200 dark:border-[#1E325C]">
             {instagramAccounts.map((acc) => (
               <div key={acc.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -118,7 +118,7 @@ export function InstagramPage() {
                       <button
                         disabled={busy}
                         onClick={() => void handleRefresh(acc.id)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-[#1F2A40] text-xs disabled:opacity-50"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-[#1E325C] text-xs disabled:opacity-50"
                       >
                         <RefreshCw className="w-3 h-3" />
                         <span>Refresh</span>
@@ -139,7 +139,7 @@ export function InstagramPage() {
           </div>
         )}
 
-        <div className="grid sm:grid-cols-2 gap-4 pt-4 border-t border-slate-200 dark:border-[#1F2A40] text-xs">
+        <div className="grid sm:grid-cols-2 gap-4 pt-4 border-t border-slate-200 dark:border-[#1E325C] text-xs">
           <div className="space-y-1">
             <p className="font-semibold text-slate-900 dark:text-slate-100">Instagram Login Scopes</p>
             <p className="font-mono text-slate-500">instagram_business_basic</p>
@@ -159,7 +159,7 @@ export function InstagramPage() {
         </div>
       </div>
 
-      <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-2 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+      <div className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6 space-y-2 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
         <p className="font-semibold text-slate-900 dark:text-slate-100">Meta App Review Checklist</p>
         <p>1. Configure INSTAGRAM_APP_ID, INSTAGRAM_APP_SECRET, and INSTAGRAM_REDIRECT_URI in backend/.env.</p>
         <p>2. Keep INSTAGRAM_LOGIN_MODE consistent with your selected scopes (never mix Facebook Page and Instagram Login token types).</p>

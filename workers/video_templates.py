@@ -381,6 +381,14 @@ def resolve_effective_design(
     if transition_style not in ALLOWED_TRANSITIONS:
         transition_style = "crossfade"
 
+    subtitle_style = str(ds.get("subtitle_style") or "clean_box").strip().lower()
+    if subtitle_style not in ("clean_box", "minimal_shadow", "high_contrast"):
+        subtitle_style = "clean_box"
+
+    intro_outro_style = str(ds.get("intro_outro_style") or "broadcast_sting").strip().lower()
+    if intro_outro_style not in ("broadcast_sting", "minimal_fade", "none"):
+        intro_outro_style = "broadcast_sting"
+
     # Keep Indic default font sizes slightly compact so Tamil/Hindi wrap elegantly
     indic_scale = 0.92 if lang in ("ta", "hi") else 1.0
     default_headline = int(round(tpl.headline_font_size * indic_scale))
@@ -399,7 +407,9 @@ def resolve_effective_design(
         "muted_color": _valid_hex(ds.get("muted_color"), tpl.muted_color),
         "badge_text_color": tpl.badge_text_color,
         "subtitle_bg_color": tpl.subtitle_bg_color,
-        "subtitle_bg_alpha": tpl.subtitle_bg_alpha,
+        "subtitle_bg_alpha": 225 if subtitle_style == "high_contrast" else (110 if subtitle_style == "minimal_shadow" else tpl.subtitle_bg_alpha),
+        "subtitle_style": subtitle_style,
+        "intro_outro_style": intro_outro_style,
         "default_badge": BREAKING_BADGE_BY_LANG.get(lang, tpl.default_badge) if tpl.id == "breaking_news" else (
             tpl.default_badge if tpl.id == "tamil_news" and lang == "ta" else BADGE_DEFAULT_BY_LANG.get(lang, tpl.default_badge)
         ),
@@ -420,7 +430,7 @@ def resolve_effective_design(
         "background_music_url": str(ds.get("background_music_url") or "").strip(),
         "background_music_volume": _clamp_float(ds.get("background_music_volume"), 0.0, 0.30, 0.09),
         "background_image_url": str(ds.get("background_image_url") or "").strip(),
-        "include_closing_card": bool(ds.get("include_closing_card", True)),
+        "include_closing_card": bool(ds.get("include_closing_card", True)) and intro_outro_style != "none",
         "closing_cta_text": str(ds.get("closing_cta_text") or CLOSING_CTA_BY_LANG.get(lang, CLOSING_CTA_BY_LANG["en"])).strip()[:80],
         "scene_image_overrides": ds.get("scene_image_overrides") if isinstance(ds.get("scene_image_overrides"), dict) else {},
     }

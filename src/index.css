@@ -1,21 +1,23 @@
-﻿@import "tailwindcss";
+@import "tailwindcss";
 @import "@xyflow/react/dist/style.css";
 @custom-variant dark (&:where(.dark, .dark *));
 
-
 @theme {
-  --font-display: "Plus Jakarta Sans", "Noto Sans Tamil", "Noto Sans Devanagari", system-ui, sans-serif;
-  --font-sans: "DM Sans", "Noto Sans Tamil", "Noto Sans Devanagari", system-ui, sans-serif;
+  --font-display: "Inter", "Noto Sans Tamil", "Noto Sans Devanagari", system-ui, sans-serif;
+  --font-sans: "Inter", "Noto Sans Tamil", "Noto Sans Devanagari", system-ui, sans-serif;
+  --font-tamil: "Noto Sans Tamil", "Inter", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 
-  --color-obsidian: #090D16;
-  --color-navy: #0F1624;
-  --color-navy-elevated: #151E30;
-  --color-hairline-dark: #1F2A40;
-  --color-electric: #3B82F6;
-  --color-electric-hover: #2563EB;
-  --color-ai-violet: #8B5CF6;
-  --color-breaking: #EF4444;
+  /* IsmaNEWS Broadcast Palette */
+  --color-obsidian: #081225;
+  --color-navy: #0D1B36;
+  --color-navy-elevated: #132548;
+  --color-hairline-dark: #1E325C;
+  --color-electric: #1259E8;
+  --color-electric-hover: #0F49BD;
+  --color-ai-violet: #6366F1;
+  --color-breaking: #F01832;
+  --color-news-white: #F8FAFC;
 }
 
 :root {
@@ -24,39 +26,54 @@
   --np-surface: #FFFFFF;
   --np-surface-alt: #F1F5F9;
   --np-border: #E2E8F0;
-  --np-text: #0F172A;
+  --np-text: #081225;
   --np-text-muted: #475569;
   --np-text-subtle: #64748B;
-  --np-accent: #1D4ED8;
-  --np-accent-soft: #EFF6FF;
+  --np-accent: #1259E8;
+  --np-accent-hover: #0F49BD;
+  --np-accent-soft: rgba(18, 89, 232, 0.08);
+  --np-breaking: #F01832;
+  --np-breaking-soft: rgba(240, 24, 50, 0.08);
 }
 
 .dark {
   color-scheme: dark;
-  --np-bg: #090D16;
-  --np-surface: #0F1624;
-  --np-surface-alt: #151E30;
-  --np-border: #1F2A40;
-  --np-text: #F1F5F9;
+  --np-bg: #081225;
+  --np-surface: #0D1B36;
+  --np-surface-alt: #132548;
+  --np-border: #1E325C;
+  --np-text: #F8FAFC;
   --np-text-muted: #94A3B8;
   --np-text-subtle: #64748B;
   --np-accent: #3B82F6;
-  --np-accent-soft: rgba(59, 130, 246, 0.12);
+  --np-accent-hover: #1259E8;
+  --np-accent-soft: rgba(18, 89, 232, 0.16);
+  --np-breaking: #F01832;
+  --np-breaking-soft: rgba(240, 24, 50, 0.16);
 }
 
 html {
   font-family: var(--font-sans);
   scroll-behavior: smooth;
+  text-rendering: optimizeLegibility;
 }
 
 body {
   background-color: var(--np-bg);
   color: var(--np-text);
   overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
 }
 
 h1, h2, h3, h4, .font-display {
   font-family: var(--font-display);
+}
+
+.font-tamil {
+  font-family: var(--font-tamil);
+  line-height: 1.5;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .tabular-nums {
@@ -66,6 +83,11 @@ h1, h2, h3, h4, .font-display {
 /* Balanced headline containment */
 .text-balance {
   text-wrap: balance;
+}
+
+/* Signature IsmaNEWS broadcast hairline */
+.ismanews-hairline {
+  background: linear-gradient(90deg, #1259E8 0%, #1259E8 62%, #F01832 100%);
 }
 
 /* Subtle custom scrollbars */
@@ -79,12 +101,18 @@ h1, h2, h3, h4, .font-display {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.3);
+  background: rgba(100, 116, 139, 0.32);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(100, 116, 139, 0.5);
+  background: rgba(100, 116, 139, 0.52);
+}
+
+/* Accessible focus outlines */
+:focus-visible {
+  outline: 2px solid #1259E8;
+  outline-offset: 2px;
 }
 
 /* React Flow theme integration */
@@ -93,28 +121,28 @@ h1, h2, h3, h4, .font-display {
 }
 
 .dark .react-flow__background {
-  background-color: #090D16;
+  background-color: #081225;
 }
 
 .dark .react-flow__controls {
-  background: #0F1624;
-  border: 1px solid #1F2A40;
+  background: #0D1B36;
+  border: 1px solid #1E325C;
   border-radius: 8px;
 }
 
 .dark .react-flow__controls-button {
-  background: #0F1624;
-  border-bottom: 1px solid #1F2A40;
+  background: #0D1B36;
+  border-bottom: 1px solid #1E325C;
   fill: #CBD5E1;
 }
 
 .dark .react-flow__controls-button:hover {
-  background: #151E30;
+  background: #132548;
 }
 
 .dark .react-flow__minimap {
-  background: #0F1624;
-  border: 1px solid #1F2A40;
+  background: #0D1B36;
+  border: 1px solid #1E325C;
   border-radius: 8px;
 }
 
@@ -125,4 +153,3 @@ h1, h2, h3, h4, .font-display {
     transition-duration: 0.01ms !important;
   }
 }
-

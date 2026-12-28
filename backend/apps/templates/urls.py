@@ -24,7 +24,11 @@ from apps.workspaces.permissions import WorkspaceScopedQuerySetMixin
 
 from .font_engine import FontRenderingError, get_font_diagnostics
 from .models import ContentTemplate, TemplateVersion
-from .presets import ensure_system_presets, select_preset_for_category
+from .presets import (
+    ensure_system_presets,
+    select_preset_for_category,
+    validate_template_canvas_customization,
+)
 from .renderer import render_news_graphic
 
 
@@ -68,10 +72,31 @@ class TemplateAccessPermission(permissions.BasePermission):
         ).exists()
 
     def has_object_permission(self, request, view, obj):
+        action_name = getattr(view, "action", None)
         if request.method in permissions.SAFE_METHODS and obj.is_system_preset:
             return True
-        if getattr(view, "action", None) in {"render", "preview", "generate", "generate_with_template", "versions"} and obj.is_system_preset:
+        if action_name in {"render", "preview", "generate", "generate_with_template", "versions"} and obj.is_system_preset:
             return True
+        if action_name in {"activate", "rollback"}:
+            # Activation and rollback strictly require Owner or Admin membership in the workspace.
+            if obj.workspace_id is not None:
+                return WorkspaceMember.objects.filter(
+                    workspace_id=obj.workspace_id,
+                    user=request.user,
+                    role__in=[WorkspaceMember.Role.OWNER, WorkspaceMember.Role.ADMIN],
+                ).exists()
+            # System preset activation requires Owner/Admin in the explicitly targeted workspace header.
+            from apps.workspaces.permissions import _extract_request_workspaces
+
+            raw_header, raw_body = _extract_request_workspaces(request)
+            ws_id = _parse_uuid(raw_body or raw_header)
+            if not ws_id:
+                return False
+            return WorkspaceMember.objects.filter(
+                workspace_id=ws_id,
+                user=request.user,
+                role__in=[WorkspaceMember.Role.OWNER, WorkspaceMember.Role.ADMIN],
+            ).exists()
         if obj.workspace_id is None:
             return False
         roles = (
@@ -215,33 +240,117 @@ class ContentTemplateViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet
         ).distinct().order_by("-is_system_preset", "name")
 
     def perform_create(self, serializer):
+        from rest_framework.exceptions import ValidationError
+
         explicit_ws = serializer.validated_data.get("workspace")
         workspace = self.resolve_workspace(explicit_workspace=explicit_ws, require_write_role=True)
-        instance = serializer.save(workspace=workspace, is_system_preset=False, version=1)
+        raw_canvas = serializer.validated_data.get("canvas_json") or {}
+        try:
+            validated_canvas = validate_template_canvas_customization(raw_canvas)
+        except ValueError as exc:
+            raise ValidationError({"canvas_json": str(exc)}) from exc
+        # New custom templates start inactive by default until explicitly activated by Owner/Admin.
+        is_active = bool(serializer.validated_data.get("is_active", False))
+        instance = serializer.save(
+            workspace=workspace,
+            is_system_preset=False,
+            is_active=is_active,
+            canvas_json=validated_canvas,
+            version=1,
+        )
         TemplateVersion.objects.create(
             template=instance,
             version_number=instance.version,
             canvas_json=instance.canvas_json,
-            change_note=self.request.data.get("change_note", "Created via Template Studio"),
+            change_note=str(self.request.data.get("change_note") or "Created via Template Studio")[:255],
             created_by=self.request.user,
         )
 
     def perform_update(self, serializer):
-        if serializer.instance.is_system_preset:
-            from rest_framework.exceptions import PermissionDenied
+        from rest_framework.exceptions import PermissionDenied, ValidationError
 
+        if serializer.instance.is_system_preset:
             raise PermissionDenied("System presets cannot be modified directly. Save a workspace copy instead.")
+        raw_canvas = serializer.validated_data.get("canvas_json", serializer.instance.canvas_json or {})
+        try:
+            validated_canvas = validate_template_canvas_customization(raw_canvas)
+        except ValueError as exc:
+            raise ValidationError({"canvas_json": str(exc)}) from exc
         instance = serializer.save(
             workspace=serializer.instance.workspace,
             is_system_preset=False,
+            canvas_json=validated_canvas,
             version=serializer.instance.version + 1,
         )
         TemplateVersion.objects.create(
             template=instance,
             version_number=instance.version,
             canvas_json=instance.canvas_json,
-            change_note=self.request.data.get("change_note", "Updated via Template Studio"),
+            change_note=str(self.request.data.get("change_note") or "Updated via Template Studio")[:255],
             created_by=self.request.user,
+        )
+
+    @action(detail=True, methods=["post"])
+    def activate(self, request, pk=None):
+        """Toggle template activation for future renders only (Owner/Admin only)."""
+        template = self.get_object()
+        next_active = bool(request.data.get("is_active", True))
+        template.is_active = next_active
+        template.save(update_fields=["is_active", "updated_at"])
+        return Response(
+            {
+                "id": str(template.id),
+                "name": template.name,
+                "is_active": template.is_active,
+                "applies_to": "future_content_only",
+            }
+        )
+
+    @action(detail=True, methods=["post"])
+    def rollback(self, request, pk=None):
+        """Restore a previous TemplateVersion snapshot for future renders only (Owner/Admin only)."""
+        template = self.get_object()
+        if template.is_system_preset:
+            return Response(
+                {"detail": "System presets cannot be rolled back directly."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        raw_version = request.data.get("version_number")
+        try:
+            target_num = int(raw_version)
+        except (TypeError, ValueError):
+            return Response(
+                {"detail": "version_number must be an integer."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        target_version = template.versions.filter(version_number=target_num).first()
+        if not target_version:
+            return Response(
+                {"detail": f"Template version {target_num} not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        try:
+            validated_canvas = validate_template_canvas_customization(target_version.canvas_json or {})
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        template.canvas_json = validated_canvas
+        template.version = template.version + 1
+        template.save(update_fields=["canvas_json", "version", "updated_at"])
+        TemplateVersion.objects.create(
+            template=template,
+            version_number=template.version,
+            canvas_json=validated_canvas,
+            change_note=f"Rolled back to v{target_num}",
+            created_by=request.user,
+        )
+        return Response(
+            {
+                "template": ContentTemplateSerializer(template).data,
+                "rolled_back_to": target_num,
+                "new_version": template.version,
+                "applies_to": "future_content_only",
+            }
         )
 
     @action(detail=True, methods=["get"])

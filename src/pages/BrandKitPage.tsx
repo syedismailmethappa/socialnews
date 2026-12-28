@@ -34,14 +34,14 @@ export function BrandKitPage() {
       </div>
 
       <div className="grid lg:grid-cols-12 gap-6 items-start">
-        <div className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-4">
+        <div className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6 space-y-4">
           <div className="grid sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs text-slate-500 mb-1">Brand name</label>
               <input
                 value={brandKit.brandName}
                 onChange={(e) => updateBrandKit({ brandName: e.target.value })}
-                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm"
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-3 py-2 text-sm"
               />
             </div>
             <div>
@@ -50,7 +50,7 @@ export function BrandKitPage() {
                 value={brandKit.instagramUsername}
                 onChange={(e) => updateBrandKit({ instagramUsername: e.target.value })}
                 placeholder="@yournewsroom"
-                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm font-mono"
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-3 py-2 text-sm font-mono"
               />
             </div>
           </div>
@@ -70,7 +70,7 @@ export function BrandKitPage() {
                   type="color"
                   value={brandKit[key]}
                   onChange={(e) => updateBrandKit({ [key]: e.target.value })}
-                  className="w-full h-10 rounded border border-slate-300 dark:border-[#1F2A40] bg-transparent"
+                  className="w-full h-10 rounded border border-slate-300 dark:border-[#1E325C] bg-transparent"
                 />
               </div>
             ))}
@@ -89,14 +89,14 @@ export function BrandKitPage() {
                 })
               }
               placeholder="#IndiaNews, #DailyBrief"
-              className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-xs font-mono"
+              className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-3 py-2 text-xs font-mono"
             />
           </div>
 
           <button
             disabled={saving}
             onClick={() => void handleSave()}
-            className="px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold hover:bg-[#2563EB] disabled:opacity-60"
+            className="px-4 py-2 rounded-lg bg-[#1259E8] text-white text-xs font-semibold hover:bg-[#0F49BD] disabled:opacity-60"
           >
             {saving ? 'Saving…' : 'Save brand kit'}
           </button>
@@ -104,7 +104,7 @@ export function BrandKitPage() {
 
         {/* Live Brand Preview Card */}
         <div
-          className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-[#1F2A40] p-8 text-white space-y-4"
+          className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-[#1E325C] p-8 text-white space-y-4"
           style={{ backgroundColor: brandKit.primaryColor }}
         >
           <div className="h-1.5 w-14 rounded" style={{ backgroundColor: brandKit.accentColor }} />

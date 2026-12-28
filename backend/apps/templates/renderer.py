@@ -77,6 +77,63 @@ def _is_light(rgb: tuple[int, int, int]) -> bool:
     return (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) > 165
 
 
+def _crop_photo_cover(
+    photo: Image.Image,
+    width: int,
+    height: int,
+    crop_mode: str = "center",
+) -> Image.Image:
+    """Resize and crop a licensed source photo to fill (width, height) using safe crop mode."""
+    src_w, src_h = photo.size
+    if src_w <= 0 or src_h <= 0:
+        return Image.new("RGBA", (width, height), (8, 18, 37, 255))
+    target_ratio = width / float(height)
+    src_ratio = src_w / float(src_h)
+    if src_ratio > target_ratio:
+        new_h = height
+        new_w = int(round(src_w * (height / float(src_h))))
+    else:
+        new_w = width
+        new_h = int(round(src_h * (width / float(src_w))))
+    resized = photo.resize((max(width, new_w), max(height, new_h)), Image.Resampling.LANCZOS).convert("RGBA")
+    rw, rh = resized.size
+    left = max(0, (rw - width) // 2)
+    mode = (crop_mode or "center").strip().lower()
+    if mode == "top":
+        top = 0
+    elif mode == "face_bias":
+        top = max(0, int((rh - height) * 0.22))
+    elif mode == "bottom":
+        top = max(0, rh - height)
+    else:
+        top = max(0, (rh - height) // 2)
+    return resized.crop((left, top, left + width, top + height))
+
+
+def _apply_bottom_scrim(image: Image.Image, scrim_strength: float = 0.80) -> Image.Image:
+    """Apply a clean top-subtle / bottom-deep dark gradient scrim so text stays readable over photos."""
+    width, height = image.size
+    strength = max(0.35, min(0.95, float(scrim_strength)))
+    strip = Image.new("RGBA", (1, height))
+    px = strip.load()
+    for y in range(height):
+        t = y / max(1, height - 1)
+        if t < 0.22:
+            # Gentle top scrim for logo/category/date contrast
+            alpha = int(round((1.0 - t / 0.22) * 145))
+        elif t < 0.48:
+            # Open clean photo window
+            alpha = int(round((t - 0.22) / 0.26 * 70))
+        else:
+            # Smooth deepening scrim behind headline, summary, and footer
+            u = (t - 0.48) / 0.52
+            eased = u * u * (3 - 2 * u)
+            alpha = int(round(70 + eased * (238 * strength)))
+        px[0, y] = (8, 18, 37, max(0, min(255, alpha)))
+    scrim = strip.resize((width, height), Image.Resampling.BILINEAR)
+    return Image.alpha_composite(image.convert("RGBA"), scrim)
+
+
 def _build_gradient_background(
     width: int,
     height: int,
@@ -90,12 +147,10 @@ def _build_gradient_background(
     pixels = strip.load()
     for y in range(height):
         t = y / max(1, height - 1)
-        # Slightly curved easing for richer depth
         eased = t * t * (3 - 2 * t)
         pixels[0, y] = _lerp_rgb(top_rgb, bottom_rgb, eased)
     base = strip.resize((width, height), Image.Resampling.BILINEAR).convert("RGBA")
 
-    # Subtle ambient accent glow in top-right quadrant (no harsh blob, no fake stock art)
     glow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     gdraw = ImageDraw.Draw(glow)
     cx, cy = int(width * 0.88), int(height * 0.16)
@@ -354,21 +409,45 @@ def render_news_graphic(
     footer_bg = _rgba((241, 245, 249), 235) if light_mode else _rgba((6, 10, 20), 195)
     divider_rgb = (203, 213, 225) if light_mode else (71, 85, 105)
 
-    badge_text = str(context.get("badge") or cfg.get("badgeText") or context.get("category") or "WORLD NEWS").upper().strip()
+    is_breaking_ctx = bool(context.get("is_breaking", False))
+    show_breaking_label = bool(cfg.get("showBreakingLabel", variant == "breaking")) and (variant == "breaking" or is_breaking_ctx)
+    badge_raw = str(context.get("badge") or cfg.get("badgeText") or context.get("category") or "WORLD NEWS").upper().strip()
+    if not show_breaking_label and "BREAKING" in badge_raw:
+        badge_raw = "WORLD NEWS"
+    badge_text = badge_raw
     kicker_text = str(context.get("kicker") or cfg.get("kickerText") or "").upper().strip()
     date_str = str(context.get("date") or "").strip()
     headline = str(context.get("headline") or "").strip()
     summary = str(context.get("summary") or "").strip()
     source = str(context.get("source") or "").strip()
-    brand_name = str(context.get("brand_name") or bk.get("brand_name") or "NewsPilot AI").strip()
+    image_credit = str(context.get("image_credit") or context.get("attribution") or "").strip()
+    is_illustrative = bool(context.get("is_illustrative", False))
+    illustrative_label = str(
+        context.get("illustrative_label")
+        or cfg.get("illustrativeLabelTa")
+        or ("மாதிரிப் படம்" if language == "ta" else "Illustrative image")
+    ).strip()
+    footer_attribution = str(
+        context.get("footer_attribution")
+        or cfg.get("footerAttribution")
+        or "IsmaNEWS  ·  Verify original publisher attribution before publishing"
+    ).strip()
+    brand_name = str(context.get("brand_name") or bk.get("brand_name") or "IsmaNEWS").strip()
     logo_url = str(context.get("logo_url") or bk.get("logo_url") or cfg.get("brandLogoUrl") or "").strip()
+    logo_placement = str(cfg.get("logoPlacement") or "top_left").strip().lower()
+    if logo_placement not in {"top_left", "top_right", "top_center"}:
+        logo_placement = "top_left"
+    photo_crop = str(cfg.get("photoCrop") or "center").strip().lower()
     region_label = str(context.get("region") or "").strip()
     show_logo = bool(cfg.get("showLogo", True))
     show_date = bool(cfg.get("showDate", True))
     show_source = bool(cfg.get("showSource", True))
 
     # Auto-detect complex script even if caller left language='en'
-    full_text_check = " ".join([badge_text, kicker_text, date_str, headline, summary, source, brand_name])
+    full_text_check = " ".join([
+        badge_text, kicker_text, date_str, headline, summary, source,
+        image_credit, illustrative_label if is_illustrative else "", brand_name,
+    ])
     effective_lang = language if language in {"en", "ta", "hi"} else "en"
     if effective_lang == "en" and contains_complex_script(full_text_check):
         if any(0x0B80 <= ord(c) <= 0x0BFF for c in full_text_check):
@@ -380,30 +459,55 @@ def render_news_graphic(
     shaping_engine = ensure_renderable(full_text_check, language=effective_lang, weight="bold")
     ensure_renderable(summary, language=effective_lang, weight="regular")
 
-    image = _build_gradient_background(width, height, bg_rgb, bg_end_rgb, accent_rgb, light_mode)
-    draw = ImageDraw.Draw(image)
-    _draw_editorial_chrome(image, draw, variant, width, height, accent_rgb, secondary_rgb, light_mode, margin)
+    # Always start with a completely clean fresh canvas
+    photo_used = False
+    raw_photo_img = context.get("photo_image")
+    raw_photo_bytes = context.get("photo_bytes")
+    if raw_photo_img is None and isinstance(raw_photo_bytes, (bytes, bytearray)) and raw_photo_bytes:
+        try:
+            raw_photo_img = Image.open(io.BytesIO(raw_photo_bytes)).convert("RGBA")
+        except Exception:
+            raw_photo_img = None
 
-    content_left = margin + (18 if variant in {"tamil_nadu", "sports", "breaking"} else 0)
+    if isinstance(raw_photo_img, Image.Image):
+        cropped = _crop_photo_cover(raw_photo_img, width, height, crop_mode=photo_crop)
+        image = _apply_bottom_scrim(cropped, scrim_strength=float(cfg.get("scrimStrength") or 0.80))
+        light_mode = False
+        text_rgb = (248, 250, 252)
+        summary_rgb = (226, 232, 240)
+        muted_rgb = (203, 213, 225)
+        card_fill = _rgba((8, 18, 37), 165)
+        footer_bg = _rgba((8, 18, 37), 230)
+        photo_used = True
+    else:
+        image = _build_gradient_background(width, height, bg_rgb, bg_end_rgb, accent_rgb, light_mode)
+    draw = ImageDraw.Draw(image)
+    if not photo_used:
+        _draw_editorial_chrome(image, draw, variant, width, height, accent_rgb, secondary_rgb, light_mode, margin)
+    else:
+        draw.rectangle([0, 0, width, 12], fill=_rgba(accent_rgb))
+
+    content_left = margin + (18 if variant in {"tamil_nadu", "sports", "breaking"} and not photo_used else 0)
     content_right = width - margin
     content_width = content_right - content_left
 
-    # ---------------- MASTHEAD (Top Bar) ----------------
-    top_y = 74
-    badge_size = 26
+    # ---------------- MASTHEAD (Top Bar — single pass, zero overlap) ----------------
+    top_y = 66
+    badge_size = 25
     badge_w_text = measure_mixed_text(draw, badge_text, badge_size, default_script="en", weight="bold")
-    badge_pad_x, badge_h = 26, 56
+    badge_pad_x, badge_h = 24, 52
     badge_fill = accent_rgb
     badge_text_rgb = (255, 255, 255) if not _is_light(badge_fill) else (15, 23, 42)
-    extra_dot = 26 if variant == "breaking" else 0
-    pill_w = badge_w_text + badge_pad_x * 2 + extra_dot
-    draw.rounded_rectangle([content_left, top_y, content_left + pill_w, top_y + badge_h], radius=10, fill=_rgba(badge_fill))
-    if variant == "breaking":
-        draw.ellipse([content_left + 20, top_y + 20, content_left + 36, top_y + 36], fill=_rgba(badge_text_rgb))
+    extra_dot = 24 if show_breaking_label else 0
+    pill_w = min(content_width - 180, badge_w_text + badge_pad_x * 2 + extra_dot)
+    badge_x = content_right - pill_w if logo_placement == "top_left" else content_left
+    draw.rounded_rectangle([badge_x, top_y, badge_x + pill_w, top_y + badge_h], radius=8, fill=_rgba(badge_fill))
+    if show_breaking_label:
+        draw.ellipse([badge_x + 18, top_y + 18, badge_x + 34, top_y + 34], fill=_rgba(badge_text_rgb))
     draw_mixed_text(
         image,
         draw,
-        (content_left + badge_pad_x + extra_dot, top_y + 13),
+        (badge_x + badge_pad_x + extra_dot, top_y + 12),
         badge_text,
         badge_size,
         _rgba(badge_text_rgb),
@@ -413,21 +517,32 @@ def render_news_graphic(
 
     logo_rendered = False
     if show_logo and logo_url:
-        logo_img = _fetch_logo_image(logo_url, max_size=(165, 58))
+        logo_img = _fetch_logo_image(logo_url, max_size=(160, 56))
         if logo_img is not None:
-            lx = content_right - logo_img.width
+            if logo_placement == "top_center":
+                lx = (width - logo_img.width) // 2
+            elif logo_placement == "top_right":
+                lx = content_right - logo_img.width
+            else:
+                lx = content_left
             ly = top_y + max(0, (badge_h - logo_img.height) // 2)
             image.alpha_composite(logo_img, (lx, ly))
             logo_rendered = True
 
     if show_date and date_str:
-        date_size = 25
+        date_size = 22
         dw = measure_mixed_text(draw, date_str, date_size, default_script="en", weight="regular")
-        if logo_rendered:
-            dx = content_left + pill_w + 22
-        else:
-            dx = content_right - dw
-        draw_mixed_text(image, draw, (dx, top_y + 15), date_str, date_size, _rgba(muted_rgb), default_script="en", weight="regular")
+        dx = badge_x + max(0, pill_w - dw)
+        dy = top_y + badge_h + 12
+        draw_mixed_text(image, draw, (dx, dy), date_str, date_size, _rgba(muted_rgb), default_script="en", weight="regular")
+
+    if is_illustrative and illustrative_label:
+        ill_size = 20
+        ill_w = measure_mixed_text(draw, illustrative_label, ill_size, default_script=effective_lang, weight="bold")
+        ill_x = content_left
+        ill_y = top_y + badge_h + 10
+        draw.rounded_rectangle([ill_x, ill_y, ill_x + ill_w + 24, ill_y + 36], radius=6, fill=_rgba((8, 18, 37), 210))
+        draw_mixed_text(image, draw, (ill_x + 12, ill_y + 6), illustrative_label, ill_size, _rgba((253, 230, 138)), default_script=effective_lang, weight="bold")
 
     # ---------------- MAIN HERO CONTENT (Optically Balanced) ----------------
     zone_top = 186
@@ -568,9 +683,14 @@ def render_news_graphic(
         weight="bold",
     )
 
-    if show_source and source:
-        src_label = f"Source: {source}"
-        src_size = 26
+    if show_source and (source or image_credit):
+        parts: list[str] = []
+        if source:
+            parts.append(f"Source: {source}")
+        if image_credit and image_credit.lower() not in (source or "").lower():
+            parts.append(f"Photo: {image_credit}")
+        src_label = "  ·  ".join(parts)
+        src_size = 24
         max_src_w = max(220, content_width - brand_w - 36)
         while src_label and measure_mixed_text(draw, src_label, src_size, default_script=effective_lang, weight="regular") > max_src_w:
             src_label = src_label[:-2].rstrip() + "…"
@@ -579,7 +699,7 @@ def render_news_graphic(
         draw_mixed_text(
             image,
             draw,
-            (content_left, footer_top_y + 43),
+            (content_left, footer_top_y + 42),
             src_label,
             src_size,
             _rgba(text_rgb if light_mode else (226, 232, 240)),
@@ -587,15 +707,14 @@ def render_news_graphic(
             weight="regular",
         )
 
-    note_text = "NewsPilot AI  ·  Verify original publisher attribution before publishing"
     draw_mixed_text(
         image,
         draw,
         (content_left, height - 68),
-        note_text,
+        footer_attribution,
         20,
-        _rgba(muted_rgb, 200),
-        default_script="en",
+        _rgba(muted_rgb, 210),
+        default_script=effective_lang,
         weight="regular",
     )
 
@@ -616,6 +735,11 @@ def render_news_graphic(
         "headline_overflow": headline_overflow,
         "summary_overflow": summary_overflow,
         "logo_rendered": logo_rendered,
+        "logo_placement": logo_placement,
+        "photo_used": photo_used,
+        "photo_crop": photo_crop,
+        "show_breaking_label": show_breaking_label,
+        "is_illustrative": is_illustrative,
         "font_diagnostics": get_font_diagnostics(),
     }
     return buf.getvalue(), metadata

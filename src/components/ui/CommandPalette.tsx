@@ -108,10 +108,10 @@ export function CommandPalette() {
       aria-label="Command palette"
     >
       <div
-        className="w-full max-w-lg rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] shadow-2xl overflow-hidden"
+        className="w-full max-w-lg rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center gap-3 px-4 py-3 border-b border-slate-200 dark:border-[#1F2A40]">
+        <div className="flex items-center gap-3 px-4 py-3 border-b border-slate-200 dark:border-[#1E325C]">
           <Search className="w-4 h-4 text-slate-400 shrink-0" />
           <input
             autoFocus
@@ -120,7 +120,7 @@ export function CommandPalette() {
             placeholder="Search pages, studios, or actions..."
             className="w-full bg-transparent text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
           />
-          <kbd className="text-[11px] font-mono text-slate-500 border border-slate-200 dark:border-[#1F2A40] rounded px-1.5 py-0.5">
+          <kbd className="text-[11px] font-mono text-slate-500 border border-slate-200 dark:border-[#1E325C] rounded px-1.5 py-0.5">
             ESC
           </kbd>
         </div>
@@ -138,7 +138,7 @@ export function CommandPalette() {
                     setCommandPaletteOpen(false);
                     setQuery('');
                   }}
-                  className="w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg text-sm text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#151E30] transition-colors"
+                  className="w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg text-sm text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#132548] transition-colors"
                 >
                   <span className="flex items-center gap-3">
                     <Icon className="w-4 h-4 text-slate-400" />

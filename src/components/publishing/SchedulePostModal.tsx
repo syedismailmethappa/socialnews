@@ -111,10 +111,10 @@ export function SchedulePostModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-xs p-4">
-      <div className="w-full max-w-3xl max-h-[92vh] overflow-y-auto rounded-2xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] shadow-2xl">
-        <div className="flex items-center justify-between gap-4 border-b border-slate-200 dark:border-[#1F2A40] px-6 py-4">
+      <div className="w-full max-w-3xl max-h-[92vh] overflow-y-auto rounded-2xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] shadow-2xl">
+        <div className="flex items-center justify-between gap-4 border-b border-slate-200 dark:border-[#1E325C] px-6 py-4">
           <div className="flex items-center gap-2.5">
-            <CalendarClock className="w-5 h-5 text-[#3B82F6]" />
+            <CalendarClock className="w-5 h-5 text-[#1259E8]" />
             <div>
               <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
                 {mode === 'reschedule' ? 'Reschedule Post' : 'Schedule Post'}
@@ -128,7 +128,7 @@ export function SchedulePostModal({
             type="button"
             onClick={onClose}
             disabled={submitting}
-            className="rounded-lg p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#151E30]"
+            className="rounded-lg p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#132548]"
           >
             <X className="w-4 h-4" />
           </button>
@@ -168,7 +168,7 @@ export function SchedulePostModal({
                     value={accountId}
                     onChange={(e) => setAccountId(e.target.value)}
                     disabled={submitting}
-                    className="w-full rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0B1120] px-3 py-2 text-sm"
+                    className="w-full rounded-lg border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0B1120] px-3 py-2 text-sm"
                   >
                     {selectableAccounts.map((acc) => (
                       <option key={acc.id} value={acc.id}>
@@ -205,8 +205,8 @@ export function SchedulePostModal({
                       title={opt.supported ? opt.label : `${opt.hint} attached to this draft`}
                       className={`rounded-lg border px-3 py-2 text-xs font-medium transition disabled:opacity-40 disabled:cursor-not-allowed ${
                         postType === opt.value
-                          ? 'border-[#3B82F6] bg-[#3B82F6]/10 text-[#3B82F6]'
-                          : 'border-slate-200 dark:border-[#1F2A40] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#151E30]'
+                          ? 'border-[#1259E8] bg-[#1259E8]/10 text-[#1259E8]'
+                          : 'border-slate-200 dark:border-[#1E325C] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#132548]'
                       }`}
                     >
                       <div>{opt.label}</div>
@@ -226,7 +226,7 @@ export function SchedulePostModal({
                   onChange={(e) => setIstDateTime(e.target.value)}
                   disabled={submitting}
                   required
-                  className="w-full rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0B1120] px-3 py-2 text-sm font-mono tabular-nums"
+                  className="w-full rounded-lg border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0B1120] px-3 py-2 text-sm font-mono tabular-nums"
                 />
                 {utcPreview && (
                   <p className="text-[11px] text-slate-500 mt-1 font-mono">
@@ -244,7 +244,7 @@ export function SchedulePostModal({
                   value={caption}
                   onChange={(e) => setCaption(e.target.value)}
                   disabled={submitting}
-                  className="w-full rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0B1120] px-3 py-2 text-sm resize-y"
+                  className="w-full rounded-lg border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0B1120] px-3 py-2 text-sm resize-y"
                 />
               </div>
 
@@ -258,7 +258,7 @@ export function SchedulePostModal({
                   onChange={(e) => setHashtagsText(e.target.value)}
                   disabled={submitting}
                   placeholder="#ISMANews #TamilNews"
-                  className="w-full rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0B1120] px-3 py-2 text-sm"
+                  className="w-full rounded-lg border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0B1120] px-3 py-2 text-sm"
                 />
               </div>
             </div>
@@ -270,19 +270,19 @@ export function SchedulePostModal({
             </p>
           )}
 
-          <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-slate-200 dark:border-[#1F2A40] pt-4">
+          <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-slate-200 dark:border-[#1E325C] pt-4">
             <button
               type="button"
               onClick={onClose}
               disabled={submitting}
-              className="px-4 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] text-xs font-medium hover:bg-slate-50 dark:hover:bg-[#151E30]"
+              className="px-4 py-2 rounded-lg border border-slate-200 dark:border-[#1E325C] text-xs font-medium hover:bg-slate-50 dark:hover:bg-[#132548]"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={submitting || selectableAccounts.length === 0}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold hover:bg-blue-600 disabled:opacity-50"
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#1259E8] text-white text-xs font-semibold hover:bg-blue-600 disabled:opacity-50"
             >
               {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
               <span>{mode === 'reschedule' ? 'Save New Schedule' : 'Confirm Schedule'}</span>

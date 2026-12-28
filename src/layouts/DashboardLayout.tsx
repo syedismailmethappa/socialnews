@@ -43,20 +43,32 @@ import {
 
 const LOGO_SRC = '/assets/aistudio/IsmaNEWS_global_broadcast_logo_c12937e7.png';
 
-const NAV_ITEMS = [
-  { to: '/app', label: 'Overview', icon: LayoutDashboard, end: true },
-  { to: '/app/news', label: 'Editorial', icon: FileCheck2 },
-  { to: '/app/sources', label: 'Sources', icon: Rss },
-  { to: '/app/templates', label: 'Template Studio', icon: Layers },
+interface NavItem {
+  to: string;
+  label: string;
+  icon: typeof LayoutDashboard;
+  end?: boolean;
+}
+
+const PRIMARY_NAV_ITEMS: NavItem[] = [
+  { to: '/app', label: 'Dashboard', icon: LayoutDashboard, end: true },
+  { to: '/app/news', label: 'News Desk', icon: FileCheck2 },
+  { to: '/app/instagram', label: 'Content Studio', icon: Instagram },
   { to: '/app/videos', label: 'Video Studio', icon: Film },
+  { to: '/app/templates', label: 'Template Studio', icon: Layers },
   { to: '/app/media', label: 'Media Library', icon: FolderOpen },
-  { to: '/app/calendar', label: 'Calendar', icon: Calendar },
-  { to: '/app/automation', label: 'Workflows', icon: Workflow },
-  { to: '/app/instagram', label: 'Instagram', icon: Instagram },
-  { to: '/app/brand-kit', label: 'Brand Kit', icon: Palette },
+  { to: '/app/calendar', label: 'Publishing Calendar', icon: Calendar },
+  { to: '/app/automation', label: 'Automation', icon: Workflow },
   { to: '/app/analytics', label: 'Analytics', icon: BarChart3 },
   { to: '/app/settings', label: 'Settings', icon: Settings },
 ];
+
+const SECONDARY_NAV_ITEMS: NavItem[] = [
+  { to: '/app/sources', label: 'News Sources', icon: Rss },
+  { to: '/app/brand-kit', label: 'Brand Kit', icon: Palette },
+];
+
+const ALL_NAV_ITEMS: NavItem[] = [...PRIMARY_NAV_ITEMS, ...SECONDARY_NAV_ITEMS];
 
 function getInitials(name: string, email: string): string {
   const source = name.trim() || email.split('@')[0] || 'U';
@@ -97,9 +109,9 @@ export function DashboardLayout() {
   const location = useLocation();
 
   const activeNav =
-    NAV_ITEMS.find((item) =>
+    ALL_NAV_ITEMS.find((item) =>
       item.end ? location.pathname === item.to : location.pathname.startsWith(item.to)
-    ) ?? NAV_ITEMS[0];
+    ) ?? PRIMARY_NAV_ITEMS[0];
   const ActiveNavIcon = activeNav.icon;
 
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0];
@@ -184,40 +196,84 @@ export function DashboardLayout() {
     }
   };
 
+  const renderNavLink = (
+    item: (typeof ALL_NAV_ITEMS)[number],
+    collapsed: boolean,
+    onNavigate?: () => void
+  ) => {
+    const Icon = item.icon;
+    return (
+      <NavLink
+        key={item.to}
+        to={item.to}
+        end={item.end}
+        onClick={onNavigate}
+        title={collapsed ? item.label : undefined}
+        className={({ isActive }) =>
+          cn(
+            'flex items-center gap-2.5 px-3 min-h-[40px] rounded-xl text-[13px] font-medium transition-colors duration-150 whitespace-nowrap',
+            collapsed && 'justify-center px-0',
+            isActive
+              ? 'bg-[#1259E8]/10 text-[#1259E8] dark:bg-[#1259E8]/20 dark:text-[#F8FAFC] ring-1 ring-[#1259E8]/20 dark:ring-[#1259E8]/40'
+              : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100/90 dark:hover:bg-[#132548] hover:text-[#081225] dark:hover:text-[#F8FAFC]'
+          )
+        }
+      >
+        {({ isActive }) => (
+          <>
+            <Icon
+              className={cn(
+                'w-[16px] h-[16px] shrink-0 transition-colors duration-150',
+                isActive ? 'text-[#1259E8] dark:text-[#60A5FA]' : 'text-slate-400 dark:text-slate-500'
+              )}
+              strokeWidth={isActive ? 2.15 : 1.75}
+            />
+            {!collapsed && <span className="truncate">{item.label}</span>}
+          </>
+        )}
+      </NavLink>
+    );
+  };
+
   return (
-    <div className="min-h-screen flex flex-col bg-[#F6F7F9] dark:bg-[#080C15] text-slate-900 dark:text-slate-100">
+    <div className="min-h-screen flex flex-col bg-[#F8FAFC] dark:bg-[#081225] text-[#081225] dark:text-[#F8FAFC]">
       <PreviewBanner />
 
       <div className="flex flex-1 min-h-0">
         {/* Desktop Sidebar */}
         <aside
           className={cn(
-            'hidden lg:flex flex-col shrink-0 border-r border-slate-200/80 dark:border-white/[0.07] bg-white dark:bg-[#0B101B] transition-[width] duration-200',
-            sidebarCollapsed ? 'w-[72px]' : 'w-[248px]'
+            'hidden lg:flex flex-col shrink-0 border-r border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] transition-[width] duration-200',
+            sidebarCollapsed ? 'w-[76px]' : 'w-[256px]'
           )}
         >
-          <div className="h-16 px-4 flex items-center justify-between border-b border-slate-200/75 dark:border-white/[0.07]">
+          <div className="h-16 px-4 flex items-center justify-between border-b border-slate-200 dark:border-[#1E325C]">
             <Link
               to="/"
               className="flex items-center gap-2.5 min-w-0 shrink-0 group"
-              aria-label="IsmaNews home"
+              aria-label="IsmaNEWS home"
             >
               <img
                 src={LOGO_SRC}
                 alt="IsmaNEWS"
                 referrerPolicy="no-referrer"
-                className="w-8 h-8 rounded-lg object-cover ring-1 ring-slate-200/90 dark:ring-white/15 shrink-0 transition-transform duration-150 group-hover:scale-105"
+                className="w-8 h-8 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-white/15 shrink-0 transition-transform duration-150 group-hover:scale-105"
               />
               {!sidebarCollapsed && (
-                <span className="font-display text-[15px] font-bold tracking-[-0.02em] text-slate-900 dark:text-white whitespace-nowrap">
-                  IsmaNews
-                </span>
+                <div className="min-w-0 leading-tight">
+                  <span className="block font-display text-[15px] font-extrabold tracking-[-0.025em] text-[#081225] dark:text-[#F8FAFC] whitespace-nowrap">
+                    Isma<span className="text-[#F01832]">NEWS</span>
+                  </span>
+                  <span className="block font-tamil text-[10px] font-medium text-slate-500 dark:text-slate-400 truncate">
+                    தமிழ் செய்தி அறை
+                  </span>
+                </div>
               )}
             </Link>
             {!sidebarCollapsed && (
               <button
                 onClick={() => setSidebarCollapsed(true)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.06] transition-colors duration-150"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-[#081225] dark:hover:text-white hover:bg-slate-100 dark:hover:bg-[#132548] transition-colors duration-150"
                 aria-label="Collapse sidebar"
               >
                 <ChevronLeft className="w-4 h-4" />
@@ -226,10 +282,10 @@ export function DashboardLayout() {
           </div>
 
           {sidebarCollapsed && (
-            <div className="px-3 pt-2.5 flex justify-center">
+            <div className="px-3 pt-3 flex justify-center">
               <button
                 onClick={() => setSidebarCollapsed(false)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.06] transition-colors duration-150"
+                className="p-2 rounded-lg text-slate-400 hover:text-[#081225] dark:hover:text-white hover:bg-slate-100 dark:hover:bg-[#132548] transition-colors duration-150"
                 aria-label="Expand sidebar"
               >
                 <ChevronRight className="w-4 h-4" />
@@ -252,7 +308,7 @@ export function DashboardLayout() {
                   void setActiveWorkspace(e.target.value);
                   toast.message('Switched active workspace.');
                 }}
-                className="w-full rounded-xl border border-slate-200/90 dark:border-white/[0.09] bg-slate-50/80 dark:bg-white/[0.03] px-3 py-2 text-xs font-medium text-slate-900 dark:text-slate-100 hover:border-slate-300 dark:hover:border-white/[0.16] focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 transition-colors duration-150"
+                className="w-full rounded-xl border border-slate-200 dark:border-[#1E325C] bg-[#F8FAFC] dark:bg-[#081225] px-3 py-2 text-xs font-medium text-[#081225] dark:text-[#F8FAFC] hover:border-slate-300 dark:hover:border-[#2C4780] focus:outline-none focus:ring-2 focus:ring-[#1259E8]/30 focus:border-[#1259E8] transition-colors duration-150"
               >
                 {workspaces.map((ws) => (
                   <option key={ws.id} value={ws.id}>
@@ -263,50 +319,35 @@ export function DashboardLayout() {
             </div>
           )}
 
-          <nav className="flex-1 overflow-y-auto px-3 py-2 space-y-0.5">
-            {NAV_ITEMS.map((item) => {
-              const Icon = item.icon;
-              return (
-                <NavLink
-                  key={item.to}
-                  to={item.to}
-                  end={item.end}
-                  title={sidebarCollapsed ? item.label : undefined}
-                  className={({ isActive }) =>
-                    cn(
-                      'flex items-center gap-2.5 px-3 py-2 rounded-xl text-[13px] font-medium transition-colors duration-150 whitespace-nowrap',
-                      isActive
-                        ? 'bg-slate-900/[0.06] text-slate-950 dark:bg-white/[0.09] dark:text-white'
-                        : 'text-slate-600 dark:text-slate-400 hover:bg-slate-900/[0.035] dark:hover:bg-white/[0.04] hover:text-slate-900 dark:hover:text-slate-100'
-                    )
-                  }
-                >
-                  {({ isActive }) => (
-                    <>
-                      <Icon
-                        className={cn(
-                          'w-[16px] h-[16px] shrink-0 transition-colors duration-150',
-                          isActive ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400 dark:text-slate-500'
-                        )}
-                        strokeWidth={isActive ? 2.1 : 1.75}
-                      />
-                      {!sidebarCollapsed && <span>{item.label}</span>}
-                    </>
-                  )}
-                </NavLink>
-              );
-            })}
+          <nav className="flex-1 overflow-y-auto px-3 py-2 space-y-4">
+            <div className="space-y-0.5">
+              {!sidebarCollapsed && (
+                <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-[0.08em] text-slate-400 dark:text-slate-500">
+                  Newsroom
+                </p>
+              )}
+              {PRIMARY_NAV_ITEMS.map((item) => renderNavLink(item, sidebarCollapsed))}
+            </div>
+
+            <div className="space-y-0.5 pt-2 border-t border-slate-100 dark:border-[#1E325C]/70">
+              {!sidebarCollapsed && (
+                <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-[0.08em] text-slate-400 dark:text-slate-500">
+                  Desk Tools
+                </p>
+              )}
+              {SECONDARY_NAV_ITEMS.map((item) => renderNavLink(item, sidebarCollapsed))}
+            </div>
           </nav>
 
           {activeWorkspace && (
-            <div className="p-3 border-t border-slate-200/75 dark:border-white/[0.07]">
+            <div className="p-3 border-t border-slate-200 dark:border-[#1E325C]">
               <button
                 onClick={handlePauseToggle}
                 className={cn(
-                  'w-full flex items-center justify-center gap-2 rounded-xl px-3 py-2 text-xs font-medium transition-colors duration-150 whitespace-nowrap',
+                  'w-full min-h-[40px] flex items-center justify-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold transition-colors duration-150 whitespace-nowrap',
                   activeWorkspace.automationPaused
                     ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                    : 'bg-slate-50 dark:bg-white/[0.03] text-red-600 dark:text-red-400 border border-slate-200/90 dark:border-white/[0.08] hover:border-red-300 dark:hover:border-red-500/40 hover:bg-red-50/70 dark:hover:bg-red-500/10'
+                    : 'bg-[#F8FAFC] dark:bg-[#081225] text-[#F01832] dark:text-[#FF5B6E] border border-slate-200 dark:border-[#1E325C] hover:border-[#F01832]/40 hover:bg-[#F01832]/[0.06] dark:hover:bg-[#F01832]/15'
                 )}
               >
                 {activeWorkspace.automationPaused ? (
@@ -328,71 +369,69 @@ export function DashboardLayout() {
         {/* Mobile Drawer */}
         {mobileOpen && (
           <div className="fixed inset-0 z-50 lg:hidden flex">
-            <div className="fixed inset-0 bg-slate-950/55 backdrop-blur-[2px]" onClick={() => setMobileOpen(false)} />
-            <div className="relative w-72 max-w-[82vw] bg-white dark:bg-[#0B101B] border-r border-slate-200/80 dark:border-white/[0.08] flex flex-col">
-              <div className="h-16 px-4 flex items-center justify-between border-b border-slate-200/75 dark:border-white/[0.07]">
-                <Link to="/" onClick={() => setMobileOpen(false)} className="flex items-center gap-2.5">
+            <div
+              className="fixed inset-0 bg-[#081225]/70 backdrop-blur-[2px]"
+              onClick={() => setMobileOpen(false)}
+            />
+            <div className="relative w-72 max-w-[84vw] bg-white dark:bg-[#0D1B36] border-r border-slate-200 dark:border-[#1E325C] flex flex-col">
+              <div className="h-16 px-4 flex items-center justify-between border-b border-slate-200 dark:border-[#1E325C]">
+                <Link
+                  to="/"
+                  onClick={() => setMobileOpen(false)}
+                  className="flex items-center gap-2.5"
+                >
                   <img
                     src={LOGO_SRC}
                     alt="IsmaNEWS"
                     referrerPolicy="no-referrer"
                     className="w-8 h-8 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-white/15 shrink-0"
                   />
-                  <span className="font-display text-[15px] font-bold tracking-[-0.02em] text-slate-900 dark:text-white">
-                    IsmaNews
-                  </span>
+                  <div className="leading-tight">
+                    <span className="block font-display text-[15px] font-extrabold tracking-[-0.025em] text-[#081225] dark:text-[#F8FAFC]">
+                      Isma<span className="text-[#F01832]">NEWS</span>
+                    </span>
+                    <span className="block font-tamil text-[10px] text-slate-500 dark:text-slate-400">
+                      தமிழ் செய்தி அறை
+                    </span>
+                  </div>
                 </Link>
                 <button
                   onClick={() => setMobileOpen(false)}
-                  className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-white/[0.06]"
+                  className="p-2 min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-[#132548]"
                   aria-label="Close menu"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
-              <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-0.5">
-                {NAV_ITEMS.map((item) => {
-                  const Icon = item.icon;
-                  return (
-                    <NavLink
-                      key={item.to}
-                      to={item.to}
-                      end={item.end}
-                      onClick={() => setMobileOpen(false)}
-                      className={({ isActive }) =>
-                        cn(
-                          'flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-[13px] font-medium transition-colors duration-150',
-                          isActive
-                            ? 'bg-slate-900/[0.06] text-slate-950 dark:bg-white/[0.09] dark:text-white'
-                            : 'text-slate-600 dark:text-slate-400 hover:bg-slate-900/[0.035] dark:hover:bg-white/[0.04]'
-                        )
-                      }
-                    >
-                      {({ isActive }) => (
-                        <>
-                          <Icon
-                            className={cn(
-                              'w-[16px] h-[16px] shrink-0',
-                              isActive ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400 dark:text-slate-500'
-                            )}
-                            strokeWidth={isActive ? 2.1 : 1.75}
-                          />
-                          <span>{item.label}</span>
-                        </>
-                      )}
-                    </NavLink>
-                  );
-                })}
+              <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-4">
+                <div className="space-y-0.5">
+                  <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-[0.08em] text-slate-400 dark:text-slate-500">
+                    Newsroom
+                  </p>
+                  {PRIMARY_NAV_ITEMS.map((item) =>
+                    renderNavLink(item, false, () => setMobileOpen(false))
+                  )}
+                </div>
+                <div className="space-y-0.5 pt-2 border-t border-slate-100 dark:border-[#1E325C]/70">
+                  <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-[0.08em] text-slate-400 dark:text-slate-500">
+                    Desk Tools
+                  </p>
+                  {SECONDARY_NAV_ITEMS.map((item) =>
+                    renderNavLink(item, false, () => setMobileOpen(false))
+                  )}
+                </div>
               </nav>
-              <div className="p-3 border-t border-slate-200/75 dark:border-white/[0.07] space-y-2">
+              <div className="p-3 border-t border-slate-200 dark:border-[#1E325C] space-y-2">
                 <div className="px-2 py-1 text-xs">
-                  <p className="font-medium text-slate-900 dark:text-white truncate">{displayName}</p>
-                  <p className="text-slate-500 truncate">{displayEmail}</p>
+                  <p className="font-semibold text-[#081225] dark:text-[#F8FAFC] truncate">
+                    {displayName}
+                  </p>
+                  <p className="text-slate-500 dark:text-slate-400 truncate">{displayEmail}</p>
                 </div>
                 <button
                   onClick={handleLogout}
                   disabled={loggingOut}
-                  className="w-full flex items-center justify-center gap-2 rounded-xl border border-slate-200/90 dark:border-white/[0.08] px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.05] transition-colors duration-150"
+                  className="w-full min-h-[44px] flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-[#1E325C] px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#132548] transition-colors duration-150"
                 >
                   <LogOut className="w-3.5 h-3.5" />
                   <span>{isDemoMode ? 'Exit Demo' : 'Log out'}</span>
@@ -404,20 +443,14 @@ export function DashboardLayout() {
 
         {/* Main Column */}
         <div className="flex-1 flex flex-col min-w-0">
-          {/* Stylish Broadcast Top Header */}
-          <header className="sticky top-0 z-30 bg-white/85 dark:bg-[#0B0F1A]/85 backdrop-blur-xl border-b border-slate-200/80 dark:border-white/[0.08] shadow-[0_1px_16px_-6px_rgba(15,23,42,0.08)] dark:shadow-[0_4px_24px_-10px_rgba(0,0,0,0.65)]">
-            {/* Signature broadcast accent hairline matching the IsmaNEWS logo */}
-            <div
-              aria-hidden="true"
-              className="h-[2px] w-full bg-gradient-to-r from-[#0066FF] via-[#2563EB] to-[#DC2626]"
-            />
+          <header className="sticky top-0 z-30 bg-white/90 dark:bg-[#0D1B36]/90 backdrop-blur-xl border-b border-slate-200 dark:border-[#1E325C]">
+            <div aria-hidden="true" className="h-[2px] w-full ismanews-hairline" />
 
             <div className="h-[62px] px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4">
-              {/* Left: Mobile menu toggle + Active view heading & clean workspace context */}
               <div className="flex items-center gap-3 min-w-0">
                 <button
                   onClick={() => setMobileOpen(true)}
-                  className="lg:hidden p-2 rounded-xl border border-slate-200/80 dark:border-white/[0.08] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.06] transition-colors duration-150 shrink-0"
+                  className="lg:hidden min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl border border-slate-200 dark:border-[#1E325C] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#132548] transition-colors duration-150 shrink-0"
                   aria-label="Open menu"
                 >
                   <Menu className="w-4 h-4" />
@@ -430,27 +463,44 @@ export function DashboardLayout() {
                   className="lg:hidden w-7 h-7 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-white/15 shrink-0"
                 />
 
-                <div className="hidden sm:flex w-9 h-9 rounded-xl bg-gradient-to-br from-blue-600/12 to-red-600/10 dark:from-blue-500/20 dark:to-red-500/15 border border-slate-200/70 dark:border-white/[0.08] items-center justify-center shrink-0">
-                  <ActiveNavIcon className="w-[17px] h-[17px] text-blue-700 dark:text-blue-400" strokeWidth={2} />
+                <div className="hidden sm:flex w-9 h-9 rounded-xl bg-[#1259E8]/10 dark:bg-[#1259E8]/20 border border-[#1259E8]/20 dark:border-[#1259E8]/35 items-center justify-center shrink-0">
+                  <ActiveNavIcon
+                    className="w-[17px] h-[17px] text-[#1259E8] dark:text-[#60A5FA]"
+                    strokeWidth={2}
+                  />
                 </div>
 
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <h1 className="font-display text-[15px] sm:text-base font-bold tracking-[-0.02em] text-slate-900 dark:text-white truncate">
-                      {activeNav.label}
-                    </h1>
-                  </div>
+                  <h1 className="font-display text-[15px] sm:text-base font-bold tracking-[-0.02em] text-[#081225] dark:text-[#F8FAFC] truncate">
+                    {activeNav.label}
+                  </h1>
                   <div className="hidden sm:flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 truncate leading-tight mt-0.5">
-                    <span className="font-medium text-slate-600 dark:text-slate-300 truncate">
+                    <span className="font-medium text-slate-700 dark:text-slate-300 truncate">
                       {activeWorkspace?.name ?? 'No workspace selected'}
                     </span>
                     {activeWorkspace && (
                       <>
-                        <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">·</span>
-                        <span className="capitalize whitespace-nowrap">
-                          {activeWorkspace.automationPaused ? 'Paused' : `${activeWorkspace.automationMode} mode`}
+                        <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                          ·
                         </span>
-                        <span aria-hidden="true" className="hidden md:inline text-slate-300 dark:text-slate-600">·</span>
+                        <span
+                          className={cn(
+                            'capitalize whitespace-nowrap font-medium',
+                            activeWorkspace.automationPaused
+                              ? 'text-[#F01832] dark:text-[#FF5B6E]'
+                              : 'text-emerald-700 dark:text-emerald-400'
+                          )}
+                        >
+                          {activeWorkspace.automationPaused
+                            ? 'Paused'
+                            : `${activeWorkspace.automationMode} mode`}
+                        </span>
+                        <span
+                          aria-hidden="true"
+                          className="hidden md:inline text-slate-300 dark:text-slate-600"
+                        >
+                          ·
+                        </span>
                         <span className="hidden md:inline font-mono tabular-nums whitespace-nowrap text-slate-400 dark:text-slate-500">
                           {activeWorkspace.timezone}
                         </span>
@@ -460,15 +510,14 @@ export function DashboardLayout() {
                 </div>
               </div>
 
-              {/* Right: Quick jump, theme, notifications, and polished account trigger */}
               <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
                 <button
                   onClick={() => setCommandPaletteOpen(true)}
-                  className="hidden md:flex items-center gap-2.5 h-9 px-3.5 rounded-xl border border-slate-200/90 dark:border-white/[0.09] bg-slate-100/70 dark:bg-white/[0.04] text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white dark:hover:bg-white/[0.08] hover:border-slate-300 dark:hover:border-white/[0.16] transition-colors duration-150 whitespace-nowrap shrink-0"
+                  className="hidden md:flex items-center gap-2.5 h-9 px-3.5 rounded-xl border border-slate-200 dark:border-[#1E325C] bg-[#F8FAFC] dark:bg-[#081225] text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-[#081225] dark:hover:text-[#F8FAFC] hover:border-slate-300 dark:hover:border-[#2C4780] transition-colors duration-150 whitespace-nowrap shrink-0"
                 >
-                  <Command className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500" />
+                  <Command className="w-3.5 h-3.5 text-slate-400" />
                   <span>Quick jump</span>
-                  <kbd className="font-mono text-[10px] text-slate-400 dark:text-slate-500 pl-1 border-l border-slate-200 dark:border-white/10">
+                  <kbd className="font-mono text-[10px] text-slate-400 pl-1.5 border-l border-slate-200 dark:border-[#1E325C]">
                     Ctrl+K
                   </kbd>
                 </button>
@@ -479,10 +528,14 @@ export function DashboardLayout() {
                   className={cn(
                     'h-9 w-9 flex items-center justify-center rounded-xl border transition-colors duration-150 shrink-0',
                     introPlaying
-                      ? 'border-red-500/40 bg-red-500/10 text-red-600 dark:text-red-400'
-                      : 'border-transparent hover:border-slate-200/80 dark:hover:border-white/[0.09] text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100/80 dark:hover:bg-white/[0.06]'
+                      ? 'border-[#F01832]/40 bg-[#F01832]/10 text-[#F01832] dark:text-[#FF5B6E]'
+                      : 'border-transparent hover:border-slate-200 dark:hover:border-[#1E325C] text-slate-500 dark:text-slate-400 hover:text-[#081225] dark:hover:text-[#F8FAFC] hover:bg-slate-100 dark:hover:bg-[#132548]'
                   )}
-                  aria-label={introPlaying ? 'Stop 6-second news intro audio' : 'Play 6-second news intro audio'}
+                  aria-label={
+                    introPlaying
+                      ? 'Stop 6-second news intro audio'
+                      : 'Play 6-second news intro audio'
+                  }
                   title={introPlaying ? 'Stop intro audio' : 'Play 6s news intro'}
                 >
                   {introPlaying ? (
@@ -494,10 +547,15 @@ export function DashboardLayout() {
 
                 <button
                   onClick={toggleTheme}
-                  className="h-9 w-9 flex items-center justify-center rounded-xl border border-transparent hover:border-slate-200/80 dark:hover:border-white/[0.09] text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100/80 dark:hover:bg-white/[0.06] transition-colors duration-150 shrink-0"
+                  className="h-9 w-9 flex items-center justify-center rounded-xl border border-transparent hover:border-slate-200 dark:hover:border-[#1E325C] text-slate-500 dark:text-slate-400 hover:text-[#081225] dark:hover:text-[#F8FAFC] hover:bg-slate-100 dark:hover:bg-[#132548] transition-colors duration-150 shrink-0"
                   aria-label="Toggle color theme"
+                  title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
                 >
-                  {theme === 'dark' ? <Sun className="w-[17px] h-[17px]" /> : <Moon className="w-[17px] h-[17px]" />}
+                  {theme === 'dark' ? (
+                    <Sun className="w-[17px] h-[17px]" />
+                  ) : (
+                    <Moon className="w-[17px] h-[17px]" />
+                  )}
                 </button>
 
                 <div className="relative" ref={notifRef}>
@@ -509,27 +567,33 @@ export function DashboardLayout() {
                     className={cn(
                       'h-9 w-9 flex items-center justify-center rounded-xl border transition-colors duration-150 relative shrink-0',
                       notifOpen
-                        ? 'border-slate-300/90 dark:border-white/[0.15] bg-slate-100 dark:bg-white/[0.08] text-slate-900 dark:text-white'
-                        : 'border-transparent hover:border-slate-200/80 dark:hover:border-white/[0.09] text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100/80 dark:hover:bg-white/[0.06]'
+                        ? 'border-slate-300 dark:border-[#2C4780] bg-slate-100 dark:bg-[#132548] text-[#081225] dark:text-[#F8FAFC]'
+                        : 'border-transparent hover:border-slate-200 dark:hover:border-[#1E325C] text-slate-500 dark:text-slate-400 hover:text-[#081225] dark:hover:text-[#F8FAFC] hover:bg-slate-100 dark:hover:bg-[#132548]'
                     )}
                     aria-label="Notifications"
                   >
                     <Bell className="w-[17px] h-[17px]" />
                     {unreadCount > 0 && (
-                      <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-[#DC2626] text-white text-[9px] font-bold flex items-center justify-center tabular-nums ring-2 ring-white dark:ring-[#0B0F1A]">
+                      <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-[#F01832] text-white text-[9px] font-bold flex items-center justify-center tabular-nums ring-2 ring-white dark:ring-[#0D1B36]">
                         {unreadCount}
                       </span>
                     )}
                   </button>
                   {notifOpen && (
-                    <div className="absolute right-0 mt-2.5 w-80 rounded-2xl border border-slate-200/90 dark:border-white/[0.1] bg-white dark:bg-[#0F1522] shadow-xl shadow-slate-900/10 dark:shadow-black/50 p-3 space-y-2 z-50">
-                      <div className="flex items-center justify-between px-1 pb-1 border-b border-slate-100 dark:border-white/[0.06]">
-                        <span className="text-xs font-semibold text-slate-900 dark:text-white">Notifications</span>
-                        <span className="text-[11px] text-slate-500 tabular-nums">{unreadCount} unread</span>
+                    <div className="absolute right-0 mt-2.5 w-80 rounded-2xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] shadow-xl shadow-[#081225]/10 dark:shadow-black/50 p-3 space-y-2 z-50">
+                      <div className="flex items-center justify-between px-1 pb-2 border-b border-slate-100 dark:border-[#1E325C]">
+                        <span className="text-xs font-semibold text-[#081225] dark:text-[#F8FAFC]">
+                          Notifications
+                        </span>
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                          {unreadCount} unread
+                        </span>
                       </div>
-                      <div className="divide-y divide-slate-100 dark:divide-white/[0.06] max-h-72 overflow-y-auto">
+                      <div className="divide-y divide-slate-100 dark:divide-[#1E325C]/70 max-h-72 overflow-y-auto">
                         {notifications.length === 0 ? (
-                          <p className="text-xs text-slate-500 py-6 px-1 text-center">No notifications yet.</p>
+                          <p className="text-xs text-slate-500 py-6 px-1 text-center">
+                            No notifications yet.
+                          </p>
                         ) : (
                           notifications.map((n) => (
                             <button
@@ -539,21 +603,35 @@ export function DashboardLayout() {
                                   try {
                                     await newspilotApi.notifications.markRead(n.id);
                                   } catch (err) {
-                                    toast.error(extractApiError(err, 'Failed to mark notification read.').message);
+                                    toast.error(
+                                      extractApiError(err, 'Failed to mark notification read.')
+                                        .message
+                                    );
                                     return;
                                   }
                                 }
                                 markNotificationRead(n.id);
                               }}
-                              className="w-full text-left py-2.5 px-1.5 hover:bg-slate-50 dark:hover:bg-white/[0.04] rounded-lg transition-colors duration-150"
+                              className="w-full text-left py-2.5 px-1.5 hover:bg-slate-50 dark:hover:bg-[#132548] rounded-lg transition-colors duration-150"
                             >
                               <div className="flex items-center justify-between gap-2 text-xs">
-                                <span className={cn('font-medium', n.isRead ? 'text-slate-500' : 'text-slate-900 dark:text-slate-100')}>
+                                <span
+                                  className={cn(
+                                    'font-medium',
+                                    n.isRead
+                                      ? 'text-slate-500 dark:text-slate-400'
+                                      : 'text-[#081225] dark:text-[#F8FAFC]'
+                                  )}
+                                >
                                   {n.title}
                                 </span>
-                                <span className="text-[10px] capitalize text-slate-400">{n.severity}</span>
+                                <span className="text-[10px] capitalize text-slate-400">
+                                  {n.severity}
+                                </span>
                               </div>
-                              <p className="text-xs text-slate-500 mt-0.5 line-clamp-2">{n.message}</p>
+                              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-2">
+                                {n.message}
+                              </p>
                             </button>
                           ))
                         )}
@@ -562,7 +640,10 @@ export function DashboardLayout() {
                   )}
                 </div>
 
-                <div className="hidden sm:block h-5 w-px bg-slate-200/90 dark:bg-white/[0.09] mx-0.5" aria-hidden="true" />
+                <div
+                  className="hidden sm:block h-5 w-px bg-slate-200 dark:bg-[#1E325C] mx-0.5"
+                  aria-hidden="true"
+                />
 
                 <div className="relative" ref={accountRef}>
                   <button
@@ -574,13 +655,13 @@ export function DashboardLayout() {
                     className={cn(
                       'flex items-center gap-2.5 h-10 pl-1.5 pr-2.5 rounded-xl border transition-colors duration-150 shrink-0',
                       accountOpen
-                        ? 'border-slate-300/90 dark:border-white/[0.15] bg-slate-100/90 dark:bg-white/[0.08]'
-                        : 'border-slate-200/70 dark:border-white/[0.08] bg-slate-50/70 dark:bg-white/[0.03] hover:bg-slate-100/80 dark:hover:bg-white/[0.07] hover:border-slate-300/80 dark:hover:border-white/[0.14]'
+                        ? 'border-slate-300 dark:border-[#2C4780] bg-slate-100 dark:bg-[#132548]'
+                        : 'border-slate-200 dark:border-[#1E325C] bg-[#F8FAFC] dark:bg-[#081225] hover:bg-slate-100 dark:hover:bg-[#132548]'
                     )}
                     aria-label="Account menu"
                     aria-expanded={accountOpen}
                   >
-                    <div className="w-7 h-7 rounded-lg overflow-hidden bg-gradient-to-br from-[#0066FF] to-[#1D4ED8] text-white flex items-center justify-center text-[11px] font-bold shrink-0 ring-1 ring-black/5 dark:ring-white/15">
+                    <div className="w-7 h-7 rounded-lg overflow-hidden bg-[#1259E8] text-white flex items-center justify-center text-[11px] font-bold shrink-0">
                       {avatarUrl ? (
                         <img
                           src={avatarUrl}
@@ -593,7 +674,7 @@ export function DashboardLayout() {
                       )}
                     </div>
                     <div className="hidden md:flex flex-col items-start text-left min-w-0 leading-tight">
-                      <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 max-w-[132px] truncate">
+                      <span className="text-xs font-semibold text-[#081225] dark:text-[#F8FAFC] max-w-[132px] truncate">
                         {displayName}
                       </span>
                       <span className="text-[10px] text-slate-500 dark:text-slate-400 capitalize whitespace-nowrap">
@@ -609,10 +690,14 @@ export function DashboardLayout() {
                   </button>
 
                   {accountOpen && (
-                    <div className="absolute right-0 mt-2.5 w-64 rounded-2xl border border-slate-200/90 dark:border-white/[0.1] bg-white dark:bg-[#0F1522] shadow-xl shadow-slate-900/10 dark:shadow-black/50 p-2 z-50">
-                      <div className="px-3 py-2.5 border-b border-slate-100 dark:border-white/[0.06]">
-                        <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">{displayName}</p>
-                        <p className="text-[11px] text-slate-500 truncate mt-0.5">{displayEmail}</p>
+                    <div className="absolute right-0 mt-2.5 w-64 rounded-2xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] shadow-xl shadow-[#081225]/10 dark:shadow-black/50 p-2 z-50">
+                      <div className="px-3 py-2.5 border-b border-slate-100 dark:border-[#1E325C]">
+                        <p className="text-xs font-semibold text-[#081225] dark:text-[#F8FAFC] truncate">
+                          {displayName}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                          {displayEmail}
+                        </p>
                         {activeWorkspace && (
                           <p className="text-[10px] font-mono text-slate-400 mt-1 truncate">
                             {activeWorkspace.name} · {activeWorkspace.role}
@@ -626,7 +711,7 @@ export function DashboardLayout() {
                             setAccountOpen(false);
                             navigate('/app/settings');
                           }}
-                          className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.05] transition-colors duration-150"
+                          className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#132548] transition-colors duration-150"
                         >
                           <UserIcon className="w-3.5 h-3.5 text-slate-400" />
                           <span>Account &amp; Workspace Settings</span>
@@ -635,7 +720,7 @@ export function DashboardLayout() {
                           type="button"
                           onClick={handleLogout}
                           disabled={loggingOut}
-                          className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors duration-150 disabled:opacity-60"
+                          className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-[#F01832] dark:text-[#FF5B6E] hover:bg-[#F01832]/[0.07] dark:hover:bg-[#F01832]/15 transition-colors duration-150 disabled:opacity-60"
                         >
                           <LogOut className="w-3.5 h-3.5" />
                           <span>{isDemoMode ? 'Exit Demo Mode' : 'Log out'}</span>
@@ -648,7 +733,7 @@ export function DashboardLayout() {
             </div>
           </header>
 
-          <main className="flex-1 px-4 sm:px-6 lg:px-10 py-6 lg:py-8 max-w-[1440px] w-full mx-auto">
+          <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 lg:py-8 max-w-[1440px] w-full mx-auto">
             <Outlet />
           </main>
         </div>

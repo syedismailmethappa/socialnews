@@ -388,7 +388,7 @@ export function SettingsPage() {
       </div>
 
       {/* Account Card */}
-      <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 flex flex-wrap items-center justify-between gap-4">
+      <div className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6 flex flex-wrap items-center justify-between gap-4">
         <div className="space-y-1 text-sm">
           <h2 className="font-display font-semibold text-base">
             {isDemoMode ? 'Demo Visitor' : user?.fullName || 'Signed-in User'}
@@ -417,7 +417,7 @@ export function SettingsPage() {
       {authStatus === 'authenticated' && user && (
         <form
           onSubmit={(e) => void handleSaveUserPrefs(e)}
-          className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-4"
+          className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6 space-y-4"
         >
           <h2 className="font-display font-semibold text-base">User preferences</h2>
           <div className="grid sm:grid-cols-3 gap-4">
@@ -426,7 +426,7 @@ export function SettingsPage() {
               <input
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm"
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-3 py-2 text-sm"
               />
             </div>
             <div>
@@ -434,7 +434,7 @@ export function SettingsPage() {
               <input
                 value={userTimezone}
                 onChange={(e) => setUserTimezone(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm font-mono"
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-3 py-2 text-sm font-mono"
               />
             </div>
             <div>
@@ -442,7 +442,7 @@ export function SettingsPage() {
               <select
                 value={userLang}
                 onChange={(e) => setUserLang(e.target.value as LanguageCode)}
-                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#090D16] px-3 py-2 text-sm"
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-white dark:bg-[#081225] px-3 py-2 text-sm"
               >
                 <option value="en">English (EN)</option>
                 <option value="ta">Tamil (TA)</option>
@@ -453,7 +453,7 @@ export function SettingsPage() {
           <button
             type="submit"
             disabled={savingUser}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold hover:bg-[#2563EB] disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#1259E8] text-white text-xs font-semibold hover:bg-[#0F49BD] disabled:opacity-60"
           >
             <Save className="w-3.5 h-3.5" />
             <span>{savingUser ? 'Saving…' : 'Save user preferences'}</span>
@@ -465,7 +465,7 @@ export function SettingsPage() {
       {authStatus === 'authenticated' && activeWorkspace && (
         <form
           onSubmit={(e) => void handleSaveWorkspacePrefs(e)}
-          className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-4"
+          className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6 space-y-4"
         >
           <h2 className="font-display font-semibold text-base">Workspace preferences</h2>
           <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -474,7 +474,7 @@ export function SettingsPage() {
               <input
                 value={wsName}
                 onChange={(e) => setWsName(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm"
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-3 py-2 text-sm"
               />
             </div>
             <div>
@@ -482,7 +482,7 @@ export function SettingsPage() {
               <input
                 value={wsTimezone}
                 onChange={(e) => setWsTimezone(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm font-mono"
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-3 py-2 text-sm font-mono"
               />
             </div>
             <div>
@@ -490,7 +490,7 @@ export function SettingsPage() {
               <input
                 value={wsRegion}
                 onChange={(e) => setWsRegion(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm"
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-3 py-2 text-sm"
               />
             </div>
             <div>
@@ -501,14 +501,14 @@ export function SettingsPage() {
                 max={25}
                 value={wsDailyLimit}
                 onChange={(e) => setWsDailyLimit(Number(e.target.value))}
-                className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm font-mono"
+                className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-3 py-2 text-sm font-mono"
               />
             </div>
           </div>
           <button
             type="submit"
             disabled={savingWs}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold hover:bg-[#2563EB] disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#1259E8] text-white text-xs font-semibold hover:bg-[#0F49BD] disabled:opacity-60"
           >
             <Save className="w-3.5 h-3.5" />
             <span>{savingWs ? 'Saving…' : 'Save workspace preferences'}</span>
@@ -518,7 +518,7 @@ export function SettingsPage() {
 
       {/* Automation Mode */}
       {activeWorkspace && (
-        <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-4">
+        <div className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="font-display font-semibold text-base">Automation publishing mode</h2>
             <span className="text-xs font-mono text-slate-500">
@@ -539,8 +539,8 @@ export function SettingsPage() {
                 onClick={() => handleModeChange(mode)}
                 className={`text-left p-4 rounded-xl border transition-colors disabled:opacity-60 ${
                   activeWorkspace.automationMode === mode
-                    ? 'border-[#3B82F6] bg-[#3B82F6]/8'
-                    : 'border-slate-200 dark:border-[#1F2A40] hover:bg-slate-50 dark:hover:bg-[#151E30]'
+                    ? 'border-[#1259E8] bg-[#1259E8]/8'
+                    : 'border-slate-200 dark:border-[#1E325C] hover:bg-slate-50 dark:hover:bg-[#132548]'
                 }`}
               >
                 <div className="text-sm font-semibold">{title}</div>
@@ -553,7 +553,7 @@ export function SettingsPage() {
 
       {/* Licensed News Image Automation */}
       {activeWorkspace && (
-        <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-4">
+        <div className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="font-display font-semibold text-base">Media Discovery Providers</h2>
             <span className="text-xs font-mono text-slate-500">
@@ -581,11 +581,11 @@ export function SettingsPage() {
                     ? 'text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30'
                     : statusLabel === 'Key missing'
                     ? 'text-amber-600 dark:text-amber-400 border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30'
-                    : 'text-slate-500 border-slate-200 dark:border-[#1F2A40] bg-slate-50/60 dark:bg-[#0B111E]';
+                    : 'text-slate-500 border-slate-200 dark:border-[#1E325C] bg-slate-50/60 dark:bg-[#0B111E]';
                 return (
                   <div
                     key={p.id}
-                    className="rounded-lg border border-slate-200 dark:border-[#1F2A40] p-3 space-y-1"
+                    className="rounded-lg border border-slate-200 dark:border-[#1E325C] p-3 space-y-1"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-semibold truncate">{p.name}</span>
@@ -606,7 +606,7 @@ export function SettingsPage() {
           ) : null}
 
           <div className="space-y-3">
-            <label className="flex items-start justify-between gap-4 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+            <label className="flex items-start justify-between gap-4 p-3.5 rounded-xl border border-slate-200 dark:border-[#1E325C] cursor-pointer">
               <div className="space-y-0.5">
                 <div className="text-sm font-semibold">Auto-discover licensed news visuals</div>
                 <p className="text-xs text-slate-500">
@@ -621,11 +621,11 @@ export function SettingsPage() {
                 onChange={(e) =>
                   void applyLicensedImagePolicy({ auto_discover_licensed_images: e.target.checked })
                 }
-                className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                className="mt-1 h-4 w-4 accent-[#1259E8]"
               />
             </label>
 
-            <label className="flex items-start justify-between gap-4 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+            <label className="flex items-start justify-between gap-4 p-3.5 rounded-xl border border-slate-200 dark:border-[#1E325C] cursor-pointer">
               <div className="space-y-0.5">
                 <div className="text-sm font-semibold">Auto-approve verified CC0, public domain &amp; CC BY images</div>
                 <p className="text-xs text-slate-500">
@@ -644,12 +644,12 @@ export function SettingsPage() {
                     void applyLicensedImagePolicy({ auto_approve_verified_cc_images: false }, false);
                   }
                 }}
-                className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                className="mt-1 h-4 w-4 accent-[#1259E8]"
               />
             </label>
 
             <div className="grid sm:grid-cols-2 gap-3 pt-1">
-              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1E325C] cursor-pointer">
                 <div className="space-y-0.5">
                   <div className="text-sm font-semibold">Enable Wikimedia Commons</div>
                   <p className="text-xs text-slate-500">Free CC0, Public Domain &amp; CC BY photos (default ON).</p>
@@ -662,11 +662,11 @@ export function SettingsPage() {
                   onChange={(e) =>
                     void applyLicensedImagePolicy({ enable_wikimedia_commons: e.target.checked })
                   }
-                  className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                  className="mt-1 h-4 w-4 accent-[#1259E8]"
                 />
               </label>
 
-              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1E325C] cursor-pointer">
                 <div className="space-y-0.5">
                   <div className="text-sm font-semibold">Enable Pexels</div>
                   <p className="text-xs text-slate-500">Illustrative photos &amp; portrait video (requires PEXELS_API_KEY).</p>
@@ -677,11 +677,11 @@ export function SettingsPage() {
                   disabled={updatingImagePolicy}
                   checked={Boolean(activeWorkspace.enablePexels)}
                   onChange={(e) => void applyLicensedImagePolicy({ enable_pexels: e.target.checked })}
-                  className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                  className="mt-1 h-4 w-4 accent-[#1259E8]"
                 />
               </label>
 
-              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1E325C] cursor-pointer">
                 <div className="space-y-0.5">
                   <div className="text-sm font-semibold">Enable Unsplash</div>
                   <p className="text-xs text-slate-500">Hotlinked illustrative photos with UTM attribution (requires UNSPLASH_ACCESS_KEY).</p>
@@ -692,11 +692,11 @@ export function SettingsPage() {
                   disabled={updatingImagePolicy}
                   checked={Boolean(activeWorkspace.enableUnsplash)}
                   onChange={(e) => void applyLicensedImagePolicy({ enable_unsplash: e.target.checked })}
-                  className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                  className="mt-1 h-4 w-4 accent-[#1259E8]"
                 />
               </label>
 
-              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1E325C] cursor-pointer">
                 <div className="space-y-0.5">
                   <div className="text-sm font-semibold">Enable public-domain specialist collections</div>
                   <p className="text-xs text-slate-500">NASA Image Library for space/astronomy news only (logos &amp; 3rd-party © filtered).</p>
@@ -707,11 +707,11 @@ export function SettingsPage() {
                   disabled={updatingImagePolicy}
                   checked={Boolean(activeWorkspace.enableNasaMedia)}
                   onChange={(e) => void applyLicensedImagePolicy({ enable_nasa_media: e.target.checked })}
-                  className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                  className="mt-1 h-4 w-4 accent-[#1259E8]"
                 />
               </label>
 
-              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1E325C] cursor-pointer">
                 <div className="space-y-0.5">
                   <div className="text-sm font-semibold">Enable illustrative stock photo fallback</div>
                   <p className="text-xs text-slate-500">Labeled clearly in Tamil (&ldquo;விளக்கப் படம்&rdquo;) when actual photos are unavailable.</p>
@@ -724,11 +724,11 @@ export function SettingsPage() {
                   onChange={(e) =>
                     void applyLicensedImagePolicy({ enable_illustrative_photo_fallback: e.target.checked })
                   }
-                  className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                  className="mt-1 h-4 w-4 accent-[#1259E8]"
                 />
               </label>
 
-              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1E325C] cursor-pointer">
                 <div className="space-y-0.5">
                   <div className="text-sm font-semibold">Enable licensed stock footage fallback</div>
                   <p className="text-xs text-slate-500">Portrait HD MP4 clips from Pexels (audio stripped, labeled &ldquo;விளக்கக் காட்சி&rdquo;).</p>
@@ -741,11 +741,11 @@ export function SettingsPage() {
                   onChange={(e) =>
                     void applyLicensedImagePolicy({ enable_stock_video_fallback: e.target.checked })
                   }
-                  className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                  className="mt-1 h-4 w-4 accent-[#1259E8]"
                 />
               </label>
 
-              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1E325C] cursor-pointer">
                 <div className="space-y-0.5">
                   <div className="text-sm font-semibold">Enable AI illustration fallback</div>
                   <p className="text-xs text-slate-500">Original concept art labeled &ldquo;AI விளக்கப் படம்&rdquo; (requires Gemini &amp; Cloudinary).</p>
@@ -758,11 +758,11 @@ export function SettingsPage() {
                   onChange={(e) =>
                     void applyLicensedImagePolicy({ enable_ai_illustration_fallback: e.target.checked })
                   }
-                  className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                  className="mt-1 h-4 w-4 accent-[#1259E8]"
                 />
               </label>
 
-              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+              <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-[#1E325C] cursor-pointer">
                 <div className="space-y-0.5">
                   <div className="text-sm font-semibold">Enable text-only graphics fallback</div>
                   <p className="text-xs text-slate-500">Off by default. Only turn on to allow plain text-only Reels when no visual exists.</p>
@@ -779,7 +779,7 @@ export function SettingsPage() {
                       void applyLicensedImagePolicy({ enable_text_only_fallback: false }, false);
                     }
                   }}
-                  className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                  className="mt-1 h-4 w-4 accent-[#1259E8]"
                 />
               </label>
             </div>
@@ -789,7 +789,7 @@ export function SettingsPage() {
 
       {/* 24/7 Automated Publishing Schedule & Auto-Approval */}
       {activeWorkspace && (
-        <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-4">
+        <div className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="font-display font-semibold text-base">24/7 Automated Publishing Schedule (IST)</h2>
             <span className="text-xs font-mono text-slate-500">
@@ -824,8 +824,8 @@ export function SettingsPage() {
                   onClick={() => setScheduleMode(opt.key)}
                   className={`text-left p-3.5 rounded-xl border transition-colors ${
                     selected
-                      ? 'border-[#3B82F6] bg-[#3B82F6]/10'
-                      : 'border-slate-200 dark:border-[#1F2A40] hover:border-slate-300 dark:hover:border-slate-600'
+                      ? 'border-[#1259E8] bg-[#1259E8]/10'
+                      : 'border-slate-200 dark:border-[#1E325C] hover:border-slate-300 dark:hover:border-slate-600'
                   }`}
                 >
                   <div className="text-sm font-semibold">{opt.title}</div>
@@ -844,7 +844,7 @@ export function SettingsPage() {
                     value={cycleIntervalMinutes}
                     disabled={updatingReelPolicy}
                     onChange={(e) => setCycleIntervalMinutes(Number(e.target.value))}
-                    className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] px-2.5 py-2 text-xs font-mono"
+                    className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] px-2.5 py-2 text-xs font-mono"
                   >
                     {[60, 120, 180, 240, 360].map((val) => (
                       <option key={val} value={val}>
@@ -860,7 +860,7 @@ export function SettingsPage() {
                     value={cycleStartTimeIst}
                     disabled={updatingReelPolicy}
                     onChange={(e) => setCycleStartTimeIst(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-xs font-mono"
+                    className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-xs font-mono"
                   />
                 </label>
                 <label className="space-y-1">
@@ -872,7 +872,7 @@ export function SettingsPage() {
                     value={imageOffset1}
                     disabled={updatingReelPolicy}
                     onChange={(e) => setImageOffset1(Number(e.target.value))}
-                    className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-xs font-mono"
+                    className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-xs font-mono"
                   />
                 </label>
                 <label className="space-y-1">
@@ -884,7 +884,7 @@ export function SettingsPage() {
                     value={imageOffset2}
                     disabled={updatingReelPolicy}
                     onChange={(e) => setImageOffset2(Number(e.target.value))}
-                    className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-2.5 py-1.5 text-xs font-mono"
+                    className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-2.5 py-1.5 text-xs font-mono"
                   />
                 </label>
                 <label className="space-y-1">
@@ -893,7 +893,7 @@ export function SettingsPage() {
                     value={maxMissedCycles}
                     disabled={updatingReelPolicy}
                     onChange={(e) => setMaxMissedCycles(Number(e.target.value))}
-                    className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] px-2.5 py-2 text-xs font-mono"
+                    className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] px-2.5 py-2 text-xs font-mono"
                   >
                     <option value={1}>1 cycle / tick</option>
                     <option value={2}>2 cycles / tick</option>
@@ -901,7 +901,7 @@ export function SettingsPage() {
                 </label>
               </div>
 
-              <div className="rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-slate-50/60 dark:bg-white/[0.02] p-3">
+              <div className="rounded-lg border border-slate-200 dark:border-[#1E325C] bg-slate-50/60 dark:bg-white/[0.02] p-3">
                 <div className="text-[11px] font-medium text-slate-500 mb-2">
                   Cycle schedule preview (IST) — R: Reel · I1: Image 1 · I2: Image 2
                 </div>
@@ -909,7 +909,7 @@ export function SettingsPage() {
                   {previewCycles.map((c) => (
                     <div
                       key={c.idx}
-                      className="rounded border border-slate-200/80 dark:border-white/[0.06] bg-white dark:bg-[#0F1624] px-2 py-1 text-slate-700 dark:text-slate-300"
+                      className="rounded border border-slate-200/80 dark:border-white/[0.06] bg-white dark:bg-[#0D1B36] px-2 py-1 text-slate-700 dark:text-slate-300"
                     >
                       {c.reel} R · {c.img1} I1 · {c.img2} I2
                     </div>
@@ -933,7 +933,7 @@ export function SettingsPage() {
                         next[idx] = e.target.value;
                         setMorningSlots(next);
                       }}
-                      className="rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-1.5 py-1.5 text-xs font-mono text-center"
+                      className="rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-1.5 py-1.5 text-xs font-mono text-center"
                     />
                   ))}
                 </div>
@@ -953,7 +953,7 @@ export function SettingsPage() {
                         next[idx] = e.target.value;
                         setEveningSlots(next);
                       }}
-                      className="rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-1.5 py-1.5 text-xs font-mono text-center"
+                      className="rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-1.5 py-1.5 text-xs font-mono text-center"
                     />
                   ))}
                 </div>
@@ -982,14 +982,14 @@ export function SettingsPage() {
                     }
               )
             }
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold hover:bg-[#2563EB] disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#1259E8] text-white text-xs font-semibold hover:bg-[#0F49BD] disabled:opacity-60"
           >
             <Save className="w-3.5 h-3.5" />
             <span>{updatingReelPolicy ? 'Saving…' : 'Save publishing schedule'}</span>
           </button>
 
           <div className="space-y-3 pt-2">
-            <label className="flex items-start justify-between gap-4 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+            <label className="flex items-start justify-between gap-4 p-3.5 rounded-xl border border-slate-200 dark:border-[#1E325C] cursor-pointer">
               <div className="space-y-0.5">
                 <div className="text-sm font-semibold">Enable 24/7 automated news pipeline (36 posts/day)</div>
                 <p className="text-xs text-slate-500">
@@ -1009,11 +1009,11 @@ export function SettingsPage() {
                     void applyDailyReelPolicy({ auto_24_7_enabled: false }, false);
                   }
                 }}
-                className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                className="mt-1 h-4 w-4 accent-[#1259E8]"
               />
             </label>
 
-            <label className="flex items-start justify-between gap-4 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+            <label className="flex items-start justify-between gap-4 p-3.5 rounded-xl border border-slate-200 dark:border-[#1E325C] cursor-pointer">
               <div className="space-y-0.5">
                 <div className="text-sm font-semibold">Enable automated Reel pipeline (legacy batch mode)</div>
                 <p className="text-xs text-slate-500">
@@ -1031,11 +1031,11 @@ export function SettingsPage() {
                     void applyDailyReelPolicy({ auto_reel_pipeline_enabled: false }, false);
                   }
                 }}
-                className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                className="mt-1 h-4 w-4 accent-[#1259E8]"
               />
             </label>
 
-            <label className="flex items-start justify-between gap-4 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+            <label className="flex items-start justify-between gap-4 p-3.5 rounded-xl border border-slate-200 dark:border-[#1E325C] cursor-pointer">
               <div className="space-y-0.5">
                 <div className="text-sm font-semibold">Auto-approve verified, rights-cleared content</div>
                 <p className="text-xs text-slate-500">
@@ -1055,11 +1055,11 @@ export function SettingsPage() {
                     void applyDailyReelPolicy({ auto_approve_verified_content: false }, false);
                   }
                 }}
-                className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                className="mt-1 h-4 w-4 accent-[#1259E8]"
               />
             </label>
 
-            <label className="flex items-start justify-between gap-4 p-3.5 rounded-xl border border-slate-200 dark:border-[#1F2A40] cursor-pointer">
+            <label className="flex items-start justify-between gap-4 p-3.5 rounded-xl border border-slate-200 dark:border-[#1E325C] cursor-pointer">
               <div className="space-y-0.5">
                 <div className="text-sm font-semibold">Pre-create Instagram media containers</div>
                 <p className="text-xs text-slate-500">
@@ -1073,7 +1073,7 @@ export function SettingsPage() {
                 onChange={(e) =>
                   void applyDailyReelPolicy({ auto_prepare_ig_containers: e.target.checked })
                 }
-                className="mt-1 h-4 w-4 accent-[#3B82F6]"
+                className="mt-1 h-4 w-4 accent-[#1259E8]"
               />
             </label>
           </div>
@@ -1082,7 +1082,7 @@ export function SettingsPage() {
 
       {/* Create additional workspace (authenticated mode only) */}
       {authStatus === 'authenticated' && (
-        <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-3">
+        <div className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6 space-y-3">
           <h2 className="font-display font-semibold text-base">Create a new workspace</h2>
           <p className="text-xs text-slate-500">
             New workspaces default to Approval mode and Asia/Kolkata timezone with you as Owner.
@@ -1094,12 +1094,12 @@ export function SettingsPage() {
               onChange={(e) => setNewWorkspaceName(e.target.value)}
               placeholder="e.g. Evening Tamil Desk"
               disabled={creatingWorkspace}
-              className="flex-1 min-w-[200px] rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3B82F6]"
+              className="flex-1 min-w-[200px] rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#1259E8]"
             />
             <button
               type="submit"
               disabled={creatingWorkspace || !newWorkspaceName.trim()}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold hover:bg-[#2563EB] disabled:opacity-60"
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#1259E8] text-white text-xs font-semibold hover:bg-[#0F49BD] disabled:opacity-60"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>{creatingWorkspace ? 'Creating…' : 'Create workspace'}</span>
@@ -1109,7 +1109,7 @@ export function SettingsPage() {
       )}
 
       {/* Configured daily quotas */}
-      <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-3 text-sm">
+      <div className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6 space-y-3 text-sm">
         <h2 className="font-display font-semibold text-base">Daily publishing &amp; render limits</h2>
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs pt-2">
           <div>
@@ -1132,7 +1132,7 @@ export function SettingsPage() {
       </div>
 
       {/* Integration Status */}
-      <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-2 text-xs">
+      <div className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6 space-y-2 text-xs">
         <h2 className="font-display font-semibold text-base mb-2">Backend &amp; Integration Status</h2>
         <p className="text-slate-600 dark:text-slate-400">
           Django API:{' '}
@@ -1148,7 +1148,7 @@ export function SettingsPage() {
       {/* Confirmation Dialog for Fully Automatic Mode */}
       {confirmAutoOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <div className="max-w-md w-full rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-4">
+          <div className="max-w-md w-full rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6 space-y-4">
             <h3 className="font-display font-bold text-lg">Confirm Fully Automatic Mode</h3>
             <p className="text-sm text-slate-600 dark:text-slate-400">
               When enabled, verified non-sensitive stories that meet your source rules will be published automatically to connected Instagram accounts without waiting for manual click approval. Sensitive or disputed topics remain blocked.
@@ -1156,7 +1156,7 @@ export function SettingsPage() {
             <div className="flex items-center justify-end gap-3 pt-2">
               <button
                 onClick={() => setConfirmAutoOpen(false)}
-                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-[#1F2A40] text-xs font-medium"
+                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-[#1E325C] text-xs font-medium"
               >
                 Cancel
               </button>
@@ -1166,7 +1166,7 @@ export function SettingsPage() {
                   setConfirmAutoOpen(false);
                   void applyModeChange('automatic', true);
                 }}
-                className="px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold disabled:opacity-60"
+                className="px-4 py-2 rounded-lg bg-[#1259E8] text-white text-xs font-semibold disabled:opacity-60"
               >
                 Enable automatic mode
               </button>
@@ -1178,7 +1178,7 @@ export function SettingsPage() {
       {/* Confirmation Dialog for Auto-Approving Verified Open-License Images */}
       {confirmAutoCcOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <div className="max-w-md w-full rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-4">
+          <div className="max-w-md w-full rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6 space-y-4">
             <h3 className="font-display font-bold text-lg">Confirm Verified License Auto-Approval</h3>
             <p className="text-sm text-slate-600 dark:text-slate-400">
               Only Wikimedia Commons photographs with individually verified CC0, public domain, or CC BY license metadata, valid license URLs, attribution, relevance, and current-event checks will be auto-approved. BBC, Reuters, AP, Google Images, ShareAlike (SA), NC/ND, and historical photos remain blocked or pending manual review.
@@ -1186,7 +1186,7 @@ export function SettingsPage() {
             <div className="flex items-center justify-end gap-3 pt-2">
               <button
                 onClick={() => setConfirmAutoCcOpen(false)}
-                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-[#1F2A40] text-xs font-medium"
+                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-[#1E325C] text-xs font-medium"
               >
                 Cancel
               </button>
@@ -1196,7 +1196,7 @@ export function SettingsPage() {
                   setConfirmAutoCcOpen(false);
                   void applyLicensedImagePolicy({ auto_approve_verified_cc_images: true }, true);
                 }}
-                className="px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold disabled:opacity-60"
+                className="px-4 py-2 rounded-lg bg-[#1259E8] text-white text-xs font-semibold disabled:opacity-60"
               >
                 Enable verified auto-approval
               </button>
@@ -1208,7 +1208,7 @@ export function SettingsPage() {
       {/* Confirmation Dialog for 24/7 Automated Pipeline */}
       {confirm247Open && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <div className="max-w-md w-full rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-4">
+          <div className="max-w-md w-full rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6 space-y-4">
             <h3 className="font-display font-bold text-lg">Confirm 24/7 Automated Pipeline</h3>
             <p className="text-sm text-slate-600 dark:text-slate-400">
               This enables continuous 24/7 news collection and publishing (up to 12 Reels + 24 Image posts = 36 posts per IST day). Posts never publish early, missed cycles are burst-capped, Instagram&apos;s live quota is checked before publishing, and backend DRY_RUN/live-publish gates still apply.
@@ -1216,7 +1216,7 @@ export function SettingsPage() {
             <div className="flex items-center justify-end gap-3 pt-2">
               <button
                 onClick={() => setConfirm247Open(false)}
-                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-[#1F2A40] text-xs font-medium"
+                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-[#1E325C] text-xs font-medium"
               >
                 Cancel
               </button>
@@ -1226,7 +1226,7 @@ export function SettingsPage() {
                   setConfirm247Open(false);
                   void applyDailyReelPolicy({ auto_24_7_enabled: true }, true);
                 }}
-                className="px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold disabled:opacity-60"
+                className="px-4 py-2 rounded-lg bg-[#1259E8] text-white text-xs font-semibold disabled:opacity-60"
               >
                 Enable 24/7 pipeline
               </button>
@@ -1238,7 +1238,7 @@ export function SettingsPage() {
       {/* Confirmation Dialog for Daily Reel Pipeline */}
       {confirmReelPipelineOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <div className="max-w-md w-full rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-4">
+          <div className="max-w-md w-full rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6 space-y-4">
             <h3 className="font-display font-bold text-lg">Confirm Automated Reel Pipeline</h3>
             <p className="text-sm text-slate-600 dark:text-slate-400">
               This enables automatic creation of daily IST Reel slots and queues individual Tamil news Reels while respecting your MAX_VIDEOS_DAILY render limit and DRY_RUN protections.
@@ -1246,7 +1246,7 @@ export function SettingsPage() {
             <div className="flex items-center justify-end gap-3 pt-2">
               <button
                 onClick={() => setConfirmReelPipelineOpen(false)}
-                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-[#1F2A40] text-xs font-medium"
+                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-[#1E325C] text-xs font-medium"
               >
                 Cancel
               </button>
@@ -1256,7 +1256,7 @@ export function SettingsPage() {
                   setConfirmReelPipelineOpen(false);
                   void applyDailyReelPolicy({ auto_reel_pipeline_enabled: true }, true);
                 }}
-                className="px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold disabled:opacity-60"
+                className="px-4 py-2 rounded-lg bg-[#1259E8] text-white text-xs font-semibold disabled:opacity-60"
               >
                 Enable Reel pipeline
               </button>
@@ -1268,7 +1268,7 @@ export function SettingsPage() {
       {/* Confirmation Dialog for Auto-Approving Verified Reels */}
       {confirmReelAutoApproveOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <div className="max-w-md w-full rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-4">
+          <div className="max-w-md w-full rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6 space-y-4">
             <h3 className="font-display font-bold text-lg">Confirm Verified Reel Auto-Approval</h3>
             <p className="text-sm text-slate-600 dark:text-slate-400">
               Only non-sensitive, verified stories with cleared image rights (or approved text-only graphics) will be auto-scheduled to their IST time slot. Sensitive, disputed, or unresolved-rights items always stay in editorial review. Live publishing still requires backend DRY_RUN=false and dual live-publish gates.
@@ -1276,7 +1276,7 @@ export function SettingsPage() {
             <div className="flex items-center justify-end gap-3 pt-2">
               <button
                 onClick={() => setConfirmReelAutoApproveOpen(false)}
-                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-[#1F2A40] text-xs font-medium"
+                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-[#1E325C] text-xs font-medium"
               >
                 Cancel
               </button>
@@ -1286,7 +1286,7 @@ export function SettingsPage() {
                   setConfirmReelAutoApproveOpen(false);
                   void applyDailyReelPolicy({ auto_approve_verified_content: true }, true);
                 }}
-                className="px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold disabled:opacity-60"
+                className="px-4 py-2 rounded-lg bg-[#1259E8] text-white text-xs font-semibold disabled:opacity-60"
               >
                 Enable Reel auto-approval
               </button>
@@ -1298,7 +1298,7 @@ export function SettingsPage() {
       {/* Confirmation Dialog for Automatic Text-Only Video Fallback */}
       {confirmTextOnlyFallbackOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <div className="max-w-md w-full rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6 space-y-4">
+          <div className="max-w-md w-full rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6 space-y-4">
             <h3 className="font-display font-bold text-lg">Confirm Automatic Text-Only Fallback</h3>
             <p className="text-sm text-slate-600 dark:text-slate-400">
               When disabled (recommended), articles with no suitable licensed photo, stock clip, or AI illustration are skipped in favor of another verified story. Enabling this allows automatic plain text-only Reels when every enabled visual provider returns no match.
@@ -1306,7 +1306,7 @@ export function SettingsPage() {
             <div className="flex items-center justify-end gap-3 pt-2">
               <button
                 onClick={() => setConfirmTextOnlyFallbackOpen(false)}
-                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-[#1F2A40] text-xs font-medium"
+                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-[#1E325C] text-xs font-medium"
               >
                 Cancel
               </button>
@@ -1316,7 +1316,7 @@ export function SettingsPage() {
                   setConfirmTextOnlyFallbackOpen(false);
                   void applyLicensedImagePolicy({ enable_text_only_fallback: true }, true);
                 }}
-                className="px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold disabled:opacity-60"
+                className="px-4 py-2 rounded-lg bg-[#1259E8] text-white text-xs font-semibold disabled:opacity-60"
               >
                 Enable text-only fallback
               </button>

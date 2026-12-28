@@ -270,10 +270,10 @@ export function NewsEditorialPage() {
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search headlines..."
-              className="pl-9 pr-3 py-2 w-56 rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-xs focus:outline-none focus:ring-2 focus:ring-[#3B82F6]"
+              className="pl-9 pr-3 py-2 w-56 rounded-lg border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] text-xs focus:outline-none focus:ring-2 focus:ring-[#1259E8]"
             />
           </div>
-          <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#0F1624] border border-slate-200 dark:border-[#1F2A40]">
+          <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#0D1B36] border border-slate-200 dark:border-[#1E325C]">
             {[
               { id: 'all', label: 'All' },
               { id: 'approved', label: 'Approved' },
@@ -285,7 +285,7 @@ export function NewsEditorialPage() {
                 onClick={() => setStatusFilter(tab.id as typeof statusFilter)}
                 className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
                   statusFilter === tab.id
-                    ? 'bg-white dark:bg-[#151E30] text-slate-900 dark:text-white shadow-sm'
+                    ? 'bg-white dark:bg-[#132548] text-slate-900 dark:text-white shadow-sm'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
@@ -308,7 +308,7 @@ export function NewsEditorialPage() {
                 setBusyAction(null);
               }
             }}
-            className="px-3 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#151E30] disabled:opacity-50"
+            className="px-3 py-2 rounded-lg border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#132548] disabled:opacity-50"
           >
             {busyAction === 'reclassify' ? 'Reclassifying…' : 'Fix categories'}
           </button>
@@ -319,7 +319,7 @@ export function NewsEditorialPage() {
         {/* Articles List */}
         <div className="lg:col-span-5 space-y-3">
           {filtered.length === 0 ? (
-            <div className="rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-8 text-center text-sm text-slate-500">
+            <div className="rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-8 text-center text-sm text-slate-500">
               {articles.length === 0
                 ? 'No collected articles yet. Add an RSS source and run Collect News.'
                 : 'No stories match this filter.'}
@@ -335,8 +335,8 @@ export function NewsEditorialPage() {
                 }}
                 className={`w-full text-left rounded-xl border p-4 transition-colors ${
                   selected?.id === art.id
-                    ? 'border-[#3B82F6] bg-white dark:bg-[#0F1624]'
-                    : 'border-slate-200 dark:border-[#1F2A40] bg-white/70 dark:bg-[#0F1624]/60 hover:bg-white dark:hover:bg-[#0F1624]'
+                    ? 'border-[#1259E8] bg-white dark:bg-[#0D1B36]'
+                    : 'border-slate-200 dark:border-[#1E325C] bg-white/70 dark:bg-[#0D1B36]/60 hover:bg-white dark:hover:bg-[#0D1B36]'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
@@ -371,11 +371,11 @@ export function NewsEditorialPage() {
         </div>
 
         {/* Review Detail Panel */}
-        <div className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] overflow-hidden">
+        <div className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] overflow-hidden">
           {selected ? (
             <div>
               {selected.imageUrl ? (
-                <div className="relative h-56 w-full overflow-hidden border-b border-slate-200 dark:border-[#1F2A40]">
+                <div className="relative h-56 w-full overflow-hidden border-b border-slate-200 dark:border-[#1E325C]">
                   <img
                     src={selected.imageUrl}
                     alt={selected.title}
@@ -393,7 +393,7 @@ export function NewsEditorialPage() {
                   </div>
                 </div>
               ) : (
-                <div className="px-6 py-4 border-b border-slate-200 dark:border-[#1F2A40] bg-slate-50 dark:bg-[#090D16] space-y-2.5">
+                <div className="px-6 py-4 border-b border-slate-200 dark:border-[#1E325C] bg-slate-50 dark:bg-[#081225] space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 text-xs">
                       <ImageOff className="w-4 h-4 text-amber-500 shrink-0" />
@@ -405,7 +405,7 @@ export function NewsEditorialPage() {
                       <button
                         disabled={busyAction !== null}
                         onClick={() => void handleRetryImage(false)}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-[#151E30] disabled:opacity-50"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-300 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-[#132548] disabled:opacity-50"
                       >
                         <RefreshCw className={`w-3 h-3 ${busyAction === 'retry-image' ? 'animate-spin' : ''}`} />
                         <span>{busyAction === 'retry-image' ? 'Retrying…' : 'Retry image'}</span>
@@ -421,12 +421,12 @@ export function NewsEditorialPage() {
                         value={manualPublisherUrl}
                         onChange={(e) => setManualPublisherUrl(e.target.value)}
                         placeholder="Optional: paste direct HTTPS publisher article URL..."
-                        className="flex-1 rounded-md border border-slate-300 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] px-2.5 py-1.5 text-[11px] focus:outline-none focus:ring-2 focus:ring-[#3B82F6]"
+                        className="flex-1 rounded-md border border-slate-300 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] px-2.5 py-1.5 text-[11px] focus:outline-none focus:ring-2 focus:ring-[#1259E8]"
                       />
                       <button
                         disabled={busyAction !== null || !manualPublisherUrl.trim()}
                         onClick={() => void handleRetryImage(true)}
-                        className="px-2.5 py-1.5 rounded-md bg-[#3B82F6] text-white text-[11px] font-medium disabled:opacity-50"
+                        className="px-2.5 py-1.5 rounded-md bg-[#1259E8] text-white text-[11px] font-medium disabled:opacity-50"
                       >
                         Resolve & fetch
                       </button>
@@ -452,18 +452,18 @@ export function NewsEditorialPage() {
                       <input
                         value={draftTitle}
                         onChange={(e) => setDraftTitle(e.target.value)}
-                        className="flex-1 rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm font-semibold"
+                        className="flex-1 rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-3 py-2 text-sm font-semibold"
                       />
                       <button
                         disabled={busyAction === 'title'}
                         onClick={() => void handleSaveTitle()}
-                        className="px-3 py-2 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold disabled:opacity-60"
+                        className="px-3 py-2 rounded-lg bg-[#1259E8] text-white text-xs font-semibold disabled:opacity-60"
                       >
                         {busyAction === 'title' ? 'Saving…' : 'Save'}
                       </button>
                       <button
                         onClick={() => setEditingTitle(false)}
-                        className="px-2.5 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] text-xs"
+                        className="px-2.5 py-2 rounded-lg border border-slate-200 dark:border-[#1E325C] text-xs"
                       >
                         Cancel
                       </button>
@@ -476,7 +476,7 @@ export function NewsEditorialPage() {
                           setDraftTitle(selected.title);
                           setEditingTitle(true);
                         }}
-                        className="text-xs text-[#3B82F6] hover:underline shrink-0"
+                        className="text-xs text-[#1259E8] hover:underline shrink-0"
                       >
                         Edit headline
                       </button>
@@ -492,17 +492,17 @@ export function NewsEditorialPage() {
                 )}
 
                 {/* Multilingual AI Summary Tabs */}
-                <div className="space-y-3 pt-4 border-t border-slate-200 dark:border-[#1F2A40]">
+                <div className="space-y-3 pt-4 border-t border-slate-200 dark:border-[#1E325C]">
                   <div className="flex items-center justify-between gap-4">
                     <h3 className="text-sm font-semibold">Structured editorial summary</h3>
-                    <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#090D16]">
+                    <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#081225]">
                       {(['en', 'ta', 'hi'] as LanguageCode[]).map((lang) => (
                         <button
                           key={lang}
                           onClick={() => setSummaryLang(lang)}
                           className={`px-2.5 py-1 rounded text-xs font-medium uppercase ${
                             summaryLang === lang
-                              ? 'bg-white dark:bg-[#151E30] text-slate-900 dark:text-white shadow-sm'
+                              ? 'bg-white dark:bg-[#132548] text-slate-900 dark:text-white shadow-sm'
                               : 'text-slate-500'
                           }`}
                         >
@@ -523,22 +523,22 @@ export function NewsEditorialPage() {
                         </ul>
                       )}
                       {activeSummary.caption && (
-                        <div className="mt-2 p-3 rounded-lg bg-slate-50 dark:bg-[#090D16] border border-slate-200 dark:border-[#1F2A40] text-xs space-y-1">
+                        <div className="mt-2 p-3 rounded-lg bg-slate-50 dark:bg-[#081225] border border-slate-200 dark:border-[#1E325C] text-xs space-y-1">
                           <p className="font-semibold text-slate-500">Saved Instagram caption</p>
                           <p className="text-slate-700 dark:text-slate-300">{activeSummary.caption}</p>
                           {activeSummary.hashtags.length > 0 && (
-                            <p className="font-mono text-[#3B82F6]">{activeSummary.hashtags.join(' ')}</p>
+                            <p className="font-mono text-[#1259E8]">{activeSummary.hashtags.join(' ')}</p>
                           )}
                         </div>
                       )}
                     </div>
                   ) : (
-                    <div className="rounded-lg border border-dashed border-slate-300 dark:border-[#1F2A40] p-4 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500">
+                    <div className="rounded-lg border border-dashed border-slate-300 dark:border-[#1E325C] p-4 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500">
                       <span>No {summaryLang.toUpperCase()} summary saved yet for this story.</span>
                       <button
                         disabled={busyAction === 'summarize' || isDemoMode}
                         onClick={() => void handleGenerateSummary(summaryLang)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#3B82F6] text-white font-semibold disabled:opacity-50"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1259E8] text-white font-semibold disabled:opacity-50"
                       >
                         <Sparkles className="w-3.5 h-3.5" />
                         <span>{busyAction === 'summarize' ? 'Generating…' : `Generate ${summaryLang.toUpperCase()} summary`}</span>
@@ -548,14 +548,14 @@ export function NewsEditorialPage() {
                 </div>
 
                 {/* Corroborating Sources */}
-                <div className="space-y-2 pt-4 border-t border-slate-200 dark:border-[#1F2A40]">
+                <div className="space-y-2 pt-4 border-t border-slate-200 dark:border-[#1E325C]">
                   <div className="flex items-center justify-between">
                     <h3 className="text-xs font-semibold text-slate-500">Corroborating sources</h3>
                     {!isDemoMode && (
                       <button
                         disabled={busyAction === 'verify'}
                         onClick={() => void handleVerify()}
-                        className="inline-flex items-center gap-1 text-xs text-[#3B82F6] hover:underline disabled:opacity-50"
+                        className="inline-flex items-center gap-1 text-xs text-[#1259E8] hover:underline disabled:opacity-50"
                       >
                         <ShieldCheck className="w-3.5 h-3.5" />
                         <span>{busyAction === 'verify' ? 'Verifying…' : 'Run verification'}</span>
@@ -568,7 +568,7 @@ export function NewsEditorialPage() {
                         href={selected.url}
                         target="_blank"
                         rel="noreferrer"
-                        className="flex items-center justify-between text-xs text-[#3B82F6] hover:underline"
+                        className="flex items-center justify-between text-xs text-[#1259E8] hover:underline"
                       >
                         <span>Primary source: {selected.publisher}</span>
                         <ExternalLink className="w-3.5 h-3.5" />
@@ -580,7 +580,7 @@ export function NewsEditorialPage() {
                           href={src.url}
                           target="_blank"
                           rel="noreferrer"
-                          className="flex items-center justify-between text-xs text-[#3B82F6] hover:underline"
+                          className="flex items-center justify-between text-xs text-[#1259E8] hover:underline"
                         >
                           <span>{src.publisher}</span>
                           <ExternalLink className="w-3.5 h-3.5" />
@@ -591,7 +591,7 @@ export function NewsEditorialPage() {
                 </div>
 
                 {/* Actions */}
-                <div className="flex flex-wrap items-center gap-3 pt-4 border-t border-slate-200 dark:border-[#1F2A40]">
+                <div className="flex flex-wrap items-center gap-3 pt-4 border-t border-slate-200 dark:border-[#1E325C]">
                   <button
                     disabled={busyAction !== null}
                     onClick={() => void handleApprove()}
@@ -610,7 +610,7 @@ export function NewsEditorialPage() {
                   </button>
                   <button
                     onClick={() => navigate(`/app/templates?articleId=${encodeURIComponent(selected.id)}&lang=${summaryLang}`)}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#151E30]"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-slate-200 dark:border-[#1E325C] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#132548]"
                   >
                     <Layers className="w-3.5 h-3.5" />
                     <span>Generate graphic</span>
@@ -623,7 +623,7 @@ export function NewsEditorialPage() {
                         ? 'Create a Reel project in Django and open Video Studio'
                         : 'Approve this article first to generate a Reel'
                     }
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-slate-200 dark:border-[#1F2A40] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#151E30] disabled:opacity-60"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-slate-200 dark:border-[#1E325C] text-xs font-medium hover:bg-slate-100 dark:hover:bg-[#132548] disabled:opacity-60"
                   >
                     <Film className="w-3.5 h-3.5" />
                     <span>{busyAction === 'reel' ? 'Creating Reel…' : 'Generate Reel'}</span>

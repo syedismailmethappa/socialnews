@@ -33,10 +33,10 @@ export function LegalPage({ type }: { type: 'privacy' | 'terms' | 'deletion' | '
   const [submitted, setSubmitted] = useState(false);
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#090D16] text-slate-900 dark:text-slate-100">
-      <header className="border-b border-slate-200 dark:border-[#1F2A40] h-16 px-6 flex items-center justify-between max-w-5xl mx-auto">
+    <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#081225] text-slate-900 dark:text-slate-100">
+      <header className="border-b border-slate-200 dark:border-[#1E325C] h-16 px-6 flex items-center justify-between max-w-5xl mx-auto">
         <Link to="/" className="font-display font-bold">IsmaNews</Link>
-        <Link to="/app" className="text-sm font-medium text-[#3B82F6] hover:underline">Open Newsroom</Link>
+        <Link to="/app" className="text-sm font-medium text-[#1259E8] hover:underline">Open Newsroom</Link>
       </header>
       <main className="max-w-3xl mx-auto px-6 py-16 space-y-6">
         {type === 'contact' ? (
@@ -56,12 +56,12 @@ export function LegalPage({ type }: { type: 'privacy' | 'terms' | 'deletion' | '
                   setSubmitted(true);
                   toast.success('Inquiry recorded.');
                 }}
-                className="space-y-4 rounded-xl border border-slate-200 dark:border-[#1F2A40] bg-white dark:bg-[#0F1624] p-6"
+                className="space-y-4 rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-6"
               >
-                <input required placeholder="Your name" className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm" />
-                <input required type="email" placeholder="Email address" className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm" />
-                <textarea required rows={4} placeholder="How can we help?" className="w-full rounded-lg border border-slate-300 dark:border-[#1F2A40] bg-transparent px-3 py-2 text-sm" />
-                <button className="px-4 py-2 rounded-lg bg-[#3B82F6] text-white text-sm font-semibold">Send message</button>
+                <input required placeholder="Your name" className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-3 py-2 text-sm" />
+                <input required type="email" placeholder="Email address" className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-3 py-2 text-sm" />
+                <textarea required rows={4} placeholder="How can we help?" className="w-full rounded-lg border border-slate-300 dark:border-[#1E325C] bg-transparent px-3 py-2 text-sm" />
+                <button className="px-4 py-2 rounded-lg bg-[#1259E8] text-white text-sm font-semibold">Send message</button>
               </form>
             )}
           </>
