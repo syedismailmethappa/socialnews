@@ -82,6 +82,9 @@ def get_article_effective_rights_status(article: Any) -> str:
     if stored_rights == "text_only_approved" and text_only:
         return "text_only_approved"
 
+    if stored_rights == "rights_pending" and not text_only:
+        return "rights_pending"
+
     if not img_url:
         return "text_only_approved" if text_only else "missing"
 

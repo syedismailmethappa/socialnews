@@ -388,8 +388,12 @@ def ensure_daily_reel_slots(
     return results
 
 
-def is_article_eligible_for_auto_reel(article: NewsArticle) -> tuple[bool, str]:
-    """Check whether an article satisfies factual verification and safety rules for auto selection."""
+def is_article_eligible_for_auto_reel(
+    article: NewsArticle,
+    *,
+    check_image_rights: bool = True,
+) -> tuple[bool, str]:
+    """Check whether an article satisfies factual verification, safety, and image-rights rules for auto selection."""
     if article.is_duplicate:
         return False, "Article is marked as duplicate."
     if article.editorial_status == NewsArticle.EditorialStatus.REJECTED:
@@ -400,6 +404,10 @@ def is_article_eligible_for_auto_reel(article: NewsArticle) -> tuple[bool, str]:
         return False, f"Verification status '{article.verification_status}' requires editorial review."
     if article.verification_status not in _ELIGIBLE_VERIFICATION_STATUSES:
         return False, f"Verification status '{article.verification_status}' is not eligible."
+    if check_image_rights:
+        rights_ok, rights_reason = check_article_rights_for_publishing(article)
+        if not rights_ok:
+            return False, rights_reason
     return True, ""
 
 
@@ -497,7 +505,10 @@ def select_batch_articles(
             continue
         if art.canonical_url and art.canonical_url in used_urls:
             continue
-        eligible, elig_reason = is_article_eligible_for_auto_reel(art)
+        eligible, elig_reason = is_article_eligible_for_auto_reel(
+            art,
+            check_image_rights=not require_cleared_rights,
+        )
         if not eligible:
             if selection_stats is not None:
                 selection_stats.setdefault("skipped", []).append(
