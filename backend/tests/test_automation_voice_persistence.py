@@ -169,7 +169,7 @@ def _fake_tamil_script(
             VideoScriptSceneSchema(
                 article_id=str(art.id),
                 headline="IsmaNEWS சுருக்கம்",
-                on_screen_text="IsmaNEWS",
+                on_screen_text="IsmaNEWS தமிழ் செய்திகள்",
                 narration_text="நம்பகமான தமிழ் செய்திகளுக்கு இணைந்திருங்கள்.",
                 visual_instruction="ISMA TAMIL NEWS outro card",
                 duration_seconds=8.0,

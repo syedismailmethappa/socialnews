@@ -1652,12 +1652,13 @@ class WorkerCompleteJobView(APIView):
                         error_message=f"Attempt {job.attempts}/{job.max_attempts} failed (retrying): {job.last_error}"[:1000],
                     )
             slot_uuid = _parse_uuid((job.payload or {}).get("daily_reel_slot_id"))
+            recovered = False
+            recovery: dict | None = None
             if (
                 slot_uuid
                 and job.status == AutomationJob.Status.FAILED
                 and job.job_type in {AutomationJob.JobType.RENDER_VIDEO, AutomationJob.JobType.RENDER_IMAGE}
             ):
-                recovered = False
                 if (
                     job.job_type == AutomationJob.JobType.RENDER_VIDEO
                     and (
@@ -1698,9 +1699,12 @@ class WorkerCompleteJobView(APIView):
                     )
         if succeeded:
             job.save(update_fields=["status", "result", "last_error", "updated_at"])
-        else:
-            job.save(update_fields=update_fields)
-        return Response({"status": job.status})
+            return Response({"status": job.status})
+        job.save(update_fields=update_fields)
+        resp_data = {"status": job.status, "slot_recovered": recovered}
+        if recovery is not None:
+            resp_data["slot_recovery"] = recovery
+        return Response(resp_data)
 
 
 class WorkerPrepareDailyReelsView(APIView):

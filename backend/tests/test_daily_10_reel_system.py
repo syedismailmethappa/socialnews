@@ -124,11 +124,11 @@ def _make_article(
     return NewsArticle.objects.create(
         workspace=ws,
         primary_source=src,
-        title=f"Tamil headline story {idx}",
+        title=f"தமிழ்நாட்டில் முக்கிய செய்தி தொகுப்பு {idx}",
         canonical_url=url,
         content_hash=chash,
         publisher_name="Verified Tamil Wire",
-        excerpt=f"Summary excerpt for story {idx}.",
+        excerpt=f"சரிபார்க்கப்பட்ட முக்கிய தமிழ் செய்தி சுருக்கம் {idx}. அதிகாரப்பூர்வ தகவல்கள் வெளியிடப்பட்டுள்ளன.",
         category="Tamil Nadu",
         language="ta",
         published_at=published_at or timezone.now() - timedelta(hours=1),

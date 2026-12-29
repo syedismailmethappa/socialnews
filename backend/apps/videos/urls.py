@@ -3,7 +3,7 @@ from pathlib import Path
 import cloudinary.uploader
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from django.urls import include, path
 from django.utils import timezone
 from rest_framework import permissions, serializers, status, viewsets
@@ -57,24 +57,45 @@ def _project_is_published(project: VideoProject) -> bool:
     from apps.publishing.models import ContentDraft, DailyReelSlot, PublishedPost
 
     if DailyReelSlot.objects.filter(
+        workspace_id=project.workspace_id,
         video_project=project,
         status=DailyReelSlot.Status.PUBLISHED,
     ).exists():
         return True
-    if DailyReelSlot.objects.filter(
-        video_project=project,
-        scheduled_post__published_post__isnull=False,
-    ).exists():
+    slot_draft_published = PublishedPost.objects.filter(
+        workspace_id=project.workspace_id,
+        draft__isnull=False,
+        draft_id=OuterRef("draft_id"),
+    )
+    scheduled_post_published = PublishedPost.objects.filter(
+        workspace_id=project.workspace_id,
+        draft__isnull=False,
+        draft_id=OuterRef("scheduled_post__draft_id"),
+        instagram_account_id=OuterRef("scheduled_post__instagram_account_id"),
+    )
+    if (
+        DailyReelSlot.objects.filter(
+            workspace_id=project.workspace_id,
+            video_project=project,
+        )
+        .filter(
+            Q(draft__status=ContentDraft.Status.PUBLISHED)
+            | Q(scheduled_post__status=ContentDraft.Status.PUBLISHED)
+            | (Q(draft_id__isnull=False) & Exists(slot_draft_published))
+            | (Q(scheduled_post_id__isnull=False) & Q(scheduled_post__draft_id__isnull=False) & Exists(scheduled_post_published))
+        )
+        .exists()
+    ):
         return True
     if project.output_media_id:
         if ContentDraft.objects.filter(
-            workspace=project.workspace,
+            workspace_id=project.workspace_id,
             media_assets__id=project.output_media_id,
             status=ContentDraft.Status.PUBLISHED,
         ).exists():
             return True
         if PublishedPost.objects.filter(
-            workspace=project.workspace,
+            workspace_id=project.workspace_id,
             draft__media_assets__id=project.output_media_id,
         ).exists():
             return True

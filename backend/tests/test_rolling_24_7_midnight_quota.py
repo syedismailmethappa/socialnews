@@ -97,11 +97,11 @@ def _make_article(
     return NewsArticle.objects.create(
         workspace=ws,
         primary_source=src,
-        title=f"Verified Tamil Story {idx} {uuid.uuid4().hex[:4]}",
+        title=f"சரிபார்க்கப்பட்ட தமிழ் செய்தி {idx}",
         canonical_url=f"https://news.example.org/mq-{idx}-{uuid.uuid4().hex[:6]}",
         content_hash=uuid.uuid4().hex + uuid.uuid4().hex,
         publisher_name="Verified Wire",
-        excerpt="Verified news excerpt",
+        excerpt="சரிபார்க்கப்பட்ட முக்கிய தமிழ் செய்தி சுருக்கம்.",
         category="Tamil Nadu",
         language="ta",
         published_at=published_at,
@@ -176,7 +176,7 @@ def _fake_tamil_script(
             VideoScriptSceneSchema(
                 article_id=str(art.id),
                 headline="IsmaNEWS சுருக்கம்",
-                on_screen_text="IsmaNEWS",
+                on_screen_text="IsmaNEWS தமிழ் செய்திகள்",
                 narration_text="நம்பகமான தமிழ் செய்திகளுக்கு இணைந்திருங்கள்.",
                 visual_instruction="ISMA TAMIL NEWS outro card",
                 duration_seconds=7.0,

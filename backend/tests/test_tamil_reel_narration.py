@@ -550,7 +550,7 @@ def test_economic_times_bengali_on_screen_text_regeneration_and_save_guard():
         voice_config=valluvar,
         opening_hook="இந்திய தொழிற்துறை வளர்ச்சி",
         narration_script=f"{TAMIL_STANDARD_INTRO} இந்திய தொழிற்துறை வளர்ச்சி அதிகரித்துள்ளது. {TAMIL_OUTRO}",
-        status=VideoProject.Status.DRAFT,
+        status=VideoProject.Status.QUEUED,
     )
     vp.source_articles.add(art)
 
@@ -582,7 +582,7 @@ def test_economic_times_bengali_on_screen_text_regeneration_and_save_guard():
     )
     with patch("apps.ai_agents.services._call_gemini_json", return_value=clean_payload):
         render_resp = client.post(
-            f"/api/v1/videos/projects/{vp.id}/render/",
+            f"/api/v1/videos/{vp.id}/render/",
             {"dry_run": True},
             format="json",
         )
@@ -662,7 +662,7 @@ def test_economic_times_bengali_on_screen_text_regeneration_and_save_guard():
     )
     with patch("apps.ai_agents.services._call_gemini_json", return_value=clean_payload):
         pub_resp = client.post(
-            f"/api/v1/videos/projects/{bad_db_scene_pub.id}/render/",
+            f"/api/v1/videos/{bad_db_scene_pub.id}/render/",
             {"dry_run": True},
             format="json",
         )
@@ -1086,7 +1086,7 @@ def test_prepare_cycle_and_worker_completion_skip_unrecoverable_story_and_pick_a
         excerpt="புதிய துணை மின்நிலையம் அமைக்க அனுமதி வழங்கப்பட்டுள்ளது.",
         canonical_url="https://economictimes.indiatimes.com/story-alt",
         publisher_name="Economic Times",
-        published_at=prep_now - timedelta(minutes=8),
+        published_at=timezone.now() - timedelta(minutes=8),
         category="tamil_nadu",
         language="ta",
         verification_status=NewsArticle.VerificationStatus.APPROVED,

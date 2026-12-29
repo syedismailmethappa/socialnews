@@ -124,7 +124,7 @@ def _make_article(
         canonical_url=f"https://news.example.org/{uuid.uuid4().hex[:10]}",
         content_hash=content_hash or (uuid.uuid4().hex + uuid.uuid4().hex),
         publisher_name="Verified Wire",
-        excerpt=f"Verified excerpt for {title}",
+        excerpt=f"சரிபார்க்கப்பட்ட முக்கிய தமிழ் செய்தி சுருக்கம்: {title}" if language == "ta" else f"Verified excerpt for {title}",
         category="Tamil Nadu",
         language=language,
         published_at=when_utc,
@@ -213,7 +213,7 @@ def _make_tamil_video_script(
             VideoScriptSceneSchema(
                 article_id=str(article.id),
                 headline="IsmaNEWS சுருக்கம்",
-                on_screen_text="IsmaNEWS",
+                on_screen_text="IsmaNEWS தமிழ் செய்திகள்",
                 narration_text="நம்பகமான தமிழ் செய்திகளுக்கு இணைந்திருங்கள்.",
                 visual_instruction="ISMA TAMIL NEWS outro card",
                 duration_seconds=7.0,
@@ -281,7 +281,7 @@ def test_complete_rolling_cycle_creates_only_one_tamil_reel_and_two_tamil_images
     DailyReelSlot.objects.filter(id__in=[s.id for s in dec26_slots]).update(status=DailyReelSlot.Status.SKIPPED)
 
     for i in range(5):
-        _make_article(ws, src, f"Cycle Story {i + 1}", when_utc=check_now - timedelta(minutes=10 + i), rank_score=95 - i)
+        _make_article(ws, src, f"தமிழ் சுழற்சி செய்தி {i + 1}", when_utc=check_now - timedelta(minutes=10 + i), rank_score=95 - i)
 
     # 1. Enqueue pipeline even when caller requests English — rolling 24/7 forces Tamil and disables legacy chain.
     job, created, _ = enqueue_daily_pipeline_for_workspace(

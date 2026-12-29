@@ -1212,9 +1212,26 @@ def prepare_cycle_content(
     skipped_count = 0
     deferred_count = 0
     updated_slots: list[dict[str, Any]] = []
-    excluded_article_ids: set[Any] = {a.id for a in articles if a}
+    pending_articles: list[NewsArticle] = [a for a in articles if a]
+    excluded_article_ids: set[Any] = set()
 
-    for idx, slot in enumerate(cycle_slots):
+    def _pop_next_article() -> NewsArticle | None:
+        if pending_articles:
+            return pending_articles.pop(0)
+        exclude_now = set(excluded_article_ids)
+        repl = select_batch_articles(
+            workspace,
+            DailyReelSlot.Batch.ROLLING,
+            limit=1,
+            slot_date_ist=target_date,
+            now=check_now,
+            require_cleared_rights=True,
+            selection_stats=selection_stats,
+            exclude_article_ids=exclude_now,
+        )
+        return repl[0] if repl else None
+
+    for slot in cycle_slots:
         slot_is_upcoming = target_date > today_ist or slot.scheduled_for >= check_now - timedelta(minutes=15)
         if slot.post_type == ContentDraft.PostType.REEL and video_quota <= 0:
             if target_video_quota > 0 and calendar_video_quota <= 0 and slot_is_upcoming:
@@ -1280,7 +1297,8 @@ def prepare_cycle_content(
             skipped_count += 1
             updated_slots.append({"slot_id": str(slot.id), "post_type": slot.post_type, "slot_time_ist": slot.slot_time_ist, "status": slot.status, "reason": slot.skip_or_error_reason})
             continue
-        if idx >= len(articles):
+        article = _pop_next_article()
+        if article is None:
             skipped_items = selection_stats.get("skipped") or []
             if skipped_items:
                 top_reason = str(skipped_items[0].get("reason") or "")[:160]
@@ -1296,7 +1314,6 @@ def prepare_cycle_content(
             updated_slots.append({"slot_id": str(slot.id), "post_type": slot.post_type, "slot_time_ist": slot.slot_time_ist, "status": slot.status, "reason": slot.skip_or_error_reason})
             continue
 
-        article = articles[idx]
         excluded_article_ids.add(article.id)
         with transaction.atomic():
             locked_slot = DailyReelSlot.objects.select_for_update().get(id=slot.id)
@@ -1326,19 +1343,11 @@ def prepare_cycle_content(
                     max_replacements = 3 if slot_is_upcoming else 0
                     for _attempt in range(max_replacements + 1):
                         if _attempt >= len(candidate_queue):
-                            repl = select_batch_articles(
-                                workspace,
-                                DailyReelSlot.Batch.ROLLING,
-                                limit=1,
-                                slot_date_ist=target_date,
-                                now=check_now,
-                                require_cleared_rights=True,
-                                exclude_article_ids=excluded_article_ids,
-                            )
-                            if not repl:
+                            repl_art = _pop_next_article()
+                            if repl_art is None:
                                 break
-                            excluded_article_ids.add(repl[0].id)
-                            candidate_queue.append(repl[0])
+                            excluded_article_ids.add(repl_art.id)
+                            candidate_queue.append(repl_art)
                         cand = candidate_queue[_attempt]
                         try:
                             with transaction.atomic():
@@ -1434,19 +1443,11 @@ def prepare_cycle_content(
                 max_img_repl = 3 if slot_is_upcoming else 0
                 for _attempt in range(max_img_repl + 1):
                     if _attempt >= len(candidate_img_queue):
-                        repl = select_batch_articles(
-                            workspace,
-                            DailyReelSlot.Batch.ROLLING,
-                            limit=1,
-                            slot_date_ist=target_date,
-                            now=check_now,
-                            require_cleared_rights=True,
-                            exclude_article_ids=excluded_article_ids,
-                        )
-                        if not repl:
+                        repl_img = _pop_next_article()
+                        if repl_img is None:
                             break
-                        excluded_article_ids.add(repl[0].id)
-                        candidate_img_queue.append(repl[0])
+                        excluded_article_ids.add(repl_img.id)
+                        candidate_img_queue.append(repl_img)
                     cand_img = candidate_img_queue[_attempt]
                     _discover_wikimedia_if_needed(workspace, cand_img)
                     cand_sum = _ensure_tamil_summary(cand_img)
@@ -1613,9 +1614,23 @@ def prepare_daily_batch_reels(
     prepared_count = 0
     skipped_count = 0
     updated_slots: list[dict[str, Any]] = []
-    batch_excluded_ids: set[Any] = {a.id for a in articles if a}
+    pending_batch_articles: list[NewsArticle] = [a for a in articles if a]
+    batch_excluded_ids: set[Any] = set()
 
-    for idx, slot in enumerate(pending_slots):
+    def _pop_next_batch_article() -> NewsArticle | None:
+        if pending_batch_articles:
+            return pending_batch_articles.pop(0)
+        repl = select_batch_articles(
+            workspace,
+            target_batch,
+            limit=1,
+            slot_date_ist=target_date,
+            now=check_now,
+            exclude_article_ids=batch_excluded_ids,
+        )
+        return repl[0] if repl else None
+
+    for slot in pending_slots:
         if remaining_video_quota <= 0:
             slot.status = DailyReelSlot.Status.SKIPPED
             slot.skip_or_error_reason = f"Daily video render limit reached (MAX_VIDEOS_DAILY={max_videos_daily})."
@@ -1623,7 +1638,8 @@ def prepare_daily_batch_reels(
             skipped_count += 1
             updated_slots.append({"slot_id": str(slot.id), "slot_time_ist": slot.slot_time_ist, "status": slot.status, "reason": slot.skip_or_error_reason})
             continue
-        if idx >= len(articles):
+        article = _pop_next_batch_article()
+        if article is None:
             slot.status = DailyReelSlot.Status.SKIPPED
             slot.skip_or_error_reason = "No eligible unique verified article available for this slot."
             slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
@@ -1631,7 +1647,6 @@ def prepare_daily_batch_reels(
             updated_slots.append({"slot_id": str(slot.id), "slot_time_ist": slot.slot_time_ist, "status": slot.status, "reason": slot.skip_or_error_reason})
             continue
 
-        article = articles[idx]
         batch_excluded_ids.add(article.id)
         with transaction.atomic():
             locked_slot = DailyReelSlot.objects.select_for_update().get(id=slot.id)
@@ -1644,18 +1659,11 @@ def prepare_daily_batch_reels(
             cands = [article]
             for _attempt in range((3 if slot_is_upcoming else 0) + 1):
                 if _attempt >= len(cands):
-                    repl = select_batch_articles(
-                        workspace,
-                        target_batch,
-                        limit=1,
-                        slot_date_ist=target_date,
-                        now=check_now,
-                        exclude_article_ids=batch_excluded_ids,
-                    )
-                    if not repl:
+                    repl_art = _pop_next_batch_article()
+                    if repl_art is None:
                         break
-                    batch_excluded_ids.add(repl[0].id)
-                    cands.append(repl[0])
+                    batch_excluded_ids.add(repl_art.id)
+                    cands.append(repl_art)
                 cand = cands[_attempt]
                 try:
                     with transaction.atomic():

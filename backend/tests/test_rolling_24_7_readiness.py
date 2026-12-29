@@ -182,7 +182,7 @@ def _make_tamil_video_script(
             VideoScriptSceneSchema(
                 article_id=str(article.id),
                 headline="IsmaNEWS சுருக்கம்",
-                on_screen_text="IsmaNEWS",
+                on_screen_text="IsmaNEWS தமிழ் செய்திகள்",
                 narration_text="நம்பகமான தமிழ் செய்திகளுக்கு இணைந்திருங்கள்.",
                 visual_instruction="ISMA TAMIL NEWS outro card",
                 duration_seconds=7.0,
@@ -453,11 +453,11 @@ def test_prepare_cycle_content_rolls_across_midnight_and_leaves_manual_posts_unt
         NewsArticle.objects.create(
             workspace=ws,
             primary_source=src,
-            title=f"Midnight Tamil Story {i + 1}",
+            title=f"நள்ளிரவு முக்கிய தமிழ் செய்தி {i + 1}",
             canonical_url=f"https://news.example.org/mid-{i}-{uuid.uuid4().hex[:6]}",
             content_hash=uuid.uuid4().hex + uuid.uuid4().hex,
             publisher_name="Verified Wire",
-            excerpt="Verified summary",
+            excerpt="சரிபார்க்கப்பட்ட முக்கிய தமிழ் செய்தி சுருக்கம்.",
             category="Tamil Nadu",
             language="ta",
             published_at=check_now - timedelta(minutes=15 + i),

@@ -40,6 +40,18 @@ def _make_article(ws: Workspace, *, title: str, status: str = "approved", sensit
         region="Global",
         language=lang,
     )
+    if lang == "ta":
+        excerpt = "சர்வதேச விண்வெளி நிலையத்தில் புதிய அறிவியல் ஆய்வு தொடங்கப்பட்டுள்ளதாக அதிகாரிகள் தெரிவித்துள்ளனர்."
+        summary_text = "சர்வதேச விண்வெளி நிலையத்தில் புதிய ஆய்வு தொடங்கப்பட்டுள்ளது. இதன் மூலம் விண்வெளி மருத்துவத் துறையில் முக்கிய முன்னேற்றங்கள் ஏற்படும் என விஞ்ஞானிகள் தெரிவித்துள்ளனர்."
+        key_facts = ["புதிய விண்வெளி ஆய்வு தொடக்கம்", "அதிகாரப்பூர்வ தகவல் வெளியீடு"]
+        caption_text = "சர்வதேச விண்வெளி நிலையம் புதிய ஆய்வு குறித்த முக்கிய செய்தி."
+        hashtags = ["#IsmaNEWS", "#TamilNews"]
+    else:
+        excerpt = "Verified excerpt for vertical Reel testing."
+        summary_text = "Concise verified summary generated from source reporting."
+        key_facts = ["Fact one verified.", "Fact two verified."]
+        caption_text = "Short IG caption"
+        hashtags = ["#NewsPilot"]
     art = NewsArticle.objects.create(
         workspace=ws,
         primary_source=src,
@@ -47,7 +59,7 @@ def _make_article(ws: Workspace, *, title: str, status: str = "approved", sensit
         canonical_url=f"https://example.com/news/{abs(hash(title))}",
         content_hash=f"hash-{abs(hash(title))}",
         publisher_name="BBC World",
-        excerpt="Verified excerpt for vertical Reel testing.",
+        excerpt=excerpt,
         category="world",
         region="Global",
         language=lang,
@@ -60,10 +72,10 @@ def _make_article(ws: Workspace, *, title: str, status: str = "approved", sensit
         article=art,
         language=lang,
         headline=title,
-        summary="Concise verified summary generated from source reporting.",
-        key_facts=["Fact one verified.", "Fact two verified."],
-        caption="Short IG caption",
-        hashtags=["#NewsPilot"],
+        summary=summary_text,
+        key_facts=key_facts,
+        caption=caption_text,
+        hashtags=hashtags,
     )
     return art
 
