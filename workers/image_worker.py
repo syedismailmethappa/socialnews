@@ -10,9 +10,10 @@ Never returns fake success or placeholder URLs.
 from __future__ import annotations
 
 import os
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -25,7 +26,11 @@ if __package__:
         is_rendered_output_url,
         render_temp_workspace,
     )
-    from .tamil_narration import detect_foreign_scripts, format_foreign_script_error
+    from .tamil_narration import (
+        detect_foreign_scripts,
+        format_foreign_script_error,
+        validate_tamil_visual_text,
+    )
     from .worker_client import WorkerClient
 else:
     from renderer_utils import render_news_graphic
@@ -36,7 +41,11 @@ else:
         is_rendered_output_url,
         render_temp_workspace,
     )
-    from tamil_narration import detect_foreign_scripts, format_foreign_script_error
+    from tamil_narration import (
+        detect_foreign_scripts,
+        format_foreign_script_error,
+        validate_tamil_visual_text,
+    )
     from worker_client import WorkerClient
 
 IMAGE_ALLOWED_FORMATS = {"png", "jpg", "webp"}
@@ -203,7 +212,7 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
     brand_accent = brand.get("accent_color") or "#3B82F6"
     default_hashtags = list(brand.get("default_hashtags") or [])
     width, height = _parse_dimensions(template.get("format") or payload.get("format") or "1080x1350")
-    date_label = payload.get("date_label") or datetime.now(timezone.utc).strftime("%d %b %Y")
+    date_label = payload.get("date_label") or datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y")
     warnings: list[str] = []
     uploaded_assets: list[dict[str, Any]] = []
     created_drafts: list[dict[str, Any]] = []
@@ -234,13 +243,25 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 slide_caption = art.get("caption") or ""
                 slide_lang = (art.get("language") or language).lower()
                 if slide_lang == "ta":
+                    ok_sh, errs_sh, _ = validate_tamil_visual_text(
+                        slide_headline, field_name=f"slide[{idx}].headline", min_tamil_chars=2, allow_empty=False
+                    )
+                    ok_ss, errs_ss, _ = validate_tamil_visual_text(
+                        slide_summary, field_name=f"slide[{idx}].summary", min_tamil_chars=4, allow_empty=True
+                    )
+                    ok_sc, errs_sc, _ = validate_tamil_visual_text(
+                        slide_caption, field_name=f"slide[{idx}].caption", min_tamil_chars=2, allow_empty=True, allow_hashtags=True
+                    )
                     foreign_hits = detect_foreign_scripts(
                         f"{slide_headline}\n{slide_summary}\n{slide_caption}",
                         expected_lang="ta",
                     )
+                    ta_errs = list(dict.fromkeys([*errs_sh, *errs_ss, *errs_sc]))
                     if foreign_hits:
+                        ta_errs.append(format_foreign_script_error(foreign_hits))
+                    if not (ok_sh and ok_ss and ok_sc) or ta_errs:
                         raise ImageWorkerError(
-                            f"Tamil carousel slide {idx} text validation failed: {format_foreign_script_error(foreign_hits)}"
+                            f"Tamil carousel slide {idx} text validation failed: {'; '.join(ta_errs)[:320]}"
                         )
                 is_ill = (bg_path is None) or (str(art.get("image_visual_type") or "actual").lower() not in {"actual", ""})
                 render_news_graphic(
@@ -268,6 +289,9 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 upload = _upload_image_to_cloudinary(out_png, "newspilot_ai/carousels", pub_id)
                 _verify_public_url(upload["secure_url"], "image/")
 
+                is_ai_ill = (
+                    str(art.get("image_visual_type") or art.get("image_source") or "").strip().lower() == "ai_illustration"
+                )
                 media_rec = client.register_media_asset(
                     job_id,
                     {
@@ -284,7 +308,7 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                         "file_size_bytes": out_png.stat().st_size,
                         "width": width,
                         "height": height,
-                        "is_ai_generated": bg_path is None,
+                        "is_ai_generated": is_ai_ill,
                         "license_name": "Rendered IsmaNEWS Carousel Graphic",
                         "attribution_text": (
                             f"Rendered carousel slide | Source: {art.get('publisher_name') or 'Verified Source'}"
@@ -341,13 +365,25 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 art_caption = art.get("caption") or ""
                 art_lang = ("ta" if is_rolling_24_7 else (art.get("language") or language)).lower()
                 if art_lang == "ta":
+                    ok_h, errs_h, _ = validate_tamil_visual_text(
+                        headline, field_name="headline", min_tamil_chars=2, allow_empty=False
+                    )
+                    ok_s, errs_s, _ = validate_tamil_visual_text(
+                        summary, field_name="summary", min_tamil_chars=4, allow_empty=True
+                    )
+                    ok_c, errs_c, _ = validate_tamil_visual_text(
+                        art_caption, field_name="caption", min_tamil_chars=2, allow_empty=True, allow_hashtags=True
+                    )
                     foreign_hits = detect_foreign_scripts(
                         f"{headline}\n{summary}\n{art_caption}",
                         expected_lang="ta",
                     )
+                    ta_errs = list(dict.fromkeys([*errs_h, *errs_s, *errs_c]))
                     if foreign_hits:
+                        ta_errs.append(format_foreign_script_error(foreign_hits))
+                    if not (ok_h and ok_s and ok_c) or ta_errs:
                         raise ImageWorkerError(
-                            f"Tamil image text validation failed: {format_foreign_script_error(foreign_hits)}"
+                            f"Tamil image text validation failed: {'; '.join(ta_errs)[:320]}"
                         )
                 photo_credit = "" if (is_text_only or bg_path is None) else (art.get("image_credit") or "").strip()
                 src_label = art.get("publisher_name") or "Verified Source"
@@ -383,6 +419,9 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 if photo_credit:
                     lic_short = (art.get("image_license_type") or "").strip()
                     attribution_text = f"{attribution_text}; Photo: {photo_credit}" + (f" ({lic_short})" if lic_short else "")
+                is_ai_ill = (
+                    str(art.get("image_visual_type") or art.get("image_source") or "").strip().lower() == "ai_illustration"
+                )
                 media_rec = client.register_media_asset(
                     job_id,
                     {
@@ -399,7 +438,7 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                         "file_size_bytes": out_png.stat().st_size,
                         "width": width,
                         "height": height,
-                        "is_ai_generated": bg_path is None,
+                        "is_ai_generated": is_ai_ill,
                         "license_name": "Rendered IsmaNEWS Graphic",
                         "attribution_text": f"Rendered graphic | {attribution_text}"[:255],
                     },

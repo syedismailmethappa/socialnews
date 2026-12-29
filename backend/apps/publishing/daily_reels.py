@@ -1450,14 +1450,9 @@ def prepare_cycle_content(
                     cand_img = candidate_img_queue[_attempt]
                     _discover_wikimedia_if_needed(workspace, cand_img)
                     cand_sum = _ensure_tamil_summary(cand_img)
-                    sum_blob = (
-                        f"{cand_sum.headline or ''}\n{cand_sum.summary or ''}\n{cand_sum.caption or ''}"
-                        if cand_sum
-                        else f"{cand_img.title or ''}\n{cand_img.excerpt or ''}"
-                    )
-                    foreign_img = detect_foreign_scripts(sum_blob, expected_lang="ta")
-                    if foreign_img:
-                        last_img_err = format_foreign_script_error(foreign_img)
+                    clean_img_ok, clean_img_errs = _is_clean_tamil_summary(cand_sum)
+                    if not clean_img_ok:
+                        last_img_err = "; ".join(clean_img_errs[:3]) or "Missing valid Tamil summary."
                         continue
                     chosen_img_article = cand_img
                     img_ready = True
@@ -1466,7 +1461,7 @@ def prepare_cycle_content(
                 if not img_ready:
                     locked_slot.status = DailyReelSlot.Status.SKIPPED
                     locked_slot.skip_or_error_reason = (
-                        f"Tamil image text contains non-Tamil script after bounded retries: {last_img_err}"
+                        f"Tamil image text validation failed after bounded retries: {last_img_err}"
                     )[:300]
                     locked_slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
                     skipped_count += 1
@@ -2534,14 +2529,21 @@ def get_daily_reel_dashboard(
     healthy_sources = 0
     failing_sources = 0
     for src in all_sources:
-        err_low = (src.last_error or "").lower()
+        raw_err = src.last_error or ""
+        err_low = raw_err.lower()
+        is_legacy_cap_note = err_low.startswith("daily rss article cap reached")
+        display_err = "" if is_legacy_cap_note else raw_err
         if not src.enabled:
             src_status = "disabled"
+        elif is_legacy_cap_note:
+            src_status = "healthy"
+            enabled_sources += 1
+            healthy_sources += 1
         elif any(tok in err_low for tok in ("429", "quota", "rate limit", "too many requests")):
             src_status = "quota_limited"
             enabled_sources += 1
             failing_sources += 1
-        elif src.last_error:
+        elif raw_err:
             src_status = "error"
             enabled_sources += 1
             failing_sources += 1
@@ -2560,10 +2562,41 @@ def get_daily_reel_dashboard(
                 "language": src.language,
                 "status": src_status,
                 "last_fetched_at": to_utc_iso(src.last_fetched_at),
-                "last_error": (src.last_error or "")[:240],
+                "last_error": display_err[:240],
                 "total_articles_collected": int(src.total_articles_collected or 0),
             }
         )
+
+    ig_acct = (
+        InstagramAccount.objects.filter(
+            workspace=workspace,
+            status=InstagramAccount.Status.CONNECTED,
+            can_publish=True,
+        )
+        .order_by("-last_verified_at", "-updated_at")
+        .first()
+        or InstagramAccount.objects.filter(workspace=workspace)
+        .order_by("-updated_at")
+        .first()
+    )
+    ig_token_expired = bool(ig_acct and ig_acct.token_expires_at and ig_acct.token_expires_at <= check_now)
+    instagram_health = {
+        "connected": bool(
+            ig_acct
+            and ig_acct.status == InstagramAccount.Status.CONNECTED
+            and ig_acct.can_publish
+            and not ig_token_expired
+        ),
+        "status": (
+            "expired"
+            if ig_token_expired
+            else (ig_acct.status if ig_acct else "disconnected")
+        ),
+        "username": ig_acct.username if ig_acct else "",
+        "can_publish": bool(ig_acct and ig_acct.can_publish and not ig_token_expired),
+        "token_expires_at": to_utc_iso(ig_acct.token_expires_at) if ig_acct else None,
+        "last_verified_at": to_utc_iso(ig_acct.last_verified_at) if ig_acct else None,
+    }
 
     gemini_logs_today = AIUsageLog.objects.filter(
         workspace=workspace,
@@ -2690,6 +2723,7 @@ def get_daily_reel_dashboard(
             "recent_failures": recent_failures,
         },
         "skipped_reasons": skipped_reasons,
+        "instagram_health": instagram_health,
         "morning_reel_slots": morning_slots,
         "evening_reel_slots": evening_slots,
         "slots": slot_items,

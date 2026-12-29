@@ -425,12 +425,12 @@ def render_news_graphic(
     illustrative_label = str(
         context.get("illustrative_label")
         or cfg.get("illustrativeLabelTa")
-        or ("மாதிரிப் படம்" if language == "ta" else "Illustrative image")
+        or ("விளக்கப் படம்" if language == "ta" else "Illustrative image")
     ).strip()
     footer_attribution = str(
         context.get("footer_attribution")
         or cfg.get("footerAttribution")
-        or "IsmaNEWS  ·  Verify original publisher attribution before publishing"
+        or ("IsmaNEWS  ·  சரிபார்க்கப்பட்ட செய்தி" if language == "ta" else "IsmaNEWS  ·  Verified Digital Newsroom")
     ).strip()
     brand_name = str(context.get("brand_name") or bk.get("brand_name") or "IsmaNEWS").strip()
     logo_url = str(context.get("logo_url") or bk.get("logo_url") or cfg.get("brandLogoUrl") or "").strip()

@@ -1,3 +1,4 @@
+from datetime import datetime, timezone as dt_timezone
 from pathlib import Path
 import cloudinary.uploader
 from django.urls import include, path
@@ -21,9 +22,10 @@ from apps.analytics.models import AuditLog
 from apps.core.security import validate_external_url
 from apps.media.models import MediaAsset
 from apps.media.urls import _configure_cloudinary
+from apps.publishing.scheduler import get_ist_date
 from apps.sources.models import NewsSource
 from apps.workspaces.models import Workspace
-from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, WorkspaceScopedQuerySetMixin
+from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, WorkspaceScopedQuerySetMixin, _parse_uuid
 from .models import DailyNewsSelection, NewsArticle, NewsArticleSource, NewsSummary, NewsVerification
 from .rights import (
     IMAGE_LICENSE_TYPES,
@@ -245,10 +247,16 @@ class NewsArticleViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
     @action(detail=False, methods=["post"])
     def collect(self, request):
         workspace = self.resolve_workspace(require_write_role=True)
-        # Prioritize direct publisher RSS feeds before aggregator feeds (e.g. Google News)
+        # Prioritize direct publisher RSS feeds and least-recently-fetched feeds to avoid starvation
+        epoch_utc = datetime(1970, 1, 1, tzinfo=dt_timezone.utc)
         sources = sorted(
             NewsSource.objects.filter(workspace=workspace, enabled=True),
-            key=lambda s: (0 if is_direct_publisher_feed_url(s.url) else 1, s.reliability_tier, s.name.lower()),
+            key=lambda s: (
+                0 if is_direct_publisher_feed_url(s.url) else 1,
+                s.last_fetched_at or epoch_utc,
+                s.reliability_tier,
+                s.name.lower(),
+            ),
         )
         totals = {"collected": 0, "duplicates": 0, "skipped_outdated": 0, "errors": 0, "images_backfilled": 0}
         for src in sources:
@@ -262,15 +270,17 @@ class NewsArticleViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                 totals["errors"] += 1
         return Response({"status": "completed", "totals": totals})
 
-
     @action(detail=False, methods=["get", "post"], url_path="top-headlines")
     def top_headlines(self, request):
-        ws_id = request.headers.get("X-Workspace-Id") or request.query_params.get("workspace_id") or request.data.get("workspace_id")
-        workspace = Workspace.objects.filter(id=ws_id, members__user=request.user).first()
+        raw_ws = request.headers.get("X-Workspace-Id") or request.query_params.get("workspace_id") or request.data.get("workspace_id")
+        ws_uuid = _parse_uuid(raw_ws)
+        if not ws_uuid:
+            return Response({"detail": "Valid workspace ID is required."}, status=status.HTTP_400_BAD_REQUEST)
+        workspace = Workspace.objects.filter(id=ws_uuid, members__user=request.user).first()
         if not workspace:
             return Response({"detail": "Workspace not found."}, status=status.HTTP_404_NOT_FOUND)
         selected = rank_daily_headlines(workspace, limit=workspace.daily_news_limit)
-        today = timezone.now().date()
+        today = get_ist_date()
         DailyNewsSelection.objects.filter(workspace=workspace, selection_date=today).delete()
         for idx, art in enumerate(selected, start=1):
             DailyNewsSelection.objects.create(workspace=workspace, selection_date=today, article=art, rank=idx)

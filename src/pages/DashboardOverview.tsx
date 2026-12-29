@@ -205,6 +205,7 @@ export function DashboardOverview() {
     scheduledPosts,
     videoProjects,
     scheduleSlots,
+    instagramAccounts,
     workspaces,
     activeWorkspaceId,
     backendConnected,
@@ -595,9 +596,9 @@ export function DashboardOverview() {
               <div className="flex items-center gap-0.5 rounded-xl border border-slate-200 dark:border-[#1E325C] bg-[#F8FAFC] dark:bg-[#081225] p-0.5 text-[11px]">
                 {(
                   [
-                    ['all', 'All (36)'],
-                    ['reel', 'Reels (12)'],
-                    ['image', 'Images (24)'],
+                    ['all', `All (${timelineSlots.length})`],
+                    ['reel', `Reels (${timelineSlots.filter((s) => (s.post_type || 'reel') === 'reel').length})`],
+                    ['image', `Images (${timelineSlots.filter((s) => s.post_type === 'image').length})`],
                     ['attention', `Attention (${skippedOrFailedSlots.length})`],
                   ] as const
                 ).map(([tab, label]) => (
@@ -1045,32 +1046,76 @@ export function DashboardOverview() {
               Instagram &amp; Broadcast Services
             </h2>
             <div className="divide-y divide-slate-100 dark:divide-[#1E325C]/70">
-              {[
-                {
-                  icon: Instagram,
-                  name: 'Instagram Graph API',
-                  status: backendConnected ? 'Connected · Ready' : 'Requires OAuth / backend',
-                  to: '/app/instagram',
-                },
-                {
-                  icon: Rss,
-                  name: 'News RSS Feeds',
-                  status: isDemoMode ? `${activeSources} active (demo)` : `${activeSources} active`,
-                  to: '/app/sources',
-                },
-                {
-                  icon: Calendar,
-                  name: 'Scheduler & GitHub Actions',
-                  status: `${scheduleSlots.length} configured IST tasks`,
-                  to: '/app/automation',
-                },
-                {
-                  icon: Film,
-                  name: 'FFmpeg Video Worker',
-                  status: '1080×1920 · 30 FPS H.264',
-                  to: '/app/videos',
-                },
-              ].map((svc) => {
+              {(() => {
+                const igHealth = reelDashboard?.instagram_health;
+                const primaryIg = instagramAccounts.find((a) => a.status === 'connected' && a.canPublish) || instagramAccounts[0];
+                const igStatusText = isDemoMode
+                  ? 'Demo preview mode'
+                  : igHealth
+                  ? igHealth.connected
+                    ? `@${igHealth.username || 'instagram'} · Ready`
+                    : igHealth.status === 'expired'
+                    ? `@${igHealth.username || 'instagram'} · Token expired`
+                    : 'Not connected · OAuth required'
+                  : primaryIg
+                  ? primaryIg.canPublish
+                    ? `@${primaryIg.username} · Ready`
+                    : `${primaryIg.status} · Reconnect required`
+                  : backendConnected
+                  ? 'Not connected · OAuth required'
+                  : 'Requires OAuth / backend';
+
+                const wh = reelDashboard?.worker_health;
+                const hbAge = wh?.last_heartbeat_age_seconds;
+                const hbLabel =
+                  hbAge === null || hbAge === undefined
+                    ? 'no heartbeat yet'
+                    : hbAge < 60
+                    ? `${hbAge}s ago`
+                    : hbAge < 3600
+                    ? `${Math.floor(hbAge / 60)}m ago`
+                    : `${Math.floor(hbAge / 3600)}h ago`;
+                const workerText = wh
+                  ? `${wh.status} · ${wh.active_leased_jobs} active · ${hbLabel}`
+                  : '1080×1920 · 30 FPS H.264';
+
+                const schedModeLabel =
+                  (reelDashboard?.schedule_mode || activeWorkspace?.scheduleMode) === 'fixed_batches'
+                    ? 'Fixed batches'
+                    : '24/7 rolling IST';
+                const schedText = `${timelineSlots.length || scheduleSlots.length} IST slots · ${schedModeLabel}`;
+
+                return [
+                  {
+                    icon: Instagram,
+                    name: 'Instagram Graph API',
+                    status: igStatusText,
+                    to: '/app/instagram',
+                  },
+                  {
+                    icon: Rss,
+                    name: 'News RSS Feeds',
+                    status: isDemoMode
+                      ? `${activeSources} active (demo)`
+                      : reelDashboard?.source_health
+                      ? `${reelDashboard.source_health.healthy}/${reelDashboard.source_health.enabled} healthy`
+                      : `${activeSources} active`,
+                    to: '/app/sources',
+                  },
+                  {
+                    icon: Calendar,
+                    name: 'Scheduler & GitHub Actions',
+                    status: schedText,
+                    to: '/app/automation',
+                  },
+                  {
+                    icon: Film,
+                    name: 'FFmpeg Video Worker',
+                    status: workerText,
+                    to: '/app/videos',
+                  },
+                ];
+              })().map((svc) => {
                 const Icon = svc.icon;
                 return (
                   <button

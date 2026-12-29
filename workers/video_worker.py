@@ -30,6 +30,7 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -1691,7 +1692,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
         language=language,
     )
     brand_name = design["brand_name"]
-    date_label = payload.get("date_label") or datetime.now(timezone.utc).strftime("%d %b %Y")
+    date_label = payload.get("date_label") or datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y")
     warnings: list[str] = []
 
     repaired_content_payload: dict[str, Any] | None = None
@@ -2183,7 +2184,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                                 "link_image_src": "Publisher meta",
                             }
                             src_tag = label_map.get(og_origin, "Publisher")
-                            photo_credit = f"{src_tag} ({article_pub}) — verify editorial rights" if article_pub else f"{src_tag} — verify editorial rights"
+                            photo_credit = f"{src_tag} ({article_pub})" if article_pub else src_tag
                     elif last_og_err:
                         diag_reason = f"{diag_reason} Same-article metadata lookup: {last_og_err}".strip()
                         if diag_status == "fallback_no_url":
@@ -2533,7 +2534,11 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             )
         default_tags = [t if str(t).startswith("#") else f"#{t}" for t in (brand.get("default_hashtags") or [])][:15]
         draft_payload: dict[str, Any] = {
-            "title": video_project.get("title") or f"Daily News Recap Reel — {date_label}",
+            "title": (
+                caption_title
+                if language == "ta"
+                else (video_project.get("title") or f"Daily News Recap Reel — {date_label}")
+            )[:190],
             "post_type": "reel",
             "language": language,
             "caption": reel_caption,

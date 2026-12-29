@@ -1,7 +1,7 @@
 import hashlib
 import hmac
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
 from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.db.models import Q
@@ -15,6 +15,7 @@ from rest_framework.views import APIView
 from apps.ai_agents.services import (
     classify_image_rights,
     collect_news_for_source,
+    is_direct_publisher_feed_url,
     rank_daily_headlines,
     verify_article,
 )
@@ -38,6 +39,7 @@ from apps.news.rights import (
 from apps.publishing.models import ContentDraft, DailyReelSlot, PublishedPost, ScheduledPost
 from apps.publishing.scheduler import (
     format_ist,
+    get_ist_date,
     inspect_publish_queue,
     is_scheduled_live_env_allowed,
     sync_due_scheduled_publish_jobs,
@@ -445,7 +447,7 @@ class WorkerJobContextView(APIView):
                 vp_obj.source_articles.exclude(editorial_status=NewsArticle.EditorialStatus.REJECTED)[:limit]
             )
         else:
-            today = timezone.now().date()
+            today = get_ist_date()
             selections = (
                 DailyNewsSelection.objects.select_related("article")
                 .filter(workspace=ws, selection_date=today)
@@ -1405,7 +1407,17 @@ class WorkerExecuteJobView(APIView):
                 "not_modified": 0,
                 "errors": 0,
             }
-            for src in NewsSource.objects.filter(workspace=job.workspace, enabled=True):
+            epoch_utc = datetime(1970, 1, 1, tzinfo=dt_timezone.utc)
+            sources = sorted(
+                NewsSource.objects.filter(workspace=job.workspace, enabled=True),
+                key=lambda s: (
+                    0 if is_direct_publisher_feed_url(s.url) else 1,
+                    s.last_fetched_at or epoch_utc,
+                    s.reliability_tier,
+                    s.name.lower(),
+                ),
+            )
+            for src in sources:
                 try:
                     stats = collect_news_for_source(src)
                     for k, v in stats.items():
@@ -1426,11 +1438,11 @@ class WorkerExecuteJobView(APIView):
                 min(
                     int(raw_limit),
                     int(getattr(settings, "DAILY_NEWS_LIMIT", 10) or 10),
-                    int(getattr(settings, "MAX_IMAGES_DAILY", 15) or 15),
+                    int(getattr(settings, "MAX_IMAGES_DAILY", 24) or 24),
                 ),
             )
             selected = rank_daily_headlines(job.workspace, limit=rank_limit)
-            today = timezone.now().date()
+            today = get_ist_date()
             DailyNewsSelection.objects.filter(workspace=job.workspace, selection_date=today).delete()
             for idx, art in enumerate(selected, start=1):
                 DailyNewsSelection.objects.create(workspace=job.workspace, selection_date=today, article=art, rank=idx)

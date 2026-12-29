@@ -29,6 +29,7 @@ CATEGORY_BADGES_BY_LANG: dict[str, dict[str, str]] = {
     "india": {"en": "INDIA NEWS", "ta": "இந்தியச் செய்திகள்", "hi": "भारत समाचार"},
     "national": {"en": "NATIONAL", "ta": "தேசியச் செய்திகள்", "hi": "राष्ट्रीय"},
     "tamil_nadu": {"en": "TAMIL NADU", "ta": "தமிழ்நாடு", "hi": "तमिलनाडु"},
+    "tamilnadu": {"en": "TAMIL NADU", "ta": "தமிழ்நாடு", "hi": "तमिलनाडु"},
     "sports": {"en": "SPORTS", "ta": "விளையாட்டு", "hi": "खेल"},
     "cricket": {"en": "SPORTS", "ta": "விளையாட்டு", "hi": "खेल"},
     "odi": {"en": "SPORTS", "ta": "விளையாட்டு", "hi": "खेल"},

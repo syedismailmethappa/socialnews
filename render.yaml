@@ -53,7 +53,7 @@ services:
       - key: ENABLE_SCHEDULED_LIVE_PUBLISHING
         value: "false"
       - key: MAX_PUBLISH_PER_RUN
-        value: "2"
+        value: "3"
       - key: GEMINI_DEFAULT_MODEL
         sync: false
       - key: AI_DEFAULT_PROVIDER
@@ -81,9 +81,9 @@ services:
       - key: MAX_AI_REQUESTS_DAILY
         value: "60"
       - key: MAX_IMAGES_DAILY
-        value: "15"
+        value: "24"
       - key: MAX_VIDEOS_DAILY
-        value: "10"
+        value: "12"
       - key: MAX_VIDEO_DURATION_SECONDS
         value: "90"
       - key: MAX_RETRY_ATTEMPTS

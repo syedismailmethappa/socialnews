@@ -199,12 +199,18 @@ def _build_article_graphic_context(
     resolved_category = classification["category"]
     resolved_region = classification["region"]
 
+    badge_label = resolved_category.replace("_", " ").upper()
+    if language == "ta":
+        from apps.videos.tamil_narration import localize_tamil_category
+
+        badge_label = localize_tamil_category(resolved_category)
+
     context = {
         "headline": (summary_obj.headline if summary_obj and summary_obj.headline else article.title),
         "summary": (summary_obj.summary if summary_obj and summary_obj.summary else article.excerpt),
         "category": resolved_category,
         "region": resolved_region,
-        "badge": resolved_category.replace("_", " ").upper(),
+        "badge": badge_label,
         "kicker": get_verification_kicker(article),
         "date": _format_ist_date(article.published_at, workspace.timezone),
         "source": article.publisher_name or "Verified Source",

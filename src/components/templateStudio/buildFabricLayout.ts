@@ -508,7 +508,7 @@ export async function buildNewsGraphicCanvas(
       true
     ),
     tagObject(
-      new Textbox('IsmaNews  ·  Verify original publisher attribution before publishing', {
+      new Textbox('IsmaNEWS  ·  Verified Digital Newsroom', {
         left: contentLeft,
         top: height - 64,
         width: contentWidth,

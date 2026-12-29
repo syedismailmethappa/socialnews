@@ -1575,10 +1575,15 @@ def render_news_graphic(
 
     draw.rectangle([margin_k, kicker_y + 52, margin_k + 120, kicker_y + 60], fill=accent_rgb + (255,))
     num_prefix = f"{headline_number:02d}  ·  " if headline_number else ""
+    display_category = (
+        localize_category_badge(category, language=language, template_id=design.get("template_id", "modern_news"))
+        if language in {"ta", "hi"}
+        else str(category or "News").upper()
+    )
     max_kicker_w = max(120, badge_right_limit - margin_k)
     kicker_text = _truncate_to_width(
         draw,
-        f"{num_prefix}{category.upper()}  ·  {date_label}",
+        f"{num_prefix}{display_category}  ·  {date_label}",
         language,
         28,
         True,

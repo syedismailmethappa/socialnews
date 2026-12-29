@@ -707,6 +707,14 @@ export interface DailyReelDashboard {
   gemini_quota?: DashboardGeminiQuota;
   jobs_summary?: DashboardJobsSummary;
   skipped_reasons?: DashboardSkippedReason[];
+  instagram_health?: {
+    connected: boolean;
+    status: string;
+    username: string;
+    can_publish: boolean;
+    token_expires_at: string | null;
+    last_verified_at: string | null;
+  };
   morning_reel_slots: string[];
   evening_reel_slots: string[];
   slots: DailyReelSlotItem[];

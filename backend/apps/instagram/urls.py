@@ -9,8 +9,8 @@ from django.utils import timezone
 from rest_framework import permissions, serializers, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from apps.workspaces.models import Workspace
-from apps.workspaces.permissions import IsWorkspaceMember
+from apps.workspaces.models import Workspace, WorkspaceMember
+from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, _parse_uuid
 from .client import InstagramAPIError, InstagramGraphClient
 from .models import InstagramAccount, OAuthState
 
@@ -22,7 +22,7 @@ class InstagramAccountSerializer(serializers.ModelSerializer):
 
 
 class InstagramConnectView(APIView):
-    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
+    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember, CanEditWorkspace]
 
     def post(self, request):
         if not settings.INSTAGRAM_APP_ID or not settings.INSTAGRAM_REDIRECT_URI:
@@ -30,10 +30,17 @@ class InstagramConnectView(APIView):
                 {"detail": "Instagram App credentials are not configured on the backend."},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
-        ws_id = request.headers.get("X-Workspace-Id") or request.data.get("workspace_id")
-        workspace = Workspace.objects.filter(id=ws_id, members__user=request.user).first()
+        raw_ws = request.headers.get("X-Workspace-Id") or request.data.get("workspace_id")
+        ws_id = _parse_uuid(raw_ws)
+        if not ws_id:
+            return Response({"detail": "Valid workspace ID is required."}, status=status.HTTP_400_BAD_REQUEST)
+        workspace = Workspace.objects.filter(
+            id=ws_id,
+            members__user=request.user,
+            members__role__in=CanEditWorkspace.ALLOWED_WRITE_ROLES,
+        ).first()
         if not workspace:
-            return Response({"detail": "Workspace not found."}, status=status.HTTP_404_NOT_FOUND)
+            return Response({"detail": "Workspace not found or insufficient permissions."}, status=status.HTTP_404_NOT_FOUND)
 
         raw_state = secrets.token_urlsafe(32)
         state_hash = hashlib.sha256(raw_state.encode("utf-8")).hexdigest()
@@ -76,6 +83,12 @@ class InstagramCallbackView(APIView):
         ).first()
         if not state_obj:
             return Response({"detail": "Invalid or expired OAuth state."}, status=status.HTTP_400_BAD_REQUEST)
+        if not WorkspaceMember.objects.filter(
+            workspace=state_obj.workspace,
+            user=user,
+            role__in=CanEditWorkspace.ALLOWED_WRITE_ROLES,
+        ).exists():
+            return Response({"detail": "Insufficient workspace permissions to connect Instagram."}, status=status.HTTP_403_FORBIDDEN)
         state_obj.used_at = timezone.now()
         state_obj.save(update_fields=["used_at"])
 
@@ -176,16 +189,26 @@ class InstagramAccountsListView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
 
     def get(self, request):
-        ws_id = request.headers.get("X-Workspace-Id") or request.query_params.get("workspace_id")
-        qs = InstagramAccount.objects.filter(workspace_id=ws_id, workspace__members__user=request.user)
-        return Response(InstagramAccountSerializer(qs, many=True).data)
+        raw_ws = request.headers.get("X-Workspace-Id") or request.query_params.get("workspace_id")
+        if raw_ws:
+            ws_id = _parse_uuid(raw_ws)
+            if not ws_id:
+                return Response({"detail": "Valid workspace ID is required."}, status=status.HTTP_400_BAD_REQUEST)
+            qs = InstagramAccount.objects.filter(workspace_id=ws_id, workspace__members__user=request.user)
+        else:
+            qs = InstagramAccount.objects.filter(workspace__members__user=request.user)
+        return Response(InstagramAccountSerializer(qs.distinct(), many=True).data)
 
 
 class InstagramRefreshTokenView(APIView):
-    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
+    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember, CanEditWorkspace]
 
     def post(self, request, pk):
-        account = InstagramAccount.objects.filter(id=pk, workspace__members__user=request.user).first()
+        account = InstagramAccount.objects.filter(
+            id=pk,
+            workspace__members__user=request.user,
+            workspace__members__role__in=CanEditWorkspace.ALLOWED_WRITE_ROLES,
+        ).first()
         if not account:
             return Response({"detail": "Account not found."}, status=status.HTTP_404_NOT_FOUND)
         try:
@@ -196,10 +219,14 @@ class InstagramRefreshTokenView(APIView):
 
 
 class InstagramDisconnectView(APIView):
-    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
+    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember, CanEditWorkspace]
 
     def post(self, request, pk):
-        account = InstagramAccount.objects.filter(id=pk, workspace__members__user=request.user).first()
+        account = InstagramAccount.objects.filter(
+            id=pk,
+            workspace__members__user=request.user,
+            workspace__members__role__in=CanEditWorkspace.ALLOWED_WRITE_ROLES,
+        ).first()
         if not account:
             return Response({"detail": "Account not found."}, status=status.HTTP_404_NOT_FOUND)
         account.status = InstagramAccount.Status.DISCONNECTED

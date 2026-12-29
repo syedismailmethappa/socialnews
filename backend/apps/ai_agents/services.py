@@ -76,9 +76,11 @@ def _call_gemini_json(workspace: Workspace, agent_name: str, system_instruction:
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is not configured on the backend.")
 
+    start_utc, end_utc = _ist_day_bounds_utc()
     daily_count = AIUsageLog.objects.filter(
         workspace=workspace,
-        created_at__date=dj_timezone.now().date(),
+        created_at__gte=start_utc,
+        created_at__lt=end_utc,
     ).count()
     if daily_count >= settings.MAX_AI_REQUESTS_DAILY:
         raise RuntimeError("Daily free-tier AI request quota reached. Remaining jobs paused.")
@@ -1497,12 +1499,9 @@ def collect_news_for_source(source: NewsSource, max_age_hours: int = 36) -> dict
     }
     if remaining_quota == 0:
         stats["quota_limited"] = 1
-        source.last_fetched_at = dj_timezone.now()
-        source.last_error = (
-            f"Daily RSS article cap reached ({daily_collected}/{max_articles_daily} unique articles today IST). "
-            "Resets at 00:00 IST."
-        )[:500]
-        source.save(update_fields=["last_fetched_at", "last_error", "updated_at"])
+        if (source.last_error or "").startswith("Daily RSS article cap reached"):
+            source.last_error = ""
+            source.save(update_fields=["last_error", "updated_at"])
         return stats
 
     try:
