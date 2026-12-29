@@ -26,22 +26,233 @@ concurrency:
 
 jobs:
   render-videos:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
+      - name: Record workflow start time
+        id: timing
+        run: echo "workflow_start=$(date +%s)" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install FFmpeg, HarfBuzz/FriBidi, and multilingual fonts
+          cache: "pip"
+          cache-dependency-path: workers/requirements.txt
+
+      - name: Check and install missing FFmpeg, shaping libs, and fonts
+        id: system_deps
+        timeout-minutes: 5
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg libharfbuzz0b libfribidi0 fonts-noto-core fonts-noto-extra fonts-dejavu-core
-          ffmpeg -version | head -n 1
-          ffprobe -version | head -n 1
-      - name: Install worker dependencies
-        run: pip install --no-cache-dir -r workers/requirements.txt
+          set -euo pipefail
+          step_start=$(date +%s)
+
+          MISSING_PKGS=()
+
+          NEED_FFMPEG=false
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            echo "ffmpeg or ffprobe missing — will install ffmpeg."
+            NEED_FFMPEG=true
+          elif ! ffmpeg -hide_banner -filters 2>/dev/null | grep -qE '[[:space:]]ass[[:space:]]'; then
+            echo "ffmpeg lacks libass 'ass' subtitle filter — will install ffmpeg."
+            NEED_FFMPEG=true
+          else
+            echo "Reusing preinstalled ffmpeg/ffprobe with libass:"
+            ffmpeg -version | head -n 1
+            ffprobe -version | head -n 1
+          fi
+          if [ "$NEED_FFMPEG" = true ]; then
+            MISSING_PKGS+=(ffmpeg)
+          fi
+
+          for pkg in libharfbuzz0b libfribidi0 fonts-dejavu-core; do
+            if dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
+              echo "Reusing preinstalled package: $pkg"
+            else
+              echo "Missing package: $pkg"
+              MISSING_PKGS+=("$pkg")
+            fi
+          done
+
+          # Prefer bundled Noto fonts (English, Tamil, Devanagari — ~1.7 MB in repo)
+          # instead of downloading the 78.5 MB fonts-noto-extra package.
+          BUNDLED_DIR="backend/assets/fonts"
+          REQUIRED_FONTS=(
+            "NotoSans-Regular.ttf"
+            "NotoSans-Bold.ttf"
+            "NotoSansTamil-Regular.ttf"
+            "NotoSansTamil-Bold.ttf"
+            "NotoSansDevanagari-Regular.ttf"
+            "NotoSansDevanagari-Bold.ttf"
+          )
+          MISSING_BUNDLED=false
+          for font_file in "${REQUIRED_FONTS[@]}"; do
+            if [ ! -s "${BUNDLED_DIR}/${font_file}" ]; then
+              echo "Missing bundled font: ${BUNDLED_DIR}/${font_file}"
+              MISSING_BUNDLED=true
+            fi
+          done
+
+          if [ "$MISSING_BUNDLED" = true ]; then
+            if dpkg-query -W -f='${Status}' fonts-noto-core 2>/dev/null | grep -q "install ok installed"; then
+              echo "Bundled font missing, reusing preinstalled fonts-noto-core."
+            else
+              echo "Bundled font missing — adding fonts-noto-core (skipping fonts-noto-extra)."
+              MISSING_PKGS+=(fonts-noto-core)
+            fi
+          else
+            echo "All 6 bundled Noto fonts (English, Tamil, Devanagari) verified — skipping fonts-noto-core and fonts-noto-extra."
+          fi
+
+          if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
+            echo "Installing missing packages: ${MISSING_PKGS[*]}"
+            APT_OPTS=(
+              -o Acquire::Retries=3
+              -o Acquire::http::Timeout=20
+              -o Acquire::https::Timeout=20
+              -o Dpkg::Options::=--force-confdef
+              -o Dpkg::Options::=--force-confold
+            )
+            install_ok=false
+            for attempt in 1 2 3; do
+              echo "apt attempt ${attempt}/3..."
+              if timeout 90 sudo apt-get "${APT_OPTS[@]}" update && \
+                 timeout 180 sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${MISSING_PKGS[@]}"; then
+                install_ok=true
+                break
+              fi
+              echo "apt attempt ${attempt}/3 failed; backing off..."
+              sleep $((attempt * 5))
+            done
+            if [ "$install_ok" != true ]; then
+              echo "::error::Failed to install required packages (${MISSING_PKGS[*]}) after 3 bounded attempts."
+              exit 1
+            fi
+          else
+            echo "All required system packages are already installed — skipped apt-get."
+          fi
+
+          step_end=$(date +%s)
+          sys_sec=$((step_end - step_start))
+          echo "duration_sec=${sys_sec}" >> "$GITHUB_OUTPUT"
+          echo "installed_pkgs=${MISSING_PKGS[*]:-none}" >> "$GITHUB_OUTPUT"
+          echo "System dependency check/install finished in ${sys_sec}s."
+
+      - name: Install worker Python dependencies
+        id: pip_deps
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          step_start=$(date +%s)
+          pip install --retries 3 --timeout 30 -r workers/requirements.txt
+          step_end=$(date +%s)
+          pip_sec=$((step_end - step_start))
+          echo "duration_sec=${pip_sec}" >> "$GITHUB_OUTPUT"
+          echo "Python dependency install finished in ${pip_sec}s."
+
+      - name: Verify Tamil fonts, RAQM, HarfBuzz, FFmpeg, and libass subtitle rendering
+        id: preflight
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          step_start=$(date +%s)
+          python - <<'PY'
+          import shutil
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          import uharfbuzz as hb
+          from PIL import ImageFont, features
+
+          fonts_dir = Path("backend/assets/fonts").resolve()
+          required_fonts = [
+              "NotoSans-Regular.ttf",
+              "NotoSans-Bold.ttf",
+              "NotoSansTamil-Regular.ttf",
+              "NotoSansTamil-Bold.ttf",
+              "NotoSansDevanagari-Regular.ttf",
+              "NotoSansDevanagari-Bold.ttf",
+          ]
+          for fname in required_fonts:
+              fpath = fonts_dir / fname
+              assert fpath.is_file() and fpath.stat().st_size > 10_000, f"Missing or empty font: {fpath}"
+
+          assert shutil.which("ffmpeg"), "ffmpeg not found on PATH"
+          assert shutil.which("ffprobe"), "ffprobe not found on PATH"
+          ffmpeg_ver = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True, timeout=15, check=True).stdout.splitlines()[0]
+          ffprobe_ver = subprocess.run(["ffprobe", "-version"], capture_output=True, text=True, timeout=15, check=True).stdout.splitlines()[0]
+          filters_out = subprocess.run(["ffmpeg", "-hide_banner", "-filters"], capture_output=True, text=True, timeout=15, check=True).stdout
+          assert any(len(line.split()) >= 2 and line.split()[1] == "ass" for line in filters_out.splitlines()), (
+              "ffmpeg is missing libass 'ass' subtitle filter"
+          )
+
+          assert features.check("raqm"), "Pillow RAQM support is unavailable"
+          assert callable(getattr(hb, "shape", None)), "uharfbuzz.shape is unavailable"
+          hb_ver = (
+              getattr(hb, "__version__", None)
+              or (hb.harfbuzz_version_string() if hasattr(hb, "harfbuzz_version_string") else None)
+              or "installed"
+          )
+
+          sample_ta = "வணக்கம். இது இஸ்மா தமிழ் செய்திகள்."
+          for fname in ("NotoSansTamil-Regular.ttf", "NotoSansTamil-Bold.ttf"):
+              font = ImageFont.truetype(str(fonts_dir / fname), size=44, layout_engine=ImageFont.Layout.RAQM)
+              bbox = font.getbbox(sample_ta)
+              assert bbox and (bbox[2] - bbox[0]) > 40 and (bbox[3] - bbox[1]) > 15, f"Invalid Tamil glyph bbox for {fname}: {bbox}"
+
+          # Smoke-test real FFmpeg + libass + Noto Sans Tamil subtitle burning before claiming any Neon job.
+          def _esc(p: Path) -> str:
+              return str(p).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+
+          with tempfile.TemporaryDirectory(prefix="newspilot_preflight_") as td:
+              ass_path = Path(td) / "tamil_smoke.ass"
+              ass_path.write_text(
+                  "[Script Info]\n"
+                  "ScriptType: v4.00+\n"
+                  "PlayResX: 640\n"
+                  "PlayResY: 360\n\n"
+                  "[V4+ Styles]\n"
+                  "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+                  "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+                  "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+                  "Style: Default,Noto Sans Tamil,32,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+                  "-1,0,0,0,100,100,0,0,1,2,0,2,20,20,24,1\n\n"
+                  "[Events]\n"
+                  "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                  f"Dialogue: 0,0:00:00.00,0:00:00.50,Default,,0,0,0,,{sample_ta}\n",
+                  encoding="utf-8",
+              )
+              vf = f"ass='{_esc(ass_path)}':fontsdir='{_esc(fonts_dir)}'"
+              subprocess.run(
+                  [
+                      "ffmpeg", "-v", "error", "-y",
+                      "-f", "lavfi", "-i", "color=c=black:s=640x360:d=0.5",
+                      "-vf", vf,
+                      "-frames:v", "1", "-f", "null", "-",
+                  ],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+                  timeout=30,
+              )
+
+          print(f"Preflight OK | {ffmpeg_ver} | {ffprobe_ver} | raqm=True | uharfbuzz={hb_ver} | libass=True | bundled_fonts={len(required_fonts)}")
+          PY
+          step_end=$(date +%s)
+          pre_sec=$((step_end - step_start))
+          wf_start="${{ steps.timing.outputs.workflow_start }}"
+          setup_sec=$((step_end - wf_start))
+          echo "duration_sec=${pre_sec}" >> "$GITHUB_OUTPUT"
+          echo "total_setup_sec=${setup_sec}" >> "$GITHUB_OUTPUT"
+          echo "Preflight finished in ${pre_sec}s (total setup: ${setup_sec}s)."
+
       - name: Run video rendering worker
+        id: worker
+        timeout-minutes: 22
         env:
           BACKEND_API_URL: ${{ secrets.BACKEND_API_URL }}
           WORKER_SERVICE_TOKEN: ${{ secrets.WORKER_SERVICE_TOKEN }}
@@ -54,10 +265,40 @@ jobs:
           GOOGLE_TTS_CREDENTIALS_JSON: ${{ secrets.GOOGLE_TTS_CREDENTIALS_JSON }}
           LICENSED_BGM_URL: ${{ secrets.LICENSED_BGM_URL }}
           DRY_RUN: ${{ (secrets.ALLOW_LIVE_PUBLISHING == 'true' && ((github.event_name == 'schedule' && secrets.ENABLE_SCHEDULED_LIVE_PUBLISHING == 'true') || (github.event_name == 'workflow_dispatch' && inputs.trigger_source == 'external_schedule' && inputs.dry_run == false && secrets.ENABLE_SCHEDULED_LIVE_PUBLISHING == 'true') || (github.event_name == 'workflow_dispatch' && inputs.trigger_source != 'external_schedule' && inputs.dry_run == false))) && 'false' || 'true' }}
-        run: python workers/video_worker.py
+        run: |
+          set -euo pipefail
+          render_start=$(date +%s)
+          echo "worker_started=true" >> "$GITHUB_OUTPUT"
+          set +e
+          python workers/video_worker.py
+          worker_exit=$?
+          set -e
+          render_end=$(date +%s)
+          render_sec=$((render_end - render_start))
+          echo "duration_sec=${render_sec}" >> "$GITHUB_OUTPUT"
+          echo "Video rendering worker finished in ${render_sec}s (exit=${worker_exit})."
+          exit "$worker_exit"
+
+      - name: Report timing summary and failure safety status
+        if: always()
+        run: |
+          {
+            echo "### Video Render Timing Summary"
+            echo "- Runner: \`ubuntu-24.04\`"
+            echo "- System deps: \`${{ steps.system_deps.outputs.duration_sec || 'n/a' }}s\` (installed: \`${{ steps.system_deps.outputs.installed_pkgs || 'n/a' }}\`)"
+            echo "- Python deps (pip cached): \`${{ steps.pip_deps.outputs.duration_sec || 'n/a' }}s\`"
+            echo "- Tamil/RAQM/HarfBuzz/libass preflight: \`${{ steps.preflight.outputs.duration_sec || 'n/a' }}s\`"
+            echo "- Total setup before worker: \`${{ steps.preflight.outputs.total_setup_sec || 'n/a' }}s\`"
+            echo "- Render worker duration: \`${{ steps.worker.outputs.duration_sec || '0' }}s\`"
+            if [ "${{ job.status }}" = "failure" ]; then
+              if [ "${{ steps.worker.outputs.worker_started || 'false' }}" != "true" ]; then
+                echo "- Safety status: Failed during setup/preflight before claiming any Neon render job — all queued jobs remain safely unclaimed."
+              else
+                echo "- Safety status: Worker started and failed; claimed job error reported back to backend (stale leases auto-recover on next claim)."
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Clean temporary render files
         if: always()
-        run: rm -rf /tmp/newspilot_vid_* /tmp/newspilot_render_*
-
-
-
+        run: rm -rf /tmp/newspilot_vid_* /tmp/newspilot_render_* /tmp/newspilot_preflight_*
