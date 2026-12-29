@@ -47,11 +47,11 @@ services:
       - key: WORKER_SERVICE_TOKEN
         sync: false
       - key: DRY_RUN
-        value: "true"
+        sync: false
       - key: ALLOW_LIVE_PUBLISHING
-        value: "false"
+        sync: false
       - key: ENABLE_SCHEDULED_LIVE_PUBLISHING
-        value: "false"
+        sync: false
       - key: MAX_PUBLISH_PER_RUN
         value: "3"
       - key: GEMINI_DEFAULT_MODEL
@@ -71,7 +71,7 @@ services:
       - key: TTS_PROVIDER
         sync: false
       - key: AUTOMATION_ENABLED
-        value: "false"
+        sync: false
       - key: DEFAULT_TIMEZONE
         value: "Asia/Kolkata"
       - key: DAILY_NEWS_LIMIT
