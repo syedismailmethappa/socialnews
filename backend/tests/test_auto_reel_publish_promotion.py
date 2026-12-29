@@ -313,8 +313,13 @@ def test_0800_reel_deferred_at_0733_promotes_and_publishes_full_cycle_at_0843():
             return _make_response(200, {"permalink": f"https://www.instagram.com/p/{mid}/"})
         raise AssertionError(f"Unexpected Graph API request: {m} {url}")
 
+    def _fake_head(url: str, **kwargs):
+        del kwargs
+        ctype = "video/mp4" if ".mp4" in url else ("image/jpeg" if ".jpg" in url or ".jpeg" in url else "image/png")
+        return _make_response(200, content_type=ctype)
+
     with patch("apps.instagram.client.validate_external_url", side_effect=lambda u, allow_http=False: u), patch(
-        "apps.instagram.client.requests.head", return_value=_make_response(200)
+        "apps.instagram.client.requests.head", side_effect=_fake_head
     ), patch("apps.instagram.client.requests.request", side_effect=_fake_graph):
         for sched in (reel_sched, img1_slot.scheduled_post, img2_slot.scheduled_post):
             pub = execute_scheduled_publish(
@@ -357,9 +362,29 @@ def test_explicit_dry_run_never_claimed_and_stale_0600_cycle_skipped():
     c_draft = _make_draft_for_slot(ws, curr_0800_reel, c_art)
     e_draft = _make_draft_for_slot(ws, curr_0805_img, e_art)
 
-    sync_slot_after_render(stale_0600_reel.video_project, s_draft, slot_id=str(stale_0600_reel.id), dry_run=False, now=stale_0600_reel.scheduled_for - timedelta(minutes=20))
-    sync_slot_after_render(curr_0800_reel.video_project, c_draft, slot_id=str(curr_0800_reel.id), dry_run=False, now=curr_0800_reel.scheduled_for - timedelta(minutes=20))
-    curr_0805_img = sync_slot_after_render(None, e_draft, slot_id=str(curr_0805_img.id), dry_run=False, now=curr_0805_img.scheduled_for - timedelta(minutes=10))
+    stale_0600_reel = sync_slot_after_render(
+        stale_0600_reel.video_project,
+        s_draft,
+        slot_id=str(stale_0600_reel.id),
+        dry_run=False,
+        now=stale_0600_reel.scheduled_for - timedelta(minutes=20),
+    )
+    curr_0800_reel = sync_slot_after_render(
+        curr_0800_reel.video_project,
+        c_draft,
+        slot_id=str(curr_0800_reel.id),
+        dry_run=False,
+        now=curr_0800_reel.scheduled_for - timedelta(minutes=20),
+    )
+    curr_0805_img = sync_slot_after_render(
+        None,
+        e_draft,
+        slot_id=str(curr_0805_img.id),
+        dry_run=False,
+        now=curr_0805_img.scheduled_for - timedelta(minutes=10),
+    )
+    assert stale_0600_reel is not None
+    assert curr_0800_reel is not None and curr_0800_reel.scheduled_post_id is not None
     assert curr_0805_img is not None and curr_0805_img.scheduled_post is not None
     exp_sched = curr_0805_img.scheduled_post
     # Mark image post job explicitly as manual/test dry-run.
@@ -383,6 +408,12 @@ def test_explicit_dry_run_never_claimed_and_stale_0600_cycle_skipped():
         assert claimed.payload["dry_run"] is False
         assert claimed.payload["live_publish_authorized"] is True
         assert claim_next_job("w-test", [AutomationJob.JobType.PUBLISH_POST]) is None
+        # Even a targeted claim must never lease an explicit_dry_run preview job as a live job.
+        assert claim_next_job(
+            "w-test",
+            [AutomationJob.JobType.PUBLISH_POST],
+            scheduled_post_id=str(exp_sched.id),
+        ) is None
 
     stale_0600_reel.refresh_from_db()
     exp_job.refresh_from_db()

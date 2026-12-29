@@ -128,8 +128,13 @@ def claim_next_job(
                 continue
             if job.job_type == AutomationJob.JobType.PUBLISH_POST:
                 payload = dict(job.payload or {})
-                if payload.get("explicit_dry_run") is True:
-                    # Never promote or lease explicit manual/test dry-run jobs to a live worker.
+                trigger_source = str(payload.get("trigger_source") or "").strip().lower()
+                is_explicit_preview = (
+                    payload.get("explicit_dry_run") is True
+                    or trigger_source == "dry_run_test"
+                )
+                if is_explicit_preview:
+                    # Never promote or lease explicit manual/test preview dry-run jobs to a live worker.
                     continue
                 if payload.get("dry_run") is not False or payload.get("live_publish_authorized") is not True:
                     sched_id = str(payload.get("scheduled_post_id") or "").strip()
@@ -153,9 +158,17 @@ def claim_next_job(
                                 job.refresh_from_db(fields=["payload", "status", "run_after"])
                                 payload = dict(job.payload or {})
                     if payload.get("dry_run") is not False or payload.get("live_publish_authorized") is not True:
-                        # Do not lease unpromoted/blocked dry-run jobs just to fail them with no_retry=True
-                        # or consume MAX_PUBLISH_PER_RUN slots ahead of authorized posts.
-                        continue
+                        from django.conf import settings
+
+                        env_live_publishing = (
+                            not bool(getattr(settings, "DRY_RUN", True))
+                            and bool(getattr(settings, "ALLOW_LIVE_PUBLISHING", False))
+                        )
+                        # Targeted claims in safe dry-run mode (for non-explicit-preview jobs) preserve
+                        # single-post targeting tests; untargeted sweeps and live-mode workers skip
+                        # unpromoted dry-run jobs so they never fail with no_retry=True or starve live posts.
+                        if not target_sched_id or env_live_publishing:
+                            continue
             job.status = AutomationJob.Status.LEASED
             job.worker_id = worker_id
             job.attempts += 1
