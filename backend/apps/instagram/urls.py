@@ -1,18 +1,113 @@
 import hashlib
+import logging
 import secrets
 from datetime import timedelta
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 import requests
 from django.conf import settings
+from django.db import transaction
+from django.http import HttpResponseRedirect
 from django.urls import path
 from django.utils import timezone
 from rest_framework import permissions, serializers, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from apps.core.security import encrypt_secret
 from apps.workspaces.models import Workspace, WorkspaceMember
 from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, _parse_uuid
 from .client import InstagramAPIError, InstagramGraphClient
 from .models import InstagramAccount, OAuthState
+
+logger = logging.getLogger(__name__)
+
+_INSTAGRAM_LOGIN_PUBLISH_SCOPE = "instagram_business_content_publish"
+_FACEBOOK_LOGIN_PUBLISH_SCOPE = "instagram_content_publish"
+_INSTAGRAM_LOGIN_INSIGHTS_SCOPES = {"instagram_business_manage_insights", "instagram_manage_insights"}
+_FACEBOOK_LOGIN_INSIGHTS_SCOPES = {"instagram_manage_insights"}
+_ALL_INSIGHTS_SCOPES = _INSTAGRAM_LOGIN_INSIGHTS_SCOPES | _FACEBOOK_LOGIN_INSIGHTS_SCOPES
+
+
+def _normalize_frontend_base_url() -> str:
+    raw = str(getattr(settings, "FRONTEND_URL", "") or "http://localhost:3000").strip().rstrip("/")
+    parsed = urlparse(raw)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return "http://localhost:3000"
+    return raw
+
+
+def _build_frontend_redirect_url(params: dict[str, str]) -> str:
+    base = _normalize_frontend_base_url()
+    safe_params = {k: str(v) for k, v in params.items() if v is not None and str(v) != ""}
+    query = urlencode(safe_params)
+    return f"{base}/app/instagram?{query}" if query else f"{base}/app/instagram"
+
+
+def _parse_permissions_value(raw_permissions) -> list[str]:
+    if not raw_permissions:
+        return []
+    if isinstance(raw_permissions, str):
+        candidates = raw_permissions.split(",")
+    elif isinstance(raw_permissions, (list, tuple, set)):
+        candidates = raw_permissions
+    else:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in candidates:
+        scope = ""
+        if isinstance(item, dict):
+            if str(item.get("status", "")).strip().lower() == "granted":
+                scope = str(item.get("permission", "")).strip()
+        elif isinstance(item, str):
+            scope = item.strip()
+        if scope and scope.lower() not in seen:
+            seen.add(scope.lower())
+            out.append(scope)
+    return out
+
+
+def _fetch_granted_permissions(
+    login_mode: str,
+    access_token: str,
+    token_payload: dict | None = None,
+) -> tuple[list[str] | None, bool]:
+    """Query Meta for the actual granted permissions; never fabricate insights scopes."""
+    if login_mode == InstagramAccount.LoginMode.INSTAGRAM_LOGIN and isinstance(token_payload, dict):
+        if "permissions" in token_payload and token_payload.get("permissions") is not None:
+            parsed = _parse_permissions_value(token_payload.get("permissions"))
+            return parsed, True
+
+    graph_host = (
+        "https://graph.instagram.com"
+        if login_mode == InstagramAccount.LoginMode.INSTAGRAM_LOGIN
+        else "https://graph.facebook.com"
+    )
+    try:
+        perm_resp = requests.get(
+            f"{graph_host}/{settings.INSTAGRAM_GRAPH_API_VERSION}/me/permissions",
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=20,
+        )
+        if perm_resp.status_code == 200:
+            payload = perm_resp.json()
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if isinstance(data, list):
+                return _parse_permissions_value(data), True
+    except (requests.RequestException, ValueError):
+        logger.warning("Unable to verify granted Meta permissions for login_mode=%s", login_mode)
+    return None, False
+
+
+def _required_publish_scope(login_mode: str) -> str:
+    if login_mode == InstagramAccount.LoginMode.INSTAGRAM_LOGIN:
+        return _INSTAGRAM_LOGIN_PUBLISH_SCOPE
+    return _FACEBOOK_LOGIN_PUBLISH_SCOPE
+
+
+def _accepted_insights_scopes(login_mode: str) -> set[str]:
+    if login_mode == InstagramAccount.LoginMode.INSTAGRAM_LOGIN:
+        return _INSTAGRAM_LOGIN_INSIGHTS_SCOPES
+    return _FACEBOOK_LOGIN_INSIGHTS_SCOPES
 
 
 class InstagramAccountSerializer(serializers.ModelSerializer):
@@ -92,120 +187,371 @@ class InstagramConnectView(APIView):
 class InstagramCallbackView(APIView):
     """Handles both GET browser OAuth redirects and POST SPA exchanges with single-use state."""
 
-    permission_classes = [permissions.IsAuthenticated]
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
 
-    def _exchange(self, user, raw_state: str, code: str):
-        if not raw_state or not code:
-            return Response({"detail": "Missing OAuth code or state."}, status=status.HTTP_400_BAD_REQUEST)
+    @staticmethod
+    def _prefers_html_redirect(request) -> bool:
+        accept = str(request.headers.get("Accept", "")).lower()
+        return "text/html" in accept
+
+    def _error_response(
+        self,
+        *,
+        is_browser_redirect: bool,
+        detail: str,
+        reason_code: str,
+        http_status: int,
+    ):
+        if is_browser_redirect:
+            return HttpResponseRedirect(
+                _build_frontend_redirect_url({"instagram": "error", "reason": reason_code})
+            )
+        return Response({"detail": detail, "error": reason_code}, status=http_status)
+
+    def _consume_state(self, raw_state: str) -> tuple[OAuthState | None, str, int]:
+        """Atomically validate and consume a single-use, unexpired state bound to user & workspace."""
         state_hash = hashlib.sha256(raw_state.encode("utf-8")).hexdigest()
-        state_obj = OAuthState.objects.filter(
-            state_hash=state_hash,
-            user=user,
-            used_at__isnull=True,
-            expires_at__gt=timezone.now(),
-        ).first()
-        if not state_obj:
-            return Response({"detail": "Invalid or expired OAuth state."}, status=status.HTTP_400_BAD_REQUEST)
-        if not WorkspaceMember.objects.filter(
-            workspace=state_obj.workspace,
-            user=user,
-            role__in=CanEditWorkspace.ALLOWED_WRITE_ROLES,
-        ).exists():
-            return Response({"detail": "Insufficient workspace permissions to connect Instagram."}, status=status.HTTP_403_FORBIDDEN)
-        state_obj.used_at = timezone.now()
-        state_obj.save(update_fields=["used_at"])
-
-        if state_obj.login_mode == InstagramAccount.LoginMode.INSTAGRAM_LOGIN:
-            token_resp = requests.post(
-                "https://api.instagram.com/oauth/access_token",
-                data={
-                    "client_id": settings.INSTAGRAM_APP_ID,
-                    "client_secret": settings.INSTAGRAM_APP_SECRET,
-                    "grant_type": "authorization_code",
-                    "redirect_uri": settings.INSTAGRAM_REDIRECT_URI,
-                    "code": code,
-                },
-                timeout=20,
-            )
-            if token_resp.status_code >= 400:
-                return Response({"detail": "Instagram Login token exchange failed."}, status=status.HTTP_400_BAD_REQUEST)
-            short_payload = token_resp.json()
-            access_token = short_payload.get("access_token", "")
-            ig_user_id = str(short_payload.get("user_id", ""))
-            expires_at = timezone.now() + timedelta(hours=1)
-            # Upgrade to 60-day long-lived token
-            long_resp = requests.get(
-                "https://graph.instagram.com/access_token",
-                params={
-                    "grant_type": "ig_exchange_token",
-                    "client_secret": settings.INSTAGRAM_APP_SECRET,
-                    "access_token": access_token,
-                },
-                timeout=20,
-            )
-            if long_resp.status_code == 200:
-                long_data = long_resp.json()
-                access_token = long_data.get("access_token", access_token)
-                expires_at = timezone.now() + timedelta(seconds=int(long_data.get("expires_in", 60 * 86400)))
-            username = short_payload.get("username", f"ig_{ig_user_id}")
-            page_id = ""
-        else:
-            # Facebook Login mode: exchange code on graph.facebook.com and locate IG Business Account
-            fb_token_resp = requests.get(
-                f"https://graph.facebook.com/{settings.INSTAGRAM_GRAPH_API_VERSION}/oauth/access_token",
-                params={
-                    "client_id": settings.INSTAGRAM_APP_ID,
-                    "client_secret": settings.INSTAGRAM_APP_SECRET,
-                    "redirect_uri": settings.INSTAGRAM_REDIRECT_URI,
-                    "code": code,
-                },
-                timeout=20,
-            )
-            if fb_token_resp.status_code >= 400:
-                return Response({"detail": "Facebook Login token exchange failed."}, status=status.HTTP_400_BAD_REQUEST)
-            fb_data = fb_token_resp.json()
-            access_token = fb_data.get("access_token", "")
-            expires_at = timezone.now() + timedelta(seconds=int(fb_data.get("expires_in", 60 * 86400)))
-            pages_resp = requests.get(
-                f"https://graph.facebook.com/{settings.INSTAGRAM_GRAPH_API_VERSION}/me/accounts",
-                params={"fields": "id,name,instagram_business_account{id,username}"},
-                headers={"Authorization": f"Bearer {access_token}"},
-                timeout=20,
-            )
-            pages = pages_resp.json().get("data", []) if pages_resp.status_code == 200 else []
-            linked = next((p for p in pages if p.get("instagram_business_account")), None)
-            if not linked:
-                return Response(
-                    {"detail": "No Instagram Professional account linked to any accessible Facebook Page."},
-                    status=status.HTTP_400_BAD_REQUEST,
+        now = timezone.now()
+        with transaction.atomic():
+            state_obj = (
+                OAuthState.objects.select_for_update()
+                .select_related("user", "workspace")
+                .filter(
+                    state_hash=state_hash,
+                    used_at__isnull=True,
+                    expires_at__gt=now,
                 )
-            page_id = linked["id"]
-            ig_user_id = linked["instagram_business_account"]["id"]
-            username = linked["instagram_business_account"].get("username", f"ig_{ig_user_id}")
+                .first()
+            )
+            if not state_obj:
+                return None, "invalid_state", status.HTTP_400_BAD_REQUEST
+            initiating_user = state_obj.user
+            workspace = state_obj.workspace
+            if (
+                not initiating_user
+                or not initiating_user.is_active
+                or not workspace
+                or not WorkspaceMember.objects.filter(
+                    workspace=workspace,
+                    user=initiating_user,
+                    role__in=CanEditWorkspace.ALLOWED_WRITE_ROLES,
+                ).exists()
+            ):
+                return None, "forbidden", status.HTTP_403_FORBIDDEN
+            updated = OAuthState.objects.filter(
+                id=state_obj.id,
+                used_at__isnull=True,
+                expires_at__gt=now,
+            ).update(used_at=now)
+            if updated != 1:
+                return None, "state_replayed", status.HTTP_400_BAD_REQUEST
+        return state_obj, "", 0
 
-        account, _ = InstagramAccount.objects.update_or_create(
+    def _exchange(
+        self,
+        raw_state: str,
+        code: str,
+        *,
+        is_get: bool,
+        is_browser_error_redirect: bool,
+        provider_error: str = "",
+    ):
+        if provider_error:
+            if raw_state:
+                # Best-effort consume so cancelled authorization states cannot be replayed.
+                self._consume_state(raw_state)
+            return self._error_response(
+                is_browser_redirect=is_browser_error_redirect,
+                detail="Instagram authorization was cancelled or denied.",
+                reason_code="access_denied",
+                http_status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not raw_state or not code:
+            return self._error_response(
+                is_browser_redirect=is_browser_error_redirect,
+                detail="Missing OAuth code or state.",
+                reason_code="missing_params",
+                http_status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        state_obj, err_code, err_status = self._consume_state(raw_state)
+        if not state_obj:
+            detail = (
+                "Insufficient workspace permissions to connect Instagram."
+                if err_code == "forbidden"
+                else "Invalid, expired, or already used OAuth state."
+            )
+            return self._error_response(
+                is_browser_redirect=is_browser_error_redirect,
+                detail=detail,
+                reason_code=err_code,
+                http_status=err_status,
+            )
+
+        login_mode = state_obj.login_mode
+        if login_mode == InstagramAccount.LoginMode.INSTAGRAM_LOGIN:
+            try:
+                token_resp = requests.post(
+                    "https://api.instagram.com/oauth/access_token",
+                    data={
+                        "client_id": settings.INSTAGRAM_APP_ID,
+                        "client_secret": settings.INSTAGRAM_APP_SECRET,
+                        "grant_type": "authorization_code",
+                        "redirect_uri": settings.INSTAGRAM_REDIRECT_URI,
+                        "code": code,
+                    },
+                    timeout=20,
+                )
+                if token_resp.status_code >= 400:
+                    return self._error_response(
+                        is_browser_redirect=is_browser_error_redirect,
+                        detail="Instagram Login token exchange failed.",
+                        reason_code="exchange_failed",
+                        http_status=status.HTTP_400_BAD_REQUEST,
+                    )
+                short_payload = token_resp.json()
+            except (requests.RequestException, ValueError):
+                return self._error_response(
+                    is_browser_redirect=is_browser_error_redirect,
+                    detail="Instagram Login token exchange failed.",
+                    reason_code="exchange_failed",
+                    http_status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            access_token = str(short_payload.get("access_token") or "").strip()
+            ig_user_id = str(short_payload.get("user_id") or "").strip()
+            if not access_token or not ig_user_id:
+                return self._error_response(
+                    is_browser_redirect=is_browser_error_redirect,
+                    detail="Instagram Login token response was incomplete.",
+                    reason_code="exchange_failed",
+                    http_status=status.HTTP_400_BAD_REQUEST,
+                )
+            expires_at = timezone.now() + timedelta(hours=1)
+            # Upgrade to 60-day long-lived token (best-effort; preserve short-lived token if upgrade fails).
+            try:
+                long_resp = requests.get(
+                    "https://graph.instagram.com/access_token",
+                    params={
+                        "grant_type": "ig_exchange_token",
+                        "client_secret": settings.INSTAGRAM_APP_SECRET,
+                        "access_token": access_token,
+                    },
+                    timeout=20,
+                )
+                if long_resp.status_code == 200:
+                    long_data = long_resp.json()
+                    if isinstance(long_data, dict) and long_data.get("access_token"):
+                        access_token = str(long_data["access_token"]).strip()
+                        expires_at = timezone.now() + timedelta(
+                            seconds=int(long_data.get("expires_in", 60 * 86400))
+                        )
+            except (requests.RequestException, ValueError, TypeError):
+                logger.warning("Instagram long-lived token upgrade failed; keeping short-lived token.")
+            raw_username = str(short_payload.get("username") or "").strip()
+            page_id = ""
+            verified_scopes, permissions_verified = _fetch_granted_permissions(
+                login_mode, access_token, token_payload=short_payload
+            )
+        else:
+            # Facebook Login mode: exchange code on graph.facebook.com and locate IG Business Account.
+            try:
+                fb_token_resp = requests.get(
+                    f"https://graph.facebook.com/{settings.INSTAGRAM_GRAPH_API_VERSION}/oauth/access_token",
+                    params={
+                        "client_id": settings.INSTAGRAM_APP_ID,
+                        "client_secret": settings.INSTAGRAM_APP_SECRET,
+                        "redirect_uri": settings.INSTAGRAM_REDIRECT_URI,
+                        "code": code,
+                    },
+                    timeout=20,
+                )
+                if fb_token_resp.status_code >= 400:
+                    return self._error_response(
+                        is_browser_redirect=is_browser_error_redirect,
+                        detail="Facebook Login token exchange failed.",
+                        reason_code="exchange_failed",
+                        http_status=status.HTTP_400_BAD_REQUEST,
+                    )
+                fb_data = fb_token_resp.json()
+            except (requests.RequestException, ValueError):
+                return self._error_response(
+                    is_browser_redirect=is_browser_error_redirect,
+                    detail="Facebook Login token exchange failed.",
+                    reason_code="exchange_failed",
+                    http_status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            access_token = str(fb_data.get("access_token") or "").strip()
+            if not access_token:
+                return self._error_response(
+                    is_browser_redirect=is_browser_error_redirect,
+                    detail="Facebook Login token response was incomplete.",
+                    reason_code="exchange_failed",
+                    http_status=status.HTTP_400_BAD_REQUEST,
+                )
+            try:
+                expires_in_seconds = int(fb_data.get("expires_in", 60 * 86400))
+            except (ValueError, TypeError):
+                expires_in_seconds = 60 * 86400
+            expires_at = timezone.now() + timedelta(seconds=expires_in_seconds)
+
+            try:
+                pages_resp = requests.get(
+                    f"https://graph.facebook.com/{settings.INSTAGRAM_GRAPH_API_VERSION}/me/accounts",
+                    params={"fields": "id,name,instagram_business_account{id,username}"},
+                    headers={"Authorization": f"Bearer {access_token}"},
+                    timeout=20,
+                )
+                pages_payload = pages_resp.json() if pages_resp.status_code == 200 else {}
+                pages = pages_payload.get("data", []) if isinstance(pages_payload, dict) else []
+            except (requests.RequestException, ValueError):
+                pages = []
+
+            linked = next((p for p in pages if isinstance(p, dict) and p.get("instagram_business_account")), None)
+            if not linked:
+                return self._error_response(
+                    is_browser_redirect=is_browser_error_redirect,
+                    detail="No Instagram Professional account linked to any accessible Facebook Page.",
+                    reason_code="no_business_account",
+                    http_status=status.HTTP_400_BAD_REQUEST,
+                )
+            page_id = str(linked.get("id") or "")
+            ig_biz = linked["instagram_business_account"]
+            ig_user_id = str(ig_biz.get("id") or "").strip()
+            if not ig_user_id:
+                return self._error_response(
+                    is_browser_redirect=is_browser_error_redirect,
+                    detail="Instagram Professional account ID missing from Facebook Page response.",
+                    reason_code="no_business_account",
+                    http_status=status.HTTP_400_BAD_REQUEST,
+                )
+            raw_username = str(ig_biz.get("username") or "").strip()
+            verified_scopes, permissions_verified = _fetch_granted_permissions(login_mode, access_token)
+
+        existing_account = InstagramAccount.objects.filter(
             workspace=state_obj.workspace,
             ig_user_id=ig_user_id,
-            defaults={
-                "page_id": page_id,
-                "username": username,
-                "login_mode": state_obj.login_mode,
-                "status": InstagramAccount.Status.CONNECTED,
-                "granted_scopes": settings.INSTAGRAM_OAUTH_SCOPES,
-                "token_expires_at": expires_at,
-                "can_publish": True,
-                "last_verified_at": timezone.now(),
-            },
-        )
-        account.set_access_token(access_token)
-        account.save(update_fields=["encrypted_access_token"])
-        return Response(InstagramAccountSerializer(account).data)
+        ).first()
+        required_pub_scope = _required_publish_scope(login_mode)
+        accepted_insights = _accepted_insights_scopes(login_mode)
+
+        if permissions_verified and verified_scopes is not None:
+            effective_scopes = verified_scopes
+            granted_lower = {s.lower() for s in effective_scopes}
+            has_publish_permission = required_pub_scope in granted_lower
+            has_insights_permission = bool(granted_lower & accepted_insights)
+            # Never replace a working publishing token with a downgraded token missing publish rights.
+            if (
+                existing_account
+                and existing_account.can_publish
+                and existing_account.encrypted_access_token
+                and not has_publish_permission
+            ):
+                return self._error_response(
+                    is_browser_redirect=is_browser_error_redirect,
+                    detail=(
+                        f"Reauthorization is missing required publishing permission '{required_pub_scope}'. "
+                        "Your existing connection and encrypted token have been preserved."
+                    ),
+                    reason_code="missing_publish_permission",
+                    http_status=status.HTTP_400_BAD_REQUEST,
+                )
+            can_publish = has_publish_permission
+        else:
+            # Permissions could not be verified from Meta: never fabricate insights permissions.
+            if existing_account and existing_account.granted_scopes:
+                effective_scopes = [str(s).strip() for s in existing_account.granted_scopes if str(s).strip()]
+            else:
+                effective_scopes = [
+                    str(s).strip()
+                    for s in settings.INSTAGRAM_OAUTH_SCOPES
+                    if str(s).strip() and str(s).strip().lower() not in _ALL_INSIGHTS_SCOPES
+                ]
+            granted_lower = {s.lower() for s in effective_scopes}
+            has_publish_permission = required_pub_scope in granted_lower
+            has_insights_permission = bool(granted_lower & accepted_insights)
+            can_publish = (
+                existing_account.can_publish
+                if existing_account and existing_account.encrypted_access_token
+                else has_publish_permission
+            )
+
+        username = raw_username or (existing_account.username if existing_account else f"ig_{ig_user_id}")
+        encrypted_token = encrypt_secret(access_token)
+        with transaction.atomic():
+            account, _ = InstagramAccount.objects.update_or_create(
+                workspace=state_obj.workspace,
+                ig_user_id=ig_user_id,
+                defaults={
+                    "page_id": page_id or (existing_account.page_id if existing_account else ""),
+                    "username": username,
+                    "login_mode": login_mode,
+                    "status": InstagramAccount.Status.CONNECTED,
+                    "granted_scopes": effective_scopes,
+                    "token_expires_at": expires_at,
+                    "can_publish": can_publish,
+                    "last_verified_at": timezone.now(),
+                    "last_error": "",
+                    "encrypted_access_token": encrypted_token,
+                },
+            )
+
+        try:
+            from apps.analytics.services import invalidate_analytics_cache
+
+            invalidate_analytics_cache(state_obj.workspace_id)
+        except Exception:
+            pass
+
+        missing_scopes = []
+        if not has_insights_permission:
+            missing_scopes.append(
+                "instagram_business_manage_insights"
+                if login_mode == InstagramAccount.LoginMode.INSTAGRAM_LOGIN
+                else "instagram_manage_insights"
+            )
+        if not has_publish_permission:
+            missing_scopes.append(required_pub_scope)
+
+        if is_get:
+            return HttpResponseRedirect(
+                _build_frontend_redirect_url(
+                    {
+                        "instagram": "connected",
+                        "insights": "granted" if has_insights_permission else "missing",
+                        "permissions_verified": "true" if permissions_verified else "false",
+                        "account_id": str(account.id),
+                    }
+                )
+            )
+
+        data = InstagramAccountSerializer(account).data
+        data["permissions_verified"] = permissions_verified
+        data["has_insights_permission"] = has_insights_permission
+        data["has_publish_permission"] = has_publish_permission
+        data["missing_scopes"] = missing_scopes
+        return Response(data)
 
     def get(self, request):
-        return self._exchange(request.user, request.query_params.get("state", ""), request.query_params.get("code", ""))
+        return self._exchange(
+            request.query_params.get("state", ""),
+            request.query_params.get("code", ""),
+            is_get=True,
+            is_browser_error_redirect=self._prefers_html_redirect(request),
+            provider_error=request.query_params.get("error", ""),
+        )
 
     def post(self, request):
-        return self._exchange(request.user, request.data.get("state", ""), request.data.get("code", ""))
+        return self._exchange(
+            request.data.get("state", ""),
+            request.data.get("code", ""),
+            is_get=False,
+            is_browser_error_redirect=False,
+        )
+
 
 
 class InstagramAccountsListView(APIView):

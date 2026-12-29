@@ -15,12 +15,65 @@ jobs:
         with:
           node-version: "22"
           cache: "npm"
-      - name: Install frontend dependencies
+      - name: Pin npm 10.9.2 (matches Cloudflare)
+        run: npm install -g npm@10.9.2 && npm --version
+      - name: Validate npm-only lockfile consistency
+        run: |
+          for forbidden in bun.lock bun.lockb yarn.lock pnpm-lock.yaml; do
+            if [ -f "$forbidden" ]; then
+              echo "::error::Forbidden lockfile detected: $forbidden. Use npm and package-lock.json exclusively."
+              exit 1
+            fi
+          done
+          if [ ! -f package-lock.json ]; then
+            echo "::error::Missing package-lock.json."
+            exit 1
+          fi
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+            if (lock.lockfileVersion !== 3) {
+              throw new Error(`Expected lockfileVersion 3, got ${lock.lockfileVersion}`);
+            }
+            const root = lock.packages && lock.packages[""];
+            if (!root) {
+              throw new Error("Missing root package entry in package-lock.json");
+            }
+            for (const section of ["dependencies", "devDependencies", "optionalDependencies"]) {
+              const pMap = pkg[section] || {};
+              const lMap = root[section] || {};
+              for (const [name, spec] of Object.entries(pMap)) {
+                if (lMap[name] !== spec) {
+                  throw new Error(`Mismatch in ${section}.${name}: package.json=${spec}, package-lock.json=${lMap[name]}`);
+                }
+              }
+              for (const name of Object.keys(lMap)) {
+                if (!(name in pMap)) {
+                  throw new Error(`Extra entry in package-lock.json ${section}.${name}`);
+                }
+              }
+            }
+            const missingMeta = [];
+            for (const [key, entry] of Object.entries(lock.packages)) {
+              if (!key || entry.link || entry.inBundle) continue;
+              if (!entry.resolved || !entry.integrity) {
+                missingMeta.push(key);
+              }
+            }
+            if (missingMeta.length > 0) {
+              throw new Error(`package-lock.json entries missing resolved/integrity (${missingMeta.length}): ${missingMeta.slice(0, 10).join(", ")}`);
+            }
+            console.log(`Lockfile OK: lockfileVersion=3, packages=${Object.keys(lock.packages).length - 1}, missingMeta=0`);
+          '
+      - name: Install frontend dependencies (clean install)
         run: npm ci
       - name: TypeScript type check
-        run: npx tsc --noEmit
+        run: npm run lint
       - name: Build production bundle
         run: npm run build
+      - name: Verify lockfiles unchanged after CI
+        run: git diff --exit-code package.json package-lock.json
 
   backend-ci:
     runs-on: ubuntu-latest

@@ -1,9 +1,22 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { Instagram, RefreshCw, ShieldCheck, Unplug } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAppStore, mapApiInstagramAccount } from '../stores/useAppStore';
 import { extractApiError, newspilotApi } from '../services/api';
 import { formatIstTime } from '../utils/cn';
+
+const OAUTH_ERROR_MESSAGES: Record<string, string> = {
+  access_denied: 'Instagram authorization was cancelled or denied.',
+  missing_params: 'Instagram callback was missing required parameters.',
+  invalid_state: 'Instagram OAuth session was invalid, expired, or already used. Please try again.',
+  state_replayed: 'Instagram OAuth session was already used. Please try again.',
+  forbidden: 'Your workspace role does not have permission to connect Instagram.',
+  exchange_failed: 'Failed to complete Instagram token exchange. Existing connection was preserved.',
+  no_business_account: 'No Instagram Professional account is linked to your accessible Facebook Page.',
+  missing_publish_permission:
+    'Publishing permission was not granted during reauthorization. Existing connection and token were preserved.',
+};
 
 export function InstagramPage() {
   const {
@@ -13,7 +26,44 @@ export function InstagramPage() {
     instagramAccounts,
     setInstagramAccounts,
   } = useAppStore();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const oauthStatus = searchParams.get('instagram');
+    if (!oauthStatus) return;
+
+    const insights = searchParams.get('insights');
+    const reason = searchParams.get('reason') || '';
+    const nextParams = new URLSearchParams(searchParams);
+    ['instagram', 'insights', 'permissions_verified', 'account_id', 'reason'].forEach((k) =>
+      nextParams.delete(k)
+    );
+    setSearchParams(nextParams, { replace: true });
+
+    if (oauthStatus === 'connected') {
+      if (insights === 'granted') {
+        toast.success('Instagram account connected with publishing and insights permissions.');
+      } else {
+        toast.warning(
+          'Instagram account connected. Insights permission is still missing — reauthorize from Analytics to enable real insights.'
+        );
+      }
+      if (!isDemoMode && activeWorkspaceId) {
+        void newspilotApi.instagram
+          .accounts(activeWorkspaceId)
+          .then((resp) => {
+            const rows = Array.isArray(resp.data) ? resp.data : [];
+            setInstagramAccounts(rows.map((r) => mapApiInstagramAccount(r as Record<string, unknown>)));
+          })
+          .catch(() => {
+            toast.error('Connected successfully, but failed to refresh account list.');
+          });
+      }
+    } else if (oauthStatus === 'error') {
+      toast.error(OAUTH_ERROR_MESSAGES[reason] || 'Instagram authorization failed. Please try again.');
+    }
+  }, [activeWorkspaceId, isDemoMode, searchParams, setInstagramAccounts, setSearchParams]);
 
   const handleConnect = async () => {
     if (isDemoMode || !activeWorkspaceId) {
