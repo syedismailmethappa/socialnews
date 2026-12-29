@@ -158,6 +158,9 @@ TAMIL_PHRASE_MAP: dict[str, str] = {
     "indian express": "இந்தியன் எக்ஸ்பிரஸ்",
     "the guardian": "தி கார்டியன்",
     "new york times": "நியூயார்க் டைம்ஸ்",
+    "economic times": "எகனாமிக் டைம்ஸ்",
+    "financial express": "ஃபைனான்சியல் எக்ஸ்பிரஸ்",
+    "business standard": "பிசினஸ் ஸ்டாண்டர்ட்",
     "bbc news": "பி.பி.சி. செய்திகள்",
     "al jazeera": "அல் ஜசீரா",
     "south africa": "தென்னாப்பிரிக்கா",
@@ -183,6 +186,42 @@ TAMIL_PHRASE_MAP: dict[str, str] = {
     "latest news": "அண்மைச் செய்திகள்",
 }
 
+TAMIL_CATEGORY_LABELS: dict[str, str] = {
+    "breaking": "முக்கியச் செய்தி",
+    "breaking_news": "முக்கியச் செய்தி",
+    "urgent_alert": "அவசரச் செய்தி",
+    "tamil_nadu": "தமிழ்நாடு",
+    "tamilnadu": "தமிழ்நாடு",
+    "india": "இந்தியா",
+    "national": "இந்தியா",
+    "world": "உலகம்",
+    "international": "உலகம்",
+    "business": "வணிகம்",
+    "economy": "பொருளாதாரம்",
+    "finance": "நிதிச் செய்தி",
+    "markets": "சந்தை",
+    "technology": "தொழில்நுட்பம்",
+    "tech": "தொழில்நுட்பம்",
+    "science": "அறிவியல்",
+    "sports": "விளையாட்டு",
+    "cricket": "கிரிக்கெட்",
+    "politics": "அரசியல்",
+    "entertainment": "பொழுதுபோக்கு",
+    "cinema": "சினிமா",
+    "health": "நலம்",
+    "education": "கல்வி",
+    "weather": "வானிலை",
+    "environment": "சுற்றுச்சூழல்",
+    "general": "செய்திகள்",
+    "news": "செய்திகள்",
+    "daily_recap": "செய்தித் தொகுப்பு",
+}
+
+
+def localize_tamil_category(category: str | None) -> str:
+    key = re.sub(r"[\s\-]+", "_", str(category or "").strip().lower())
+    return TAMIL_CATEGORY_LABELS.get(key, "செய்திகள்")
+
 # Single-word terms, acronyms, proper names, and technical words
 TAMIL_WORD_MAP: dict[str, str] = {
     # Core required examples & news labels
@@ -201,6 +240,12 @@ TAMIL_WORD_MAP: dict[str, str] = {
     "instagram": "இன்ஸ்டாகிராம்",
     "bbc": "பி.பி.சி.",
     "cnn": "சி.என்.என்.",
+    "cnbc": "சி.என்.பி.சி.",
+    "ndtv": "என்.டி.டி.வி.",
+    "bloomberg": "ப்ளூம்பெர்க்",
+    "livemint": "லைவ்மின்ட்",
+    "mint": "மின்ட்",
+    "moneycontrol": "மணிகண்ட்ரோல்",
     "reuters": "ராய்ட்டர்ஸ்",
     "afp": "ஏ.எஃப்.பி.",
     "ap": "ஏ.பி.",
@@ -777,6 +822,251 @@ def validate_tamil_narration(
         offending.extend(f"{h['char']}({h['codepoint']})" for h in foreign_hits[:8])
 
     return len(reasons) == 0, reasons, offending
+
+
+_ASS_STYLE_LINE_RE = re.compile(r"^\s*(?:\[|Format:|Style:|ScriptType:|PlayRes|WrapStyle:|ScaledBorder|YCbCr)")
+_ASS_DIALOGUE_PREFIX_RE = re.compile(r"^\s*Dialogue:\s*[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,", re.IGNORECASE)
+_ASS_TAG_RE = re.compile(r"\{[^}]*\}")
+_SRT_TIMECODE_RE = re.compile(r"^\s*\d{2}:\d{2}:\d{2}[,\.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,\.]\d{3}.*$")
+_HASHTAG_LATIN_RE = re.compile(r"(?<!\w)#[A-Za-z0-9_]+")
+_SUBTITLE_BRAND_TOKEN_RE = re.compile(r"\b(?:BroadcastSub|IsmaNEWS)\b")
+
+
+def strip_subtitle_markup(text: str) -> str:
+    """Extract only displayed cue text from SRT or ASS v4+ subtitles without altering cue characters."""
+    raw = str(text or "")
+    if not raw.strip():
+        return ""
+    lines_out: list[str] = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.isdigit() or _SRT_TIMECODE_RE.match(stripped):
+            continue
+        if _ASS_STYLE_LINE_RE.match(stripped):
+            continue
+        if stripped.lower().startswith("dialogue:"):
+            stripped = _ASS_DIALOGUE_PREFIX_RE.sub("", stripped)
+            stripped = _ASS_TAG_RE.sub("", stripped)
+            stripped = stripped.replace(r"\N", " ").replace(r"\n", " ")
+        stripped = stripped.strip()
+        if stripped:
+            lines_out.append(stripped)
+    return _MULTISPACE_RE.sub(" ", " ".join(lines_out)).strip()
+
+
+def validate_tamil_visual_text(
+    text: str,
+    *,
+    field_name: str = "text",
+    min_tamil_chars: int = 2,
+    allow_empty: bool = False,
+    allow_hashtags: bool = False,
+    allow_brand_tokens: Sequence[str] = ("ismanews",),
+) -> tuple[bool, list[str], list[str]]:
+    """
+    Validate a Tamil visual/editorial field (headline, on_screen_text, opening_hook,
+    ticker, summary, caption).
+    - Never strips foreign/Bengali/Devanagari characters; always inspects raw text.
+    - Rejects any non-Tamil script characters (Bengali, Devanagari, Telugu, etc.).
+    - Rejects missing Tamil script and untranslated English sentences/words.
+    """
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        if allow_empty:
+            return True, [], []
+        return False, [f"Tamil {field_name} is empty."], []
+
+    reasons: list[str] = []
+    offending: list[str] = []
+
+    foreign_hits = detect_foreign_scripts(cleaned, expected_lang="ta")
+    if foreign_hits:
+        reasons.append(f"{field_name}: {format_foreign_script_error(foreign_hits)}")
+        offending.extend(f"{h['char']}({h['codepoint']})" for h in foreign_hits[:8])
+
+    tamil_count = len(_TAMIL_CHAR_RE.findall(cleaned))
+    if tamil_count < min_tamil_chars:
+        reasons.append(
+            f"{field_name}: Tamil text has too few Tamil characters ({tamil_count} < {min_tamil_chars})."
+        )
+
+    scan = _URL_RE.sub(" ", cleaned)
+    if allow_hashtags:
+        scan = _HASHTAG_LATIN_RE.sub(" ", scan)
+    allowed_lower = {str(t).strip().lower() for t in allow_brand_tokens if str(t).strip()}
+    latin_tokens = [
+        tok for tok in dict.fromkeys(_LATIN_WORD_RE.findall(scan))
+        if tok.lower() not in allowed_lower
+    ]
+    if latin_tokens:
+        sample = ", ".join(latin_tokens[:8])
+        reasons.append(
+            f"{field_name}: Untranslated English/Roman-script text remains ({sample})."
+        )
+        offending.extend(latin_tokens[:8])
+
+    return len(reasons) == 0, reasons, offending
+
+
+def validate_tamil_video_bundle(
+    *,
+    scenes: Sequence[Mapping[str, Any]] = (),
+    narration_script: str = "",
+    opening_hook: str = "",
+    closing_message: str = "",
+    ticker: str = "",
+    subtitles_srt: str = "",
+    subtitles_ass: str = "",
+    summary: str = "",
+    caption: str = "",
+    title: str = "",
+    require_opening_hook: bool = False,
+    require_narration_script: bool = True,
+    min_narration_chars: int = 12,
+    min_scene_narration_chars: int = 4,
+    pronunciation_map: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Validate EVERY Tamil Reel field (visual + spoken + subtitles + summary/caption)
+    before saving or rendering. Never strips characters or alters facts.
+    """
+    field_errors: dict[str, list[str]] = {}
+    all_errors: list[str] = []
+    foreign_hits_all: list[dict[str, str]] = []
+    seen_foreign: set[str] = set()
+
+    def _record(key: str, errs: list[str], raw_val: str) -> None:
+        if errs:
+            field_errors.setdefault(key, []).extend(errs)
+            all_errors.extend(errs)
+        for h in detect_foreign_scripts(raw_val, expected_lang="ta"):
+            fkey = f"{h['script']}:{h['codepoint']}"
+            if fkey not in seen_foreign:
+                seen_foreign.add(fkey)
+                foreign_hits_all.append(h)
+
+    if title and str(title).strip():
+        ok, errs, _ = validate_tamil_visual_text(
+            title, field_name="title", min_tamil_chars=2, allow_empty=True
+        )
+        _record("title", [] if ok else errs, title)
+
+    if opening_hook or require_opening_hook:
+        ok, errs, _ = validate_tamil_visual_text(
+            opening_hook,
+            field_name="opening_hook",
+            min_tamil_chars=2,
+            allow_empty=not require_opening_hook,
+        )
+        _record("opening_hook", [] if ok else errs, opening_hook)
+
+    if closing_message and str(closing_message).strip():
+        ok, errs, _ = validate_tamil_visual_text(
+            closing_message, field_name="closing_message", min_tamil_chars=4, allow_empty=True
+        )
+        _record("closing_message", [] if ok else errs, closing_message)
+
+    if ticker and str(ticker).strip():
+        ok, errs, _ = validate_tamil_visual_text(
+            ticker, field_name="ticker", min_tamil_chars=2, allow_empty=True
+        )
+        _record("ticker", [] if ok else errs, ticker)
+
+    if narration_script or require_narration_script:
+        raw_ns = str(narration_script or "")
+        foreign_ns = detect_foreign_scripts(raw_ns, expected_lang="ta")
+        norm_ns = normalize_tamil_narration(raw_ns, pronunciation_map=pronunciation_map)
+        ok, errs, _ = validate_tamil_narration(norm_ns, min_tamil_chars=min_narration_chars)
+        ns_errs: list[str] = []
+        if foreign_ns:
+            ns_errs.append(f"narration_script: {format_foreign_script_error(foreign_ns)}")
+        if not ok:
+            ns_errs.extend(errs)
+        _record("narration_script", ns_errs, raw_ns)
+
+    if subtitles_srt and str(subtitles_srt).strip():
+        cue_srt = strip_subtitle_markup(subtitles_srt)
+        foreign_srt = detect_foreign_scripts(cue_srt, expected_lang="ta")
+        ok, errs, _ = validate_tamil_narration(cue_srt, min_tamil_chars=min_narration_chars)
+        srt_errs: list[str] = []
+        if foreign_srt:
+            srt_errs.append(f"subtitles_srt: {format_foreign_script_error(foreign_srt)}")
+        if not ok:
+            srt_errs.extend(f"subtitles_srt: {e}" for e in errs)
+        _record("subtitles_srt", srt_errs, cue_srt)
+
+    if subtitles_ass and str(subtitles_ass).strip():
+        cue_ass = _SUBTITLE_BRAND_TOKEN_RE.sub(" ", strip_subtitle_markup(subtitles_ass)).strip()
+        foreign_ass = detect_foreign_scripts(cue_ass, expected_lang="ta")
+        ok, errs, _ = validate_tamil_narration(cue_ass, min_tamil_chars=min_narration_chars)
+        ass_errs: list[str] = []
+        if foreign_ass:
+            ass_errs.append(f"subtitles_ass: {format_foreign_script_error(foreign_ass)}")
+        if not ok:
+            ass_errs.extend(f"subtitles_ass: {e}" for e in errs)
+        _record("subtitles_ass", ass_errs, cue_ass)
+
+    if summary and str(summary).strip():
+        ok, errs, _ = validate_tamil_visual_text(
+            summary, field_name="summary", min_tamil_chars=6, allow_empty=True
+        )
+        _record("summary", [] if ok else errs, summary)
+
+    if caption and str(caption).strip():
+        ok, errs, _ = validate_tamil_visual_text(
+            caption, field_name="caption", min_tamil_chars=4, allow_empty=True, allow_hashtags=True
+        )
+        _record("caption", [] if ok else errs, caption)
+
+    for idx, sc in enumerate(scenes, start=1):
+        sc_head = str(sc.get("headline") or "")
+        ok_h, errs_h, _ = validate_tamil_visual_text(
+            sc_head,
+            field_name=f"scene[{idx}].headline",
+            min_tamil_chars=2,
+            allow_empty=False,
+        )
+        _record(f"scene[{idx}].headline", [] if ok_h else errs_h, sc_head)
+
+        sc_ost = str(sc.get("on_screen_text") or "")
+        if sc_ost.strip():
+            ok_o, errs_o, _ = validate_tamil_visual_text(
+                sc_ost,
+                field_name=f"scene[{idx}].on_screen_text",
+                min_tamil_chars=2,
+                allow_empty=True,
+            )
+            _record(f"scene[{idx}].on_screen_text", [] if ok_o else errs_o, sc_ost)
+
+        sc_narr_raw = str(sc.get("narration_text") or "")
+        foreign_sc_n = detect_foreign_scripts(sc_narr_raw, expected_lang="ta")
+        norm_sc_n = normalize_tamil_narration(sc_narr_raw, pronunciation_map=pronunciation_map)
+        ok_n, errs_n, _ = validate_tamil_narration(norm_sc_n, min_tamil_chars=min_scene_narration_chars)
+        sc_n_errs: list[str] = []
+        if foreign_sc_n:
+            sc_n_errs.append(f"scene[{idx}].narration_text: {format_foreign_script_error(foreign_sc_n)}")
+        if not ok_n:
+            sc_n_errs.extend(f"scene[{idx}].narration_text: {e}" for e in errs_n)
+        _record(f"scene[{idx}].narration_text", sc_n_errs, sc_narr_raw)
+
+        sc_credit = str(sc.get("source_credit") or "")
+        if sc_credit.strip():
+            foreign_cr = detect_foreign_scripts(sc_credit, expected_lang="ta")
+            if foreign_cr:
+                _record(
+                    f"scene[{idx}].source_credit",
+                    [f"scene[{idx}].source_credit: {format_foreign_script_error(foreign_cr)}"],
+                    sc_credit,
+                )
+
+    return {
+        "is_valid": len(all_errors) == 0,
+        "errors": list(dict.fromkeys(all_errors)),
+        "field_errors": field_errors,
+        "foreign_script_hits": foreign_hits_all,
+    }
 
 
 def is_confirmed_breaking_news(

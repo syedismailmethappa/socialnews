@@ -58,11 +58,17 @@ if __package__:
         TAMIL_BREAKING_INTRO,
         TAMIL_OUTRO,
         TAMIL_STANDARD_INTRO,
+        detect_foreign_scripts,
+        format_foreign_script_error,
         is_confirmed_breaking_news,
         is_valid_tamil_voice_id,
+        localize_tamil_category,
         normalize_tamil_narration,
         prepare_tamil_reel_narration,
+        strip_subtitle_markup,
         validate_tamil_narration,
+        validate_tamil_video_bundle,
+        validate_tamil_visual_text,
     )
     from .tts_provider import (
         TTSProviderError,
@@ -115,11 +121,17 @@ else:
         TAMIL_BREAKING_INTRO,
         TAMIL_OUTRO,
         TAMIL_STANDARD_INTRO,
+        detect_foreign_scripts,
+        format_foreign_script_error,
         is_confirmed_breaking_news,
         is_valid_tamil_voice_id,
+        localize_tamil_category,
         normalize_tamil_narration,
         prepare_tamil_reel_narration,
+        strip_subtitle_markup,
         validate_tamil_narration,
+        validate_tamil_video_bundle,
+        validate_tamil_visual_text,
     )
     from tts_provider import (
         TTSProviderError,
@@ -435,10 +447,16 @@ def _rewrite_tamil_narration_with_gemini(text: str, reasons: list[str]) -> str:
     return str(getattr(response, "text", "") or "").strip()
 
 
-def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) -> tuple[str, list[dict[str, Any]]]:
+def _generate_scenes_with_gemini(
+    articles: list[dict[str, Any]],
+    language: str,
+    *,
+    extra_feedback: str = "",
+) -> tuple[str, list[dict[str, Any]]]:
     """
     Generate structured narration script and scene instructions using Google Gemini API.
-    Strictly preserves exact NewsArticle IDs, enforces Tamil Unicode script when language='ta',
+    Strictly preserves exact NewsArticle IDs, enforces Tamil Unicode script across ALL fields
+    (headline, on_screen_text, narration_text, full_script) when language='ta',
     and NEVER allows Gemini to invent, generate, or select image URLs.
     """
     lang = (language or "en").strip().lower()
@@ -454,12 +472,15 @@ def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) 
             if not narration:
                 continue
             art_to = bool(art.get("text_only_approved", False))
+            on_screen = summary[:220]
+            if lang == "ta" and not on_screen:
+                on_screen = localize_tamil_category(str(art.get("category") or "news"))
             scenes.append(
                 {
                     "order_index": idx,
                     "source_article_id": str(art.get("id") or ""),
                     "headline": headline[:180],
-                    "on_screen_text": summary[:220],
+                    "on_screen_text": on_screen,
                     "narration_text": narration,
                     "source_credit": art.get("publisher_name") or "Verified Source",
                     "image_url": "" if art_to else (art.get("image_url") or ""),
@@ -481,11 +502,18 @@ def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) 
         if not scenes:
             raise VideoWorkerError("No scenes available and GEMINI_API_KEY is missing.")
         full_fallback = " ".join(script_parts)
-        if lang == "ta" and not _has_meaningful_tamil_script(full_fallback, min_chars=12):
-            raise VideoWorkerError(
-                "Tamil translation failed: GEMINI_API_KEY is not configured and the source article "
-                "does not have a saved Tamil summary. Refusing to silently render English narration/subtitles."
+        if lang == "ta":
+            fb_bundle = validate_tamil_video_bundle(
+                scenes=scenes,
+                narration_script=full_fallback,
+                require_narration_script=True,
+                min_narration_chars=12,
             )
+            if not fb_bundle["is_valid"]:
+                raise VideoWorkerError(
+                    "Tamil translation failed: GEMINI_API_KEY is not configured and the source article "
+                    "does not have valid Tamil text across all fields (" + " ".join(fb_bundle["errors"])[:220] + ")."
+                )
         return full_fallback, scenes
 
     from google import genai
@@ -496,27 +524,31 @@ def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) 
     source_digest = [
         {
             "article_id": str(a.get("id") or ""),
-            "headline": a.get("headline") or a.get("title"),
-            "summary": a.get("summary") or a.get("excerpt"),
+            "headline": a.get("title") or a.get("headline"),
+            "summary": a.get("excerpt") or a.get("summary"),
             "publisher": a.get("publisher_name"),
             "category": a.get("category"),
         }
         for a in articles[:8]
     ]
     tamil_instruction = (
-        f"CRITICAL TAMIL-ONLY REQUIREMENT: Write full_script and every scene's headline, "
-        f"on_screen_text, and narration_text in 100% natural broadcast Tamil Unicode script (தமிழ்). "
-        f"ZERO English words, ZERO Roman-script letters, ZERO English sentences, and ZERO digits. "
-        f"Transliterate all names/acronyms naturally into Tamil and spell out numbers in Tamil words. "
+        f"CRITICAL TAMIL-ONLY REQUIREMENT: Write full_script and EVERY scene's headline, "
+        f"on_screen_text, and narration_text in 100% pure broadcast Tamil Unicode script (தமிழ், U+0B80–U+0BFF ONLY). "
+        f"ZERO Bengali characters (U+0980–U+09FF like ব, া, ধ), ZERO Devanagari characters (U+0900–U+097F), "
+        f"ZERO non-Tamil Indian/CJK/Cyrillic scripts, ZERO English words, ZERO Roman-script letters, and ZERO digits. "
+        f"Transliterate all names/publishers/acronyms naturally into Tamil (e.g., 'Economic Times' -> 'எகனாமிக் டைம்ஸ்') "
+        f"and spell out numbers in Tamil words. "
         f'Start with "{TAMIL_STANDARD_INTRO}" (or "{TAMIL_BREAKING_INTRO}" only for confirmed breaking news) '
         f'and end with "{TAMIL_OUTRO}".\n'
         if lang == "ta"
         else ""
     )
+    feedback_block = f"CORRECTION NOTE: {extra_feedback.strip()}\n" if extra_feedback.strip() else ""
     prompt = (
         f"You are an editorial news producer. Produce a factual, concise Instagram Reel recap script "
         f"in language code '{lang}' strictly from these verified stories (do not invent facts).\n"
         f"{tamil_instruction}"
+        f"{feedback_block}"
         f"CRITICAL: Associate every scene with its exact article_id from the input list. "
         f"NEVER invent, generate, or return any image URLs.\n"
         f"Return JSON with keys: full_script (string), scenes (array of objects with order_index, article_id, "
@@ -581,6 +613,7 @@ def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) 
                 )
                 for a in articles
             )
+            raw_full_foreign = detect_foreign_scripts(raw_full, expected_lang="ta")
             prepared = prepare_tamil_reel_narration(
                 raw_full,
                 is_breaking=is_breaking_gen,
@@ -588,45 +621,136 @@ def _generate_scenes_with_gemini(articles: list[dict[str, Any]], language: str) 
                 include_outro=True,
                 min_tamil_chars=12,
             )
-            all_reasons = list(prepared["reasons"])
-            ok = bool(prepared["is_valid"])
             norm_scenes: list[dict[str, Any]] = []
             for sc in raw_scenes:
-                n_narr = normalize_tamil_narration(str(sc.get("narration_text") or ""))
-                n_head = normalize_tamil_narration(str(sc.get("headline") or ""))
-                ok_n, r_n, _ = validate_tamil_narration(n_narr, min_tamil_chars=6)
-                ok_h, r_h, _ = validate_tamil_narration(n_head, min_tamil_chars=4)
-                if not ok_n:
-                    ok = False
-                    all_reasons.extend(r_n)
-                if not ok_h:
-                    ok = False
-                    all_reasons.extend(r_h)
+                raw_ost = str(sc.get("on_screen_text") or "")
+                raw_narr = str(sc.get("narration_text") or "")
+                raw_head = str(sc.get("headline") or "")
+                n_narr = normalize_tamil_narration(raw_narr)
+                n_head = normalize_tamil_narration(raw_head)
                 sc_copy = dict(sc)
-                sc_copy["narration_text"] = n_narr or sc.get("narration_text", "")
-                sc_copy["headline"] = n_head or sc.get("headline", "")
+                # Preserve raw characters if non-Tamil foreign scripts appeared so strict validation catches them.
+                sc_copy["narration_text"] = raw_narr if detect_foreign_scripts(raw_narr, expected_lang="ta") else (n_narr or raw_narr)
+                sc_copy["headline"] = raw_head if detect_foreign_scripts(raw_head, expected_lang="ta") else (n_head or raw_head)
+                sc_copy["on_screen_text"] = raw_ost
                 norm_scenes.append(sc_copy)
-            return prepared["script"], norm_scenes, ok, all_reasons
+
+            bundle = validate_tamil_video_bundle(
+                scenes=norm_scenes,
+                narration_script=raw_full if raw_full_foreign else prepared["script"],
+                require_narration_script=True,
+                min_narration_chars=12,
+                min_scene_narration_chars=4,
+            )
+            all_reasons = list(prepared["reasons"]) + list(bundle["errors"])
+            ok = bool(prepared["is_valid"]) and bool(bundle["is_valid"]) and not raw_full_foreign
+            return prepared["script"], norm_scenes, ok, list(dict.fromkeys(all_reasons))
 
         full_script, scenes, valid_ta, ta_reasons = _normalize_generated(full_script, scenes)
-        if not valid_ta:
-            reason_msg = " ".join(dict.fromkeys(ta_reasons))[:300]
+        for _retry in range(2):
+            if valid_ta:
+                break
+            reason_msg = " ".join(dict.fromkeys(ta_reasons))[:360]
             retry_prompt = (
                 f"IMPORTANT: Previous draft failed strict Tamil-only validation ({reason_msg}). "
-                "Rewrite ALL headlines, on_screen_text, narration_text, and full_script "
-                "in 100% pure Tamil Unicode script (தமிழ்) with zero English words or digits.\n\n"
+                "Rewrite ALL headlines, EVERY scene's on_screen_text, narration_text, and full_script "
+                "in 100% pure Tamil Unicode script (தமிழ், U+0B80–U+0BFF) with ZERO Bengali/Devanagari/non-Tamil scripts, "
+                "ZERO English words, and ZERO digits.\n\n"
                 + prompt
             )
             full_script, scenes = _call_and_parse(retry_prompt)
             if not scenes or not full_script:
                 raise VideoWorkerError("Gemini returned empty video scene instructions on Tamil retry.")
             full_script, scenes, valid_ta, ta_reasons = _normalize_generated(full_script, scenes)
-            if not valid_ta:
-                raise VideoWorkerError(
-                    "TAMIL_NARRATION_VALIDATION_FAILED: untranslated English text remains in Reel narration/subtitles. "
-                    + " ".join(dict.fromkeys(ta_reasons))[:300]
-                )
+        if not valid_ta:
+            raise VideoWorkerError(
+                "TAMIL_CONTENT_VALIDATION_FAILED: non-Tamil script or untranslated text remains in Reel scenes/narration. "
+                + " ".join(dict.fromkeys(ta_reasons))[:360]
+            )
     return full_script, scenes
+
+
+def _regenerate_tamil_project_content_with_gemini(
+    articles: list[dict[str, Any]],
+    existing_scenes: list[dict[str, Any]],
+    video_project: dict[str, Any],
+    errors: list[str],
+) -> dict[str, Any]:
+    """
+    When an unpublished Tamil VideoProject has contaminated scenes (e.g. Bengali characters
+    in Scene 1 on_screen_text or ticker), regenerate the full Tamil script and scenes from
+    the verified source article(s) via Gemini and validate every field strictly before
+    rendering. Never strips characters blindly or invents facts.
+    """
+    if not articles:
+        raise VideoWorkerError(
+            "TAMIL_CONTENT_VALIDATION_FAILED: Cannot regenerate contaminated Tamil scenes without verified source articles."
+        )
+    if video_project.get("is_published"):
+        raise VideoWorkerError(
+            "TAMIL_CONTENT_VALIDATION_FAILED: Refusing to regenerate scenes for an already-published Reel."
+        )
+
+    feedback = "Repair all contaminated Tamil fields strictly using verified article facts: " + " ".join(errors[:4])
+    regen_full, regen_scenes = _generate_scenes_with_gemini(articles, "ta", extra_feedback=feedback)
+
+    merged_scenes: list[dict[str, Any]] = []
+    for idx, r_sc in enumerate(regen_scenes):
+        orig = existing_scenes[idx] if idx < len(existing_scenes) else (existing_scenes[0] if existing_scenes else {})
+        sc_copy = dict(r_sc)
+        if orig:
+            for meta_key in (
+                "id",
+                "duration_seconds",
+                "transition",
+                "visual_instruction",
+                "image_url",
+                "image_origin",
+                "image_license",
+                "image_source",
+                "image_source_page_url",
+                "image_credit",
+                "image_license_type",
+                "image_license_url",
+                "image_auto_approved",
+                "image_visual_type",
+                "image_media_type",
+                "image_attribution_url",
+                "image_download_tracking_url",
+                "visual_label_ta",
+                "image_rights_status",
+                "text_only_approved",
+                "article_image_url",
+                "article_url",
+                "article_publisher",
+                "category",
+            ):
+                if orig.get(meta_key) not in (None, ""):
+                    sc_copy[meta_key] = orig[meta_key]
+            sc_copy["order_index"] = int(orig.get("order_index") or idx + 1)
+            if not sc_copy.get("source_article_id") and orig.get("source_article_id"):
+                sc_copy["source_article_id"] = orig["source_article_id"]
+        merged_scenes.append(sc_copy)
+
+    first_headline = str((merged_scenes[0] if merged_scenes else {}).get("headline") or "").strip()
+    repaired_bundle = validate_tamil_video_bundle(
+        scenes=merged_scenes,
+        narration_script=regen_full,
+        opening_hook=first_headline,
+        require_narration_script=True,
+    )
+    if not repaired_bundle["is_valid"]:
+        raise VideoWorkerError(
+            "TAMIL_CONTENT_VALIDATION_FAILED: Regenerated Tamil scenes still failed strict validation: "
+            + " ".join(repaired_bundle["errors"])[:360]
+        )
+    return {
+        "full_script": regen_full,
+        "scenes": merged_scenes,
+        "opening_hook": first_headline,
+        "title": first_headline[:200],
+        "repaired": True,
+    }
 
 
 def _is_image_url_allowed(url: str) -> bool:
@@ -1570,6 +1694,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
     date_label = payload.get("date_label") or datetime.now(timezone.utc).strftime("%d %b %Y")
     warnings: list[str] = []
 
+    repaired_content_payload: dict[str, Any] | None = None
     if existing_scenes:
         scenes = existing_scenes
         full_script = (
@@ -1600,6 +1725,79 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             is_breaking=bool(ds.get("is_breaking_news", False)),
             verification_status=str(primary_art.get("verification_status") or ""),
         )
+
+        # Validate ALL Tamil visual/narration fields (headline, on_screen_text, narration_text,
+        # opening_hook, ticker, subtitles_srt, summary/caption) BEFORE TTS or rendering.
+        title_foreign = detect_foreign_scripts(str(video_project.get("title") or ""), expected_lang="ta")
+        summary_foreign = detect_foreign_scripts(
+            "\n".join(
+                f"{a.get('summary') or ''}\n{a.get('caption') or ''}"
+                for a in articles
+            ),
+            expected_lang="ta",
+        )
+        pre_bundle = validate_tamil_video_bundle(
+            scenes=scenes,
+            narration_script=full_script,
+            opening_hook=str(video_project.get("opening_hook") or ""),
+            ticker=str(design.get("ticker_text") or ""),
+            subtitles_srt=str(video_project.get("subtitles_srt") or ""),
+            require_opening_hook=False,
+            require_narration_script=True,
+            pronunciation_map=pron_map,
+        )
+        pre_errors = list(pre_bundle["errors"])
+        if title_foreign:
+            pre_errors.append(f"title: {format_foreign_script_error(title_foreign)}")
+        if summary_foreign:
+            pre_errors.append(f"article_summary_caption: {format_foreign_script_error(summary_foreign)}")
+
+        if pre_errors:
+            if existing_scenes:
+                client.heartbeat(job_id, progress_percent=16, status_label="regenerating_tamil_scenes")
+                repaired = _regenerate_tamil_project_content_with_gemini(
+                    articles,
+                    scenes,
+                    video_project,
+                    pre_errors,
+                )
+                scenes = repaired["scenes"]
+                full_script = repaired["full_script"]
+                video_project = dict(video_project)
+                video_project["opening_hook"] = repaired["opening_hook"]
+                if title_foreign or not validate_tamil_visual_text(
+                    str(video_project.get("title") or ""), field_name="title", min_tamil_chars=2, allow_empty=False
+                )[0]:
+                    video_project["title"] = repaired["title"]
+                if ds.get("ticker_text"):
+                    ds = dict(ds)
+                    ds["ticker_text"] = repaired["title"]
+                    design = dict(design)
+                    design["ticker_text"] = repaired["title"]
+                repaired_content_payload = {
+                    "scenes": [
+                        {
+                            "order_index": s.get("order_index"),
+                            "source_article_id": s.get("source_article_id") or "",
+                            "headline": s.get("headline") or "",
+                            "on_screen_text": s.get("on_screen_text") or "",
+                            "narration_text": s.get("narration_text") or "",
+                            "visual_instruction": s.get("visual_instruction") or "",
+                            "duration_seconds": s.get("duration_seconds") or 6.0,
+                            "source_credit": s.get("source_credit") or "",
+                        }
+                        for s in scenes
+                    ],
+                    "narration_script": full_script,
+                    "opening_hook": repaired["opening_hook"],
+                    "ticker": str(design.get("ticker_text") or ""),
+                    "title": video_project.get("title") or repaired["title"],
+                }
+            else:
+                raise VideoWorkerError(
+                    "TAMIL_CONTENT_VALIDATION_FAILED: " + " ".join(pre_errors)[:360]
+                )
+
         prepared_ta = prepare_tamil_reel_narration(
             full_script,
             is_breaking=is_breaking_reel,
@@ -1614,7 +1812,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             except Exception as exc:
                 rewritten = ""
                 warnings.append(f"Tamil Gemini rewrite failed: {exc}")
-            if rewritten:
+            if rewritten and not detect_foreign_scripts(rewritten, expected_lang="ta"):
                 prepared_ta = prepare_tamil_reel_narration(
                     rewritten,
                     is_breaking=is_breaking_reel,
@@ -1623,13 +1821,15 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                     include_outro=True,
                     min_tamil_chars=12,
                 )
-        if not prepared_ta["is_valid"]:
+        if not prepared_ta["is_valid"] or detect_foreign_scripts(prepared_ta["script"], expected_lang="ta"):
             raise VideoWorkerError(
                 "TAMIL_NARRATION_VALIDATION_FAILED: Refusing to synthesize mixed-language or non-Tamil narration. "
                 + " ".join(prepared_ta["reasons"])
             )
         # Lock finalized Tamil spoken script so TTS, SRT, and ASS subtitles stay 1:1 synchronized
         full_script = prepared_ta["script"]
+        if repaired_content_payload is not None:
+            repaired_content_payload["narration_script"] = full_script
 
         requested_voice = str(voice_cfg.get("voice_id") or "").strip()
         if requested_voice and not is_valid_tamil_voice_id(requested_voice):
@@ -1737,6 +1937,18 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
         ass_stats = validate_ass_subtitles(ass_text, max_lines=2)
         if not ass_stats["valid"]:
             warnings.append(f"Subtitle check detected {ass_stats['over_limit_cues']} cues exceeding 2 lines.")
+        if language == "ta":
+            sub_bundle = validate_tamil_video_bundle(
+                subtitles_srt=srt_text,
+                subtitles_ass=ass_text,
+                require_narration_script=False,
+                min_narration_chars=12,
+            )
+            if not sub_bundle["is_valid"]:
+                raise VideoWorkerError(
+                    "TAMIL_SUBTITLE_VALIDATION_FAILED: Subtitle cues contain invalid or non-Tamil script text: "
+                    + " ".join(sub_bundle["errors"])[:320]
+                )
         ass_path = work_dir / "subtitles.ass"
         ass_path.write_text(ass_text, encoding="utf-8")
 
@@ -1789,6 +2001,16 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             lead_cat = str(lead_scene.get("category") or (articles[0].get("category") if articles else "") or "")
             lead_badge = localize_category_badge(lead_cat, language=language, template_id=design["template_id"])
             lead_headline = str(lead_scene.get("headline") or video_project.get("title") or "Verified News Update").strip()
+            if language == "ta":
+                lead_check = validate_tamil_video_bundle(
+                    scenes=[{"headline": lead_headline, "on_screen_text": "", "narration_text": lead_headline}],
+                    require_narration_script=False,
+                    min_scene_narration_chars=2,
+                )
+                if not lead_check["is_valid"]:
+                    raise VideoWorkerError(
+                        "TAMIL_HEADLINE_VALIDATION_FAILED: " + " ".join(lead_check["errors"])[:280]
+                    )
             h_bg, h_banner, h_ov = render_headline_scene_layers(
                 work_dir / "headline_bg.png",
                 work_dir / "headline_banner.png",
@@ -2102,18 +2324,43 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             headline = str(scene.get("headline") or video_project.get("title") or "Verified News Update").strip()
             if supporting == headline:
                 supporting = ""
+            src_lbl = str(scene.get("source_credit") or sources_summary)
+            p_credit = photo_credit if used_real_photo else ""
+            if language == "ta":
+                render_bundle = validate_tamil_video_bundle(
+                    scenes=[
+                        {
+                            "headline": headline,
+                            "on_screen_text": supporting,
+                            "narration_text": str(scene.get("narration_text") or headline),
+                            "source_credit": src_lbl,
+                        }
+                    ],
+                    ticker=str(design.get("ticker_text") or ""),
+                    require_narration_script=False,
+                    min_scene_narration_chars=2,
+                )
+                credit_foreign = detect_foreign_scripts(p_credit, expected_lang="ta")
+                if not render_bundle["is_valid"] or credit_foreign:
+                    err_parts = list(render_bundle["errors"])
+                    if credit_foreign:
+                        err_parts.append(f"photo_credit: {format_foreign_script_error(credit_foreign)}")
+                    raise VideoWorkerError(
+                        f"TAMIL_OVERLAY_VALIDATION_FAILED: Scene {idx} contains invalid/non-Tamil script: "
+                        + " ".join(err_parts)[:300]
+                    )
             render_scene_overlay_layer(
                 overlay_png,
                 headline=headline,
                 supporting_text=supporting,
-                source_label=str(scene.get("source_credit") or sources_summary),
+                source_label=src_lbl,
                 language=language,
                 design=design,
                 scene_index=idx,
                 total_scenes=len(scenes),
                 is_hook=(idx == 1),
                 logo_path=logo_path,
-                photo_credit=photo_credit if used_real_photo else "",
+                photo_credit=p_credit,
                 visual_label_ta=sc_visual_label_ta if used_real_photo else "",
                 has_media_stage_cutout=True,
             )
@@ -2257,11 +2504,27 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
         )
 
         if language == "ta":
+            raw_vp_title = str(video_project.get("title") or "").strip()
+            first_sc_head = str((scenes[0] if scenes else {}).get("headline") or "").strip()
+            caption_title = (
+                raw_vp_title
+                if validate_tamil_visual_text(raw_vp_title, field_name="title", min_tamil_chars=2, allow_empty=False)[0]
+                else (first_sc_head or f"இஸ்மா தமிழ் செய்திகள் — {date_label}")
+            )
             reel_caption = (
-                f"{video_project.get('title') or f'இஸ்மா தமிழ் செய்திகள் — {date_label}'}\n\n"
+                f"{caption_title}\n\n"
                 + "\n".join(f"• {s.get('headline')}" for s in scenes[:5] if s.get("headline"))
                 + f"\n\n{TAMIL_OUTRO}"
             )
+            cap_bundle = validate_tamil_video_bundle(
+                caption=reel_caption,
+                subtitles_srt=srt_text,
+                require_narration_script=False,
+            )
+            if not cap_bundle["is_valid"]:
+                raise VideoWorkerError(
+                    "TAMIL_CAPTION_VALIDATION_FAILED: " + " ".join(cap_bundle["errors"])[:300]
+                )
         else:
             reel_caption = (
                 f"{video_project.get('title') or f'Daily News Recap — {date_label}'}\n\n"
@@ -2285,6 +2548,8 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             "actual_duration_seconds": ffprobe_report["duration"],
             "ffprobe_report": ffprobe_report,
         }
+        if repaired_content_payload is not None:
+            draft_payload["repaired_content"] = repaired_content_payload
         slot_id_val = str(payload.get("daily_reel_slot_id") or "").strip()
         if slot_id_val:
             draft_payload["daily_reel_slot_id"] = slot_id_val
@@ -2309,6 +2574,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             "closing_card": include_closing,
             "image_diagnostics": image_diagnostics,
             "draft": draft_res,
+            "repaired_tamil_scenes": repaired_content_payload is not None,
             "warnings": warnings,
         },
     )
@@ -2332,7 +2598,16 @@ def main() -> None:
             print(f"Completed video job {job_id}.")
         except Exception as exc:
             print(f"Video job {job_id} failed: {exc}")
-            client.complete(job_id, succeeded=False, error=str(exc)[:1000])
+            err_msg = str(exc)[:1000]
+            fail_result: dict[str, Any] = {}
+            if "TAMIL_" in err_msg:
+                payload = job.get("payload") or {}
+                fail_result = {
+                    "error_class": "tamil_validation_failed",
+                    "no_retry": True,
+                    "failed_article_ids": [str(a) for a in (payload.get("article_ids") or []) if a],
+                }
+            client.complete(job_id, succeeded=False, error=err_msg, result=fail_result)
 
 
 if __name__ == "__main__":

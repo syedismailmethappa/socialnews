@@ -1878,14 +1878,40 @@ def summarize_article_with_gemini(article: NewsArticle, language: str = "en") ->
         raise ValueError(f"Gemini output failed schema validation: {exc}") from exc
 
     if language == "ta":
-        from apps.videos.tamil_narration import detect_foreign_scripts, format_foreign_script_error
+        from apps.videos.tamil_narration import (
+            detect_foreign_scripts,
+            format_foreign_script_error,
+            validate_tamil_visual_text,
+        )
 
         def _tamil_summary_errors(val: EditorialSummarySchema) -> list[str]:
             errs: list[str] = []
-            if not has_meaningful_tamil_script(val.headline):
-                errs.append("headline lacks Tamil script")
-            if not has_meaningful_tamil_script(val.summary, min_chars=10):
-                errs.append("summary lacks Tamil script")
+            ok_h, errs_h, _ = validate_tamil_visual_text(
+                val.headline, field_name="headline", min_tamil_chars=4, allow_empty=False
+            )
+            if not ok_h:
+                errs.extend(errs_h)
+            ok_s, errs_s, _ = validate_tamil_visual_text(
+                val.summary, field_name="summary", min_tamil_chars=10, allow_empty=False
+            )
+            if not ok_s:
+                errs.extend(errs_s)
+            for k_idx, fact in enumerate(val.key_facts or [], start=1):
+                ok_k, errs_k, _ = validate_tamil_visual_text(
+                    str(fact or ""), field_name=f"key_facts[{k_idx}]", min_tamil_chars=2, allow_empty=True
+                )
+                if not ok_k:
+                    errs.extend(errs_k)
+            if (val.caption or "").strip():
+                ok_c, errs_c, _ = validate_tamil_visual_text(
+                    val.caption or "",
+                    field_name="caption",
+                    min_tamil_chars=4,
+                    allow_empty=True,
+                    allow_hashtags=True,
+                )
+                if not ok_c:
+                    errs.extend(errs_c)
             combined_fields = " ".join([
                 val.headline,
                 val.summary,
@@ -1895,25 +1921,27 @@ def summarize_article_with_gemini(article: NewsArticle, language: str = "en") ->
             foreign = detect_foreign_scripts(combined_fields, expected_lang="ta")
             if foreign:
                 errs.append(format_foreign_script_error(foreign))
-            return errs
+            return list(dict.fromkeys(errs))
 
         ta_errors = _tamil_summary_errors(validated)
-        if ta_errors:
+        for _attempt in range(2):
+            if not ta_errors:
+                break
             retry_prompt = (
                 "IMPORTANT: Previous output failed Tamil script validation: "
-                + "; ".join(ta_errors)[:300]
+                + "; ".join(ta_errors)[:320]
                 + "\nRewrite headline, summary, key_facts, and caption strictly in natural broadcast Tamil Unicode script (தமிழ்). "
-                "Do NOT include Bengali, Devanagari/Hindi, Telugu, Malayalam, Kannada, or any other non-Tamil script characters. "
+                "Do NOT include Bengali (e.g. বাধ), Devanagari/Hindi, Telugu, Malayalam, Kannada, or any other non-Tamil script characters. "
                 "Do NOT output English sentences.\n\n"
                 + prompt
             )
             raw_retry = _call_gemini_json(article.workspace, "editorial_agent", system_instruction, retry_prompt)
             validated = EditorialSummarySchema.model_validate(raw_retry)
-            ta_errors_retry = _tamil_summary_errors(validated)
-            if ta_errors_retry:
-                raise ValueError(
-                    "Tamil translation failed validation: " + "; ".join(ta_errors_retry)[:350]
-                )
+            ta_errors = _tamil_summary_errors(validated)
+        if ta_errors:
+            raise ValueError(
+                "Tamil translation failed validation: " + "; ".join(ta_errors)[:350]
+            )
 
     summary, _ = NewsSummary.objects.update_or_create(
         article=article,
@@ -1938,10 +1966,13 @@ def generate_video_script(workspace: Workspace, articles: list[NewsArticle], lan
         TAMIL_BREAKING_INTRO,
         TAMIL_OUTRO,
         TAMIL_STANDARD_INTRO,
+        detect_foreign_scripts,
+        format_foreign_script_error,
         is_confirmed_breaking_news,
         normalize_tamil_narration,
         prepare_tamil_reel_narration,
         validate_tamil_narration,
+        validate_tamil_video_bundle,
     )
 
     lang_label = {"en": "English", "ta": "Tamil", "hi": "Hindi"}.get(language, "English")
@@ -1960,8 +1991,9 @@ def generate_video_script(workspace: Workspace, articles: list[NewsArticle], lan
     tamil_rule = (
         f" CRITICAL TAMIL-ONLY REQUIREMENT: Write opening_hook, narration_script, closing_message, "
         f"and every scene's headline, on_screen_text, and narration_text in 100% natural spoken Tamil Unicode script (தமிழ்). "
-        f"ZERO English words, ZERO Roman-script letters, ZERO English sentences, ZERO untranslated acronyms, and ZERO digits in spoken text. "
-        f"Transliterate ALL proper names, publishers, and acronyms naturally into Tamil (e.g. NASA→நாசா, BBC→பி.பி.சி., Instagram→இன்ஸ்டாகிராம், India→இந்தியா, AI→செயற்கை நுண்ணறிவு). "
+        f"ZERO English words, ZERO Roman-script letters, ZERO English sentences, ZERO untranslated acronyms, "
+        f"ZERO Bengali/Devanagari/Hindi/Telugu/Malayalam/Kannada characters, and ZERO digits in spoken text. "
+        f"Transliterate ALL proper names, publishers, and acronyms naturally into Tamil (e.g. NASA→நாசா, BBC→பி.பி.சி., Instagram→இன்ஸ்டாகிராம், India→இந்தியா, AI→செயற்கை நுண்ணறிவு, Economic Times→எகனாமிக் டைம்ஸ்). "
         f"Spell out ALL numbers and percentages in Tamil words (e.g. 2026→இரண்டாயிரத்து இருபத்தாறு, 50%→ஐம்பது சதவீதம்). "
         f'Use opening_hook "{tamil_intro}" and closing_message "{TAMIL_OUTRO}". '
         f"Do NOT repeat headlines across sentences. Use crisp conversational broadcast Tamil."
@@ -1986,6 +2018,16 @@ def generate_video_script(workspace: Workspace, articles: list[NewsArticle], lan
 
     if language == "ta":
         def _normalize_and_check(sc_obj: VideoScriptSchema) -> tuple[VideoScriptSchema, bool, list[str]]:
+            all_reasons: list[str] = []
+            # Inspect raw Gemini opening_hook/closing_message before canonical normalization
+            for raw_fname, raw_val in (
+                ("opening_hook", sc_obj.opening_hook),
+                ("closing_message", sc_obj.closing_message),
+            ):
+                foreign_raw = detect_foreign_scripts(raw_val or "", expected_lang="ta")
+                if foreign_raw:
+                    all_reasons.append(f"{raw_fname}: {format_foreign_script_error(foreign_raw)}")
+
             prepared = prepare_tamil_reel_narration(
                 sc_obj.narration_script,
                 is_breaking=is_breaking,
@@ -1993,10 +2035,24 @@ def generate_video_script(workspace: Workspace, articles: list[NewsArticle], lan
                 include_outro=True,
                 min_tamil_chars=12,
             )
+            all_reasons.extend(prepared["reasons"])
             norm_scenes = []
-            all_reasons = list(prepared["reasons"])
             scenes_ok = True
-            for scene in sc_obj.scenes:
+            for s_idx, scene in enumerate(sc_obj.scenes, start=1):
+                raw_ost = str(scene.on_screen_text or "").strip()
+                foreign_ost = detect_foreign_scripts(raw_ost, expected_lang="ta")
+                if foreign_ost:
+                    scenes_ok = False
+                    all_reasons.append(f"scene[{s_idx}].on_screen_text: {format_foreign_script_error(foreign_ost)}")
+                foreign_narr_raw = detect_foreign_scripts(scene.narration_text, expected_lang="ta")
+                if foreign_narr_raw:
+                    scenes_ok = False
+                    all_reasons.append(f"scene[{s_idx}].narration_text: {format_foreign_script_error(foreign_narr_raw)}")
+                foreign_head_raw = detect_foreign_scripts(scene.headline, expected_lang="ta")
+                if foreign_head_raw:
+                    scenes_ok = False
+                    all_reasons.append(f"scene[{s_idx}].headline: {format_foreign_script_error(foreign_head_raw)}")
+
                 norm_narr = normalize_tamil_narration(scene.narration_text)
                 norm_head = normalize_tamil_narration(scene.headline)
                 ok_narr, narr_reasons, _ = validate_tamil_narration(norm_narr, min_tamil_chars=6)
@@ -2023,25 +2079,47 @@ def generate_video_script(workspace: Workspace, articles: list[NewsArticle], lan
                     "scenes": norm_scenes,
                 }
             )
-            return updated, (bool(prepared["is_valid"]) and scenes_ok), all_reasons
+            bundle = validate_tamil_video_bundle(
+                scenes=[
+                    {
+                        "headline": s.headline,
+                        "on_screen_text": s.on_screen_text,
+                        "narration_text": s.narration_text,
+                        "source_credit": s.source_credit,
+                    }
+                    for s in updated.scenes
+                ],
+                narration_script=updated.narration_script,
+                opening_hook=updated.opening_hook,
+                closing_message=updated.closing_message,
+                require_opening_hook=True,
+                require_narration_script=True,
+            )
+            if not bundle["is_valid"]:
+                all_reasons.extend(bundle["errors"])
+            is_clean = bool(prepared["is_valid"]) and scenes_ok and bool(bundle["is_valid"]) and len(all_reasons) == 0
+            return updated, is_clean, list(dict.fromkeys(all_reasons))
 
         script, is_valid_ta, ta_reasons = _normalize_and_check(script)
-        if not is_valid_ta:
+        for _attempt in range(2):
+            if is_valid_ta:
+                break
             reason_summary = " ".join(dict.fromkeys(ta_reasons))[:400]
             retry_prompt = (
-                "IMPORTANT: Previous output still contained non-Tamil or invalid narration text. "
+                "IMPORTANT: Previous output failed strict Tamil script validation. "
                 f"Issues detected: {reason_summary}\n"
                 "Rewrite ALL headlines, on_screen_text, narration_text, opening_hook, "
                 "narration_script, and closing_message in 100% pure Tamil Unicode script (தமிழ்). "
+                "ZERO Bengali (e.g. বাধ), Devanagari/Hindi, Telugu, Malayalam, Kannada, or non-Tamil script characters. "
                 "Transliterate every English name, acronym, brand, and spell out every number in Tamil words.\n\n"
                 + prompt
             )
             raw_retry = _call_gemini_json(workspace, "video_script_agent", system_instruction, retry_prompt)
             script_retry = VideoScriptSchema.model_validate(raw_retry)
             script, is_valid_ta, ta_reasons = _normalize_and_check(script_retry)
-            if not is_valid_ta:
-                raise ValueError(
-                    "Tamil translation failed: untranslated English text remains in Reel narration/subtitles. "
-                    + " ".join(dict.fromkeys(ta_reasons))[:300]
-                )
+        if not is_valid_ta:
+            raise ValueError(
+                "Tamil translation failed: invalid or non-Tamil script remains in Reel fields. "
+                + " ".join(dict.fromkeys(ta_reasons))[:320]
+            )
     return script

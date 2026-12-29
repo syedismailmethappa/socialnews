@@ -64,6 +64,12 @@ from apps.publishing.scheduler import (
 )
 from apps.videos.broadcast_templates import pick_default_template_id
 from apps.videos.models import VideoProject, VideoScene, VoiceConfiguration
+from apps.videos.tamil_narration import (
+    detect_foreign_scripts,
+    format_foreign_script_error,
+    validate_tamil_video_bundle,
+    validate_tamil_visual_text,
+)
 from apps.workspaces.models import (
     Workspace,
     default_evening_reel_slots,
@@ -71,6 +77,10 @@ from apps.workspaces.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class TamilReelContentError(ValueError):
+    """Raised when Tamil Reel/Image copy fails strict script validation after bounded retries."""
 
 _TIME_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
@@ -421,6 +431,7 @@ def select_batch_articles(
     now: datetime | None = None,
     require_cleared_rights: bool = False,
     selection_stats: dict[str, Any] | None = None,
+    exclude_article_ids: set[Any] | None = None,
 ) -> list[NewsArticle]:
     """
     Select up to `limit` unique, eligible, non-repeated stories.
@@ -446,6 +457,8 @@ def select_batch_articles(
         .exclude(status=DailyReelSlot.Status.SKIPPED)
         .values_list("article_id", flat=True)
     )
+    if exclude_article_ids:
+        used_article_ids.update(exclude_article_ids)
     # Also exclude stories already scheduled or published by legacy/manual pipelines.
     used_article_ids.update(
         ScheduledPost.objects.filter(
@@ -854,16 +867,69 @@ def _discover_wikimedia_if_needed(workspace: Workspace, article: NewsArticle) ->
             logger.warning("Licensed media discovery skipped for article %s: %s", article.id, exc)
 
 
+def _is_clean_tamil_summary(summary: NewsSummary | None) -> tuple[bool, list[str]]:
+    if not summary:
+        return False, ["Missing Tamil summary."]
+    reasons: list[str] = []
+    ok_h, errs_h, _ = validate_tamil_visual_text(
+        summary.headline or "", field_name="summary.headline", min_tamil_chars=2, allow_empty=False
+    )
+    if not ok_h:
+        reasons.extend(errs_h)
+    ok_s, errs_s, _ = validate_tamil_visual_text(
+        summary.summary or "", field_name="summary.summary", min_tamil_chars=6, allow_empty=False
+    )
+    if not ok_s:
+        reasons.extend(errs_s)
+    for idx, kf in enumerate(list(summary.key_facts or []), start=1):
+        kf_text = str(kf or "").strip()
+        if not kf_text:
+            continue
+        ok_k, errs_k, _ = validate_tamil_visual_text(
+            kf_text, field_name=f"summary.key_facts[{idx}]", min_tamil_chars=2, allow_empty=True
+        )
+        if not ok_k:
+            reasons.extend(errs_k)
+    cap_text = str(summary.caption or "").strip()
+    if cap_text:
+        ok_c, errs_c, _ = validate_tamil_visual_text(
+            cap_text, field_name="summary.caption", min_tamil_chars=2, allow_empty=True, allow_hashtags=True
+        )
+        if not ok_c:
+            reasons.extend(errs_c)
+    return len(reasons) == 0, reasons
+
+
 def _ensure_tamil_summary(article: NewsArticle) -> NewsSummary | None:
     from apps.ai_agents.services import summarize_article_with_gemini
 
     summary = NewsSummary.objects.filter(article=article, language="ta").first()
-    if not summary:
-        try:
-            summary = summarize_article_with_gemini(article, language="ta")
-        except Exception as exc:
-            logger.warning("Tamil Gemini summary fallback for article %s: %s", article.id, exc)
-    return summary
+    was_contaminated = False
+    if summary:
+        clean_ok, clean_reasons = _is_clean_tamil_summary(summary)
+        if clean_ok:
+            return summary
+        was_contaminated = True
+        logger.warning(
+            "Existing Tamil summary for article %s failed validation (%s); regenerating via Gemini.",
+            article.id,
+            "; ".join(clean_reasons[:3]),
+        )
+
+    try:
+        regenerated = summarize_article_with_gemini(article, language="ta")
+        clean_ok, clean_reasons = _is_clean_tamil_summary(regenerated)
+        if clean_ok:
+            return regenerated
+        logger.warning(
+            "Regenerated Tamil summary for article %s failed validation (%s).",
+            article.id,
+            "; ".join(clean_reasons[:3]),
+        )
+        return None
+    except Exception as exc:
+        logger.warning("Tamil Gemini summary failed for article %s: %s", article.id, exc)
+        return None if was_contaminated else summary
 
 
 def _create_single_article_tamil_reel_project(
@@ -873,10 +939,10 @@ def _create_single_article_tamil_reel_project(
 ) -> VideoProject:
     """
     Create ONE individual 1080x1920 (9:16) Tamil VideoProject for a single article.
-    Uses existing Wikimedia-verified photo metadata or text-only graphic mode strictly when approved.
+    Validates every Tamil visual/caption/subtitle/spoken field before persisting any DB rows.
     """
     from apps.ai_agents.services import generate_video_script
-    from apps.videos.urls import _build_deterministic_scenes, _ensure_workspace_default_voices
+    from apps.videos.urls import _build_deterministic_scenes, _build_draft_srt, _ensure_workspace_default_voices
 
     _ensure_workspace_default_voices(workspace)
     voice_cfg = _pick_tamil_voice(workspace)
@@ -891,10 +957,20 @@ def _create_single_article_tamil_reel_project(
 
     _discover_wikimedia_if_needed(workspace, article)
     summary = _ensure_tamil_summary(article)
+    if summary:
+        sum_foreign = detect_foreign_scripts(
+            f"{summary.headline or ''}\n{summary.summary or ''}\n{summary.caption or ''}",
+            expected_lang="ta",
+        )
+        if sum_foreign:
+            raise TamilReelContentError(
+                f"Tamil summary contains unexpected non-Tamil script: {format_foreign_script_error(sum_foreign)}"
+            )
 
     opening_hook = ""
     narration_script = ""
     scene_payloads: list[dict[str, Any]] = []
+    script_err: Exception | None = None
     try:
         script = generate_video_script(workspace, [article], language="ta", target_seconds=35)
         opening_hook = script.opening_hook
@@ -912,6 +988,7 @@ def _create_single_article_tamil_reel_project(
                 }
             )
     except Exception as exc:
+        script_err = exc
         logger.warning("Tamil script generation fallback for article %s: %s", article.id, exc)
         det = _build_deterministic_scenes([article], "ta", 35)
         opening_hook = str(det.get("opening_hook") or "")
@@ -944,37 +1021,63 @@ def _create_single_article_tamil_reel_project(
         design_settings["background_image_url"] = ""
         design_settings["scene_image_overrides"] = {}
 
-    project_title = (summary.headline if summary else article.title)[:200]
-    project = VideoProject.objects.create(
-        workspace=workspace,
-        title=project_title,
-        video_type="single",
-        language="ta",
-        target_duration_seconds=35,
-        aspect_ratio="9:16",
-        fps=30,
-        bitrate="5000k",
-        template_id=template_id,
-        design_settings=design_settings,
-        voice_config=voice_cfg,
-        opening_hook=opening_hook,
+    draft_srt = _build_draft_srt(narration_script, 35.0) if narration_script else ""
+    first_scene_head = str((scene_payloads[0] if scene_payloads else {}).get("headline") or "").strip()
+    if summary and validate_tamil_visual_text(summary.headline or "", field_name="title", min_tamil_chars=2, allow_empty=False)[0]:
+        project_title = str(summary.headline).strip()[:200]
+    elif first_scene_head and validate_tamil_visual_text(first_scene_head, field_name="title", min_tamil_chars=2, allow_empty=False)[0]:
+        project_title = first_scene_head[:200]
+    else:
+        project_title = (opening_hook or (summary.headline if summary else article.title))[:200]
+
+    bundle = validate_tamil_video_bundle(
+        scenes=scene_payloads,
         narration_script=narration_script,
-        status=VideoProject.Status.QUEUED,
+        opening_hook=opening_hook,
+        ticker=str(design_settings.get("ticker_text") or ""),
+        subtitles_srt=draft_srt,
+        title=project_title,
+        require_opening_hook=True,
+        require_narration_script=True,
     )
-    project.source_articles.add(article)
-    for sc in scene_payloads:
-        VideoScene.objects.create(
-            project=project,
-            source_article=article,
-            order_index=sc["order_index"],
-            headline=sc["headline"],
-            on_screen_text=sc["on_screen_text"],
-            narration_text=sc["narration_text"],
-            visual_instruction=sc["visual_instruction"],
-            duration_seconds=sc["duration_seconds"],
-            transition="crossfade",
-            source_credit=sc["source_credit"],
+    if not bundle["is_valid"]:
+        prefix = f"Script fallback validation failed ({script_err}); " if script_err else ""
+        raise TamilReelContentError(
+            prefix + "Tamil Reel pre-save validation failed: " + " ".join(bundle["errors"])[:280]
         )
+
+    with transaction.atomic():
+        project = VideoProject.objects.create(
+            workspace=workspace,
+            title=project_title,
+            video_type="single",
+            language="ta",
+            target_duration_seconds=35,
+            aspect_ratio="9:16",
+            fps=30,
+            bitrate="5000k",
+            template_id=template_id,
+            design_settings=design_settings,
+            voice_config=voice_cfg,
+            opening_hook=opening_hook,
+            narration_script=narration_script,
+            subtitles_srt=draft_srt,
+            status=VideoProject.Status.QUEUED,
+        )
+        project.source_articles.add(article)
+        for sc in scene_payloads:
+            VideoScene.objects.create(
+                project=project,
+                source_article=article,
+                order_index=sc["order_index"],
+                headline=sc["headline"],
+                on_screen_text=sc["on_screen_text"],
+                narration_text=sc["narration_text"],
+                visual_instruction=sc["visual_instruction"],
+                duration_seconds=sc["duration_seconds"],
+                transition="crossfade",
+                source_credit=sc["source_credit"],
+            )
     return project
 
 
@@ -1109,6 +1212,7 @@ def prepare_cycle_content(
     skipped_count = 0
     deferred_count = 0
     updated_slots: list[dict[str, Any]] = []
+    excluded_article_ids: set[Any] = {a.id for a in articles if a}
 
     for idx, slot in enumerate(cycle_slots):
         slot_is_upcoming = target_date > today_ist or slot.scheduled_for >= check_now - timedelta(minutes=15)
@@ -1193,6 +1297,7 @@ def prepare_cycle_content(
             continue
 
         article = articles[idx]
+        excluded_article_ids.add(article.id)
         with transaction.atomic():
             locked_slot = DailyReelSlot.objects.select_for_update().get(id=slot.id)
             if locked_slot.article_id is not None:
@@ -1204,8 +1309,72 @@ def prepare_cycle_content(
                     existing_vp is not None
                     and existing_vp.status not in {VideoProject.Status.CANCELLED, VideoProject.Status.FAILED}
                 )
-                project = existing_vp if reuse_existing_vp else _create_single_article_tamil_reel_project(workspace, article, locked_slot)
-                locked_slot.article = article
+                chosen_article = article
+                project = None
+                last_reel_err = ""
+                if reuse_existing_vp:
+                    from apps.videos.urls import _validate_existing_tamil_project
+
+                    existing_scenes = list(existing_vp.scenes.order_by("order_index"))
+                    if existing_scenes and not _validate_existing_tamil_project(existing_vp, existing_scenes)["is_valid"]:
+                        reuse_existing_vp = False
+                    else:
+                        project = existing_vp
+
+                if project is None:
+                    candidate_queue = [article]
+                    max_replacements = 3 if slot_is_upcoming else 0
+                    for _attempt in range(max_replacements + 1):
+                        if _attempt >= len(candidate_queue):
+                            repl = select_batch_articles(
+                                workspace,
+                                DailyReelSlot.Batch.ROLLING,
+                                limit=1,
+                                slot_date_ist=target_date,
+                                now=check_now,
+                                require_cleared_rights=True,
+                                exclude_article_ids=excluded_article_ids,
+                            )
+                            if not repl:
+                                break
+                            excluded_article_ids.add(repl[0].id)
+                            candidate_queue.append(repl[0])
+                        cand = candidate_queue[_attempt]
+                        try:
+                            with transaction.atomic():
+                                project = _create_single_article_tamil_reel_project(workspace, cand, locked_slot)
+                            chosen_article = cand
+                            break
+                        except TamilReelContentError as exc:
+                            last_reel_err = str(exc)
+                            logger.warning(
+                                "Tamil Reel story %s skipped for slot %s (%s): %s",
+                                cand.id,
+                                locked_slot.slot_time_ist,
+                                cand.publisher_name,
+                                last_reel_err[:200],
+                            )
+                            continue
+
+                if project is None:
+                    locked_slot.status = DailyReelSlot.Status.SKIPPED
+                    locked_slot.skip_or_error_reason = (
+                        f"Tamil validation failed after bounded retries; no clean replacement found: {last_reel_err}"
+                    )[:300]
+                    locked_slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
+                    skipped_count += 1
+                    updated_slots.append(
+                        {
+                            "slot_id": str(locked_slot.id),
+                            "post_type": locked_slot.post_type,
+                            "slot_time_ist": locked_slot.slot_time_ist,
+                            "status": locked_slot.status,
+                            "reason": locked_slot.skip_or_error_reason,
+                        }
+                    )
+                    continue
+
+                locked_slot.article = chosen_article
                 locked_slot.video_project = project
                 locked_slot.status = DailyReelSlot.Status.RENDERING
                 locked_slot.skip_or_error_reason = ""
@@ -1225,7 +1394,7 @@ def prepare_cycle_content(
                         "job_type": AutomationJob.JobType.RENDER_VIDEO,
                         "payload": {
                             "video_project_id": str(project.id),
-                            "article_ids": [str(article.id)],
+                            "article_ids": [str(chosen_article.id)],
                             "template_id": project.template_id,
                             "language": "ta",
                             "voice_id": resolved_voice_id,
@@ -1235,6 +1404,8 @@ def prepare_cycle_content(
                             "slot_date_ist": target_date.isoformat(),
                             "target_publish_date_ist": target_date.isoformat(),
                             "slot_scheduled_for": to_utc_iso(locked_slot.scheduled_for),
+                            "excluded_article_ids": [str(aid) for aid in excluded_article_ids],
+                            "replacement_attempt": 0,
                         },
                         "status": AutomationJob.Status.QUEUED,
                         "priority": 2,
@@ -1251,14 +1422,66 @@ def prepare_cycle_content(
                         "post_type": locked_slot.post_type,
                         "slot_time_ist": locked_slot.slot_time_ist,
                         "status": locked_slot.status,
-                        "article_id": str(article.id),
+                        "article_id": str(chosen_article.id),
                         "video_project_id": str(project.id),
                     }
                 )
             else:
-                _discover_wikimedia_if_needed(workspace, article)
-                _ensure_tamil_summary(article)
-                locked_slot.article = article
+                chosen_img_article = article
+                img_ready = False
+                last_img_err = ""
+                candidate_img_queue = [article]
+                max_img_repl = 3 if slot_is_upcoming else 0
+                for _attempt in range(max_img_repl + 1):
+                    if _attempt >= len(candidate_img_queue):
+                        repl = select_batch_articles(
+                            workspace,
+                            DailyReelSlot.Batch.ROLLING,
+                            limit=1,
+                            slot_date_ist=target_date,
+                            now=check_now,
+                            require_cleared_rights=True,
+                            exclude_article_ids=excluded_article_ids,
+                        )
+                        if not repl:
+                            break
+                        excluded_article_ids.add(repl[0].id)
+                        candidate_img_queue.append(repl[0])
+                    cand_img = candidate_img_queue[_attempt]
+                    _discover_wikimedia_if_needed(workspace, cand_img)
+                    cand_sum = _ensure_tamil_summary(cand_img)
+                    sum_blob = (
+                        f"{cand_sum.headline or ''}\n{cand_sum.summary or ''}\n{cand_sum.caption or ''}"
+                        if cand_sum
+                        else f"{cand_img.title or ''}\n{cand_img.excerpt or ''}"
+                    )
+                    foreign_img = detect_foreign_scripts(sum_blob, expected_lang="ta")
+                    if foreign_img:
+                        last_img_err = format_foreign_script_error(foreign_img)
+                        continue
+                    chosen_img_article = cand_img
+                    img_ready = True
+                    break
+
+                if not img_ready:
+                    locked_slot.status = DailyReelSlot.Status.SKIPPED
+                    locked_slot.skip_or_error_reason = (
+                        f"Tamil image text contains non-Tamil script after bounded retries: {last_img_err}"
+                    )[:300]
+                    locked_slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
+                    skipped_count += 1
+                    updated_slots.append(
+                        {
+                            "slot_id": str(locked_slot.id),
+                            "post_type": locked_slot.post_type,
+                            "slot_time_ist": locked_slot.slot_time_ist,
+                            "status": locked_slot.status,
+                            "reason": locked_slot.skip_or_error_reason,
+                        }
+                    )
+                    continue
+
+                locked_slot.article = chosen_img_article
                 locked_slot.status = DailyReelSlot.Status.RENDERING
                 locked_slot.skip_or_error_reason = ""
                 locked_slot.save(update_fields=["article", "status", "skip_or_error_reason", "updated_at"])
@@ -1269,7 +1492,7 @@ def prepare_cycle_content(
                         "workspace": workspace,
                         "job_type": AutomationJob.JobType.RENDER_IMAGE,
                         "payload": {
-                            "article_ids": [str(article.id)],
+                            "article_ids": [str(chosen_img_article.id)],
                             "limit": 1,
                             "format": "1080x1350",
                             "language": "ta",
@@ -1297,7 +1520,7 @@ def prepare_cycle_content(
                         "post_type": locked_slot.post_type,
                         "slot_time_ist": locked_slot.slot_time_ist,
                         "status": locked_slot.status,
-                        "article_id": str(article.id),
+                        "article_id": str(chosen_img_article.id),
                     }
                 )
 
@@ -1395,6 +1618,7 @@ def prepare_daily_batch_reels(
     prepared_count = 0
     skipped_count = 0
     updated_slots: list[dict[str, Any]] = []
+    batch_excluded_ids: set[Any] = {a.id for a in articles if a}
 
     for idx, slot in enumerate(pending_slots):
         if remaining_video_quota <= 0:
@@ -1413,12 +1637,47 @@ def prepare_daily_batch_reels(
             continue
 
         article = articles[idx]
+        batch_excluded_ids.add(article.id)
         with transaction.atomic():
             locked_slot = DailyReelSlot.objects.select_for_update().get(id=slot.id)
             if locked_slot.article_id is not None:
                 continue
-            project = _create_single_article_tamil_reel_project(workspace, article, locked_slot)
-            locked_slot.article = article
+            slot_is_upcoming = target_date > get_ist_date(check_now) or locked_slot.scheduled_for >= check_now - timedelta(minutes=15)
+            chosen_art = article
+            project = None
+            last_err = ""
+            cands = [article]
+            for _attempt in range((3 if slot_is_upcoming else 0) + 1):
+                if _attempt >= len(cands):
+                    repl = select_batch_articles(
+                        workspace,
+                        target_batch,
+                        limit=1,
+                        slot_date_ist=target_date,
+                        now=check_now,
+                        exclude_article_ids=batch_excluded_ids,
+                    )
+                    if not repl:
+                        break
+                    batch_excluded_ids.add(repl[0].id)
+                    cands.append(repl[0])
+                cand = cands[_attempt]
+                try:
+                    with transaction.atomic():
+                        project = _create_single_article_tamil_reel_project(workspace, cand, locked_slot)
+                    chosen_art = cand
+                    break
+                except TamilReelContentError as exc:
+                    last_err = str(exc)
+                    continue
+            if project is None:
+                locked_slot.status = DailyReelSlot.Status.SKIPPED
+                locked_slot.skip_or_error_reason = f"Tamil Reel validation failed: {last_err}"[:300]
+                locked_slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
+                skipped_count += 1
+                updated_slots.append({"slot_id": str(locked_slot.id), "slot_time_ist": locked_slot.slot_time_ist, "status": locked_slot.status, "reason": locked_slot.skip_or_error_reason})
+                continue
+            locked_slot.article = chosen_art
             locked_slot.video_project = project
             locked_slot.status = DailyReelSlot.Status.RENDERING
             locked_slot.skip_or_error_reason = ""
@@ -1438,7 +1697,7 @@ def prepare_daily_batch_reels(
                     "job_type": AutomationJob.JobType.RENDER_VIDEO,
                     "payload": {
                         "video_project_id": str(project.id),
-                        "article_ids": [str(article.id)],
+                        "article_ids": [str(chosen_art.id)],
                         "template_id": project.template_id,
                         "language": "ta",
                         "voice_id": resolved_voice_id,
@@ -1459,7 +1718,7 @@ def prepare_daily_batch_reels(
                     "slot_id": str(locked_slot.id),
                     "slot_time_ist": locked_slot.slot_time_ist,
                     "status": locked_slot.status,
-                    "article_id": str(article.id),
+                    "article_id": str(chosen_art.id),
                     "video_project_id": str(project.id),
                 }
             )
@@ -1477,6 +1736,155 @@ def prepare_daily_batch_reels(
         "videos_created_today": used_today + prepared_count,
         "slots": updated_slots,
     }
+
+
+def recover_slot_with_alternate_article(
+    slot_id: Any,
+    *,
+    failed_article_ids: list[str] | None = None,
+    reason: str = "",
+    replacement_attempt: int = 0,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """
+    When an unpublished Tamil Reel fails worker-side Tamil validation/regeneration after
+    bounded retries while the slot's preparation window is still open, skip the contaminated
+    story and queue an alternate eligible verified article without disturbing quotas or
+    ever republishing expired/published slots.
+    """
+    check_now = now or timezone.now()
+    if not timezone.is_aware(check_now):
+        check_now = timezone.make_aware(check_now, dt_timezone.utc)
+
+    max_attempts = 2
+    if int(replacement_attempt or 0) >= max_attempts:
+        return {"recovered": False, "window_open": False, "reason": "Bounded article replacement limit reached."}
+
+    excluded_ids: set[Any] = set()
+    for raw_aid in failed_article_ids or []:
+        s_aid = str(raw_aid or "").strip()
+        if s_aid:
+            excluded_ids.add(s_aid)
+
+    with transaction.atomic():
+        slot = DailyReelSlot.objects.select_for_update().select_related("workspace", "video_project").filter(id=slot_id).first()
+        if not slot:
+            return {"recovered": False, "window_open": False, "reason": "Slot not found."}
+        if slot.post_type != ContentDraft.PostType.REEL:
+            return {"recovered": False, "window_open": False, "reason": "Slot is not a REEL slot."}
+        if slot.status in {
+            DailyReelSlot.Status.PUBLISHED,
+            DailyReelSlot.Status.SKIPPED,
+            DailyReelSlot.Status.READY,
+            DailyReelSlot.Status.CONTAINER_READY,
+            DailyReelSlot.Status.PUBLISHING,
+        } or slot.scheduled_post_id is not None:
+            return {"recovered": False, "window_open": False, "reason": f"Slot status '{slot.status}' is locked."}
+
+        today_ist = get_ist_date(check_now)
+        window_open = slot.slot_date_ist > today_ist or slot.scheduled_for >= check_now - timedelta(minutes=15)
+        if not window_open:
+            return {"recovered": False, "window_open": False, "reason": "Slot preparation window has expired."}
+
+        max_videos_daily = max(1, int(getattr(settings, "MAX_VIDEOS_DAILY", 12) or 12))
+        if count_video_projects_today_ist(slot.workspace, now=check_now) >= max_videos_daily:
+            return {"recovered": False, "window_open": True, "reason": "Daily video render quota reached."}
+
+        if slot.article_id:
+            excluded_ids.add(slot.article_id)
+
+        selected_project: VideoProject | None = None
+        selected_article: NewsArticle | None = None
+        last_err = reason
+        for _try in range(3):
+            candidates = select_batch_articles(
+                slot.workspace,
+                slot.batch or DailyReelSlot.Batch.ROLLING,
+                limit=1,
+                slot_date_ist=slot.slot_date_ist,
+                now=check_now,
+                require_cleared_rights=True,
+                exclude_article_ids=excluded_ids,
+            )
+            if not candidates:
+                break
+            cand = candidates[0]
+            excluded_ids.add(cand.id)
+            try:
+                with transaction.atomic():
+                    selected_project = _create_single_article_tamil_reel_project(slot.workspace, cand, slot)
+                selected_article = cand
+                break
+            except TamilReelContentError as exc:
+                last_err = str(exc)
+                continue
+
+        if selected_project is None or selected_article is None:
+            return {
+                "recovered": False,
+                "window_open": True,
+                "reason": last_err or "No eligible alternate article available in preparation window.",
+            }
+
+        prev_job = (
+            AutomationJob.objects.filter(
+                workspace=slot.workspace,
+                job_type=AutomationJob.JobType.RENDER_VIDEO,
+                payload__daily_reel_slot_id=str(slot.id),
+            )
+            .order_by("-created_at")
+            .first()
+        )
+        prev_payload = dict(prev_job.payload or {}) if prev_job else {}
+        dry_run = is_dry_run_enforced(prev_payload.get("dry_run") if isinstance(prev_payload.get("dry_run"), bool) else None)
+        from apps.videos.voice_defaults import resolve_workspace_default_voice_id
+
+        voice_id = (
+            selected_project.voice_config.voice_id
+            if selected_project.voice_config_id and selected_project.voice_config
+            else resolve_workspace_default_voice_id(slot.workspace, "ta")
+        )
+        next_attempt = int(replacement_attempt or 0) + 1
+        slot.article = selected_article
+        slot.video_project = selected_project
+        slot.status = DailyReelSlot.Status.RENDERING
+        slot.skip_or_error_reason = ""
+        slot.save(update_fields=["article", "video_project", "status", "skip_or_error_reason", "updated_at"])
+
+        new_job, _ = AutomationJob.objects.get_or_create(
+            idempotency_key=f"reel_render:{slot.id}:retry:{next_attempt}",
+            defaults={
+                "workspace": slot.workspace,
+                "job_type": AutomationJob.JobType.RENDER_VIDEO,
+                "payload": {
+                    "video_project_id": str(selected_project.id),
+                    "article_ids": [str(selected_article.id)],
+                    "template_id": selected_project.template_id,
+                    "language": "ta",
+                    "voice_id": voice_id,
+                    "dry_run": dry_run,
+                    "schedule": not dry_run,
+                    "daily_reel_slot_id": str(slot.id),
+                    "slot_date_ist": slot.slot_date_ist.isoformat(),
+                    "target_publish_date_ist": slot.slot_date_ist.isoformat(),
+                    "slot_scheduled_for": to_utc_iso(slot.scheduled_for),
+                    "excluded_article_ids": [str(eid) for eid in excluded_ids],
+                    "replacement_attempt": next_attempt,
+                },
+                "status": AutomationJob.Status.QUEUED,
+                "priority": 2,
+                "run_after": check_now,
+            },
+        )
+        return {
+            "recovered": True,
+            "window_open": True,
+            "slot_id": str(slot.id),
+            "article_id": str(selected_article.id),
+            "video_project_id": str(selected_project.id),
+            "job_id": str(new_job.id),
+            "replacement_attempt": next_attempt,
+        }
 
 
 def evaluate_slot_auto_approval(

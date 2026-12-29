@@ -231,9 +231,13 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 out_png = work_dir / f"carousel_slide_{idx:02d}.png"
                 slide_headline = art.get("headline") or art.get("title") or "Verified News Update"
                 slide_summary = art.get("summary") or art.get("excerpt") or ""
+                slide_caption = art.get("caption") or ""
                 slide_lang = (art.get("language") or language).lower()
                 if slide_lang == "ta":
-                    foreign_hits = detect_foreign_scripts(f"{slide_headline}\n{slide_summary}", expected_lang="ta")
+                    foreign_hits = detect_foreign_scripts(
+                        f"{slide_headline}\n{slide_summary}\n{slide_caption}",
+                        expected_lang="ta",
+                    )
                     if foreign_hits:
                         raise ImageWorkerError(
                             f"Tamil carousel slide {idx} text validation failed: {format_foreign_script_error(foreign_hits)}"
@@ -334,9 +338,13 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 out_png = work_dir / f"news_card_{idx:02d}.png"
                 headline = art.get("headline") or art.get("title") or "Verified News Update"
                 summary = art.get("summary") or art.get("excerpt") or ""
+                art_caption = art.get("caption") or ""
                 art_lang = ("ta" if is_rolling_24_7 else (art.get("language") or language)).lower()
                 if art_lang == "ta":
-                    foreign_hits = detect_foreign_scripts(f"{headline}\n{summary}", expected_lang="ta")
+                    foreign_hits = detect_foreign_scripts(
+                        f"{headline}\n{summary}\n{art_caption}",
+                        expected_lang="ta",
+                    )
                     if foreign_hits:
                         raise ImageWorkerError(
                             f"Tamil image text validation failed: {format_foreign_script_error(foreign_hits)}"
@@ -397,6 +405,12 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                     },
                 )
                 caption, tags = _build_caption(art, brand_name, default_hashtags)
+                if art_lang == "ta":
+                    cap_foreign = detect_foreign_scripts(caption, expected_lang="ta")
+                    if cap_foreign:
+                        raise ImageWorkerError(
+                            f"Tamil image caption validation failed: {format_foreign_script_error(cap_foreign)}"
+                        )
                 draft_payload: dict[str, Any] = {
                     "title": headline[:190],
                     "post_type": "image",

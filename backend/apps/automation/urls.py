@@ -3,7 +3,7 @@ import hmac
 import uuid
 from datetime import timedelta
 from django.conf import settings
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.urls import include, path
 from django.utils import timezone
@@ -50,7 +50,13 @@ from apps.videos.broadcast_templates import (
     pick_default_template_id,
     sanitize_design_settings,
 )
-from apps.videos.models import VideoProject, VoiceConfiguration
+from apps.videos.models import VideoProject, VideoScene, VoiceConfiguration
+from apps.videos.tamil_narration import (
+    detect_foreign_scripts,
+    format_foreign_script_error,
+    validate_tamil_video_bundle,
+)
+from apps.videos.urls import _project_is_published
 from apps.workspaces.models import BrandKit, Workspace
 from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, WorkspaceScopedQuerySetMixin
 from .models import AutomationExecution, AutomationJob, AutomationWorkflow
@@ -582,6 +588,8 @@ class WorkerJobContextView(APIView):
                 "text_only_approved": text_only_approved,
                 "opening_hook": vp.opening_hook,
                 "narration_script": vp.narration_script,
+                "subtitles_srt": vp.subtitles_srt,
+                "is_published": _project_is_published(vp),
                 "target_duration_seconds": vp.target_duration_seconds,
                 "aspect_ratio": vp.aspect_ratio,
                 "fps": vp.fps,
@@ -996,6 +1004,90 @@ class WorkerCreateDraftView(APIView):
             or (valid_slot.post_type if valid_slot else ContentDraft.PostType.IMAGE)
         ).strip().lower()
         incoming_language = str(request.data.get("language") or default_draft_lang).strip().lower()[:8] or default_draft_lang
+
+        if incoming_language == "ta":
+            incoming_title = str(request.data.get("title") or "")
+            incoming_caption = str(request.data.get("caption") or "")
+            incoming_srt = str(request.data.get("subtitles_srt") or "")
+            title_foreign = detect_foreign_scripts(incoming_title, expected_lang="ta")
+            if title_foreign:
+                return Response(
+                    {"detail": f"Tamil draft title failed script validation: {format_foreign_script_error(title_foreign)}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if incoming_post_type == ContentDraft.PostType.REEL:
+                draft_bundle = validate_tamil_video_bundle(
+                    subtitles_srt=incoming_srt,
+                    caption=incoming_caption,
+                    require_narration_script=False,
+                )
+                if not draft_bundle["is_valid"]:
+                    return Response(
+                        {
+                            "detail": "Tamil Reel draft validation failed: " + " ".join(draft_bundle["errors"])[:280],
+                            "field_errors": draft_bundle["field_errors"],
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+            else:
+                cap_foreign = detect_foreign_scripts(incoming_caption, expected_lang="ta")
+                if cap_foreign:
+                    return Response(
+                        {"detail": f"Tamil draft caption failed script validation: {format_foreign_script_error(cap_foreign)}"},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+        repaired_content = request.data.get("repaired_content")
+        if (
+            isinstance(repaired_content, dict)
+            and vp_for_links is not None
+            and incoming_language == "ta"
+            and not _project_is_published(vp_for_links)
+        ):
+            rep_scenes = repaired_content.get("scenes") if isinstance(repaired_content.get("scenes"), list) else []
+            rep_bundle = validate_tamil_video_bundle(
+                scenes=rep_scenes,
+                narration_script=str(repaired_content.get("narration_script") or ""),
+                opening_hook=str(repaired_content.get("opening_hook") or ""),
+                ticker=str(repaired_content.get("ticker") or ""),
+                subtitles_srt=str(request.data.get("subtitles_srt") or ""),
+                require_narration_script=bool(repaired_content.get("narration_script")),
+            )
+            if not rep_bundle["is_valid"]:
+                return Response(
+                    {
+                        "detail": "Repaired Tamil scene content failed validation: " + " ".join(rep_bundle["errors"])[:280],
+                        "field_errors": rep_bundle["field_errors"],
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            with transaction.atomic():
+                art_lookup = {str(a.id): a for a in articles}
+                vp_for_links.scenes.all().delete()
+                for s_idx, rs in enumerate(rep_scenes, start=1):
+                    src_aid = str(rs.get("source_article_id") or "").strip()
+                    matched_art = art_lookup.get(src_aid) or (articles[0] if articles else None)
+                    VideoScene.objects.create(
+                        project=vp_for_links,
+                        source_article=matched_art,
+                        order_index=int(rs.get("order_index") or s_idx),
+                        headline=str(rs.get("headline") or "")[:200],
+                        on_screen_text=str(rs.get("on_screen_text") or ""),
+                        narration_text=str(rs.get("narration_text") or ""),
+                        visual_instruction=str(rs.get("visual_instruction") or "")[:255],
+                        duration_seconds=float(rs.get("duration_seconds") or 6.0),
+                        source_credit=str(rs.get("source_credit") or "")[:180],
+                    )
+                vp_updates: dict = {}
+                if repaired_content.get("narration_script"):
+                    vp_updates["narration_script"] = str(repaired_content["narration_script"])
+                if repaired_content.get("opening_hook"):
+                    vp_updates["opening_hook"] = str(repaired_content["opening_hook"])[:240]
+                if repaired_content.get("title"):
+                    vp_updates["title"] = str(repaired_content["title"])[:200]
+                if vp_updates:
+                    VideoProject.objects.filter(id=vp_for_links.id, workspace=ws).update(**vp_updates)
+                    vp_for_links.refresh_from_db()
 
         rolling_validation_blocked = False
         if rolling_mode and want_schedule and not auto_publish_blocked_reason:
@@ -1553,15 +1645,45 @@ class WorkerCompleteJobView(APIView):
                 and job.status == AutomationJob.Status.FAILED
                 and job.job_type in {AutomationJob.JobType.RENDER_VIDEO, AutomationJob.JobType.RENDER_IMAGE}
             ):
-                DailyReelSlot.objects.filter(
-                    id=slot_uuid,
-                    workspace_id=job.workspace_id,
-                ).exclude(
-                    status__in=[DailyReelSlot.Status.PUBLISHED, DailyReelSlot.Status.SKIPPED]
-                ).update(
-                    status=DailyReelSlot.Status.FAILED,
-                    skip_or_error_reason=job.last_error[:500],
-                )
+                recovered = False
+                if (
+                    job.job_type == AutomationJob.JobType.RENDER_VIDEO
+                    and (
+                        result_dict.get("error_class") == "tamil_validation_failed"
+                        or "TAMIL_" in job.last_error
+                    )
+                ):
+                    from apps.publishing.daily_reels import recover_slot_with_alternate_article
+
+                    payload_dict = job.payload or {}
+                    failed_aids = list(result_dict.get("failed_article_ids") or [])
+                    if not failed_aids:
+                        failed_aids = list(payload_dict.get("article_ids") or [])
+                    for eid in payload_dict.get("excluded_article_ids") or []:
+                        if eid and eid not in failed_aids:
+                            failed_aids.append(eid)
+                    recovery = recover_slot_with_alternate_article(
+                        slot_uuid,
+                        failed_article_ids=failed_aids,
+                        reason=job.last_error,
+                        replacement_attempt=int(payload_dict.get("replacement_attempt") or 0),
+                    )
+                    recovered = bool(recovery.get("recovered"))
+                    if recovered and isinstance(job.result, dict):
+                        job.result = {**job.result, "slot_recovery": recovery}
+                        if "result" not in update_fields:
+                            update_fields.append("result")
+
+                if not recovered:
+                    DailyReelSlot.objects.filter(
+                        id=slot_uuid,
+                        workspace_id=job.workspace_id,
+                    ).exclude(
+                        status__in=[DailyReelSlot.Status.PUBLISHED, DailyReelSlot.Status.SKIPPED]
+                    ).update(
+                        status=DailyReelSlot.Status.FAILED,
+                        skip_or_error_reason=job.last_error[:500],
+                    )
         if succeeded:
             job.save(update_fields=["status", "result", "last_error", "updated_at"])
         else:

@@ -1163,7 +1163,7 @@ def render_scene_overlay_layer(
         )
         ticker_summary = _truncate_to_width(
             draw,
-            (headline or brand_name).strip(),
+            str(design.get("ticker_text") or headline or brand_name).strip(),
             language,
             21,
             False,

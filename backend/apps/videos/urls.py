@@ -2,6 +2,8 @@ import uuid
 from pathlib import Path
 import cloudinary.uploader
 from django.conf import settings
+from django.db import transaction
+from django.db.models import Q
 from django.urls import include, path
 from django.utils import timezone
 from rest_framework import permissions, serializers, status, viewsets
@@ -37,6 +39,84 @@ from .broadcast_templates import (
     sanitize_design_settings,
 )
 from .models import VideoProject, VideoScene, VoiceConfiguration
+from .tamil_narration import (
+    detect_foreign_scripts,
+    format_foreign_script_error,
+    localize_tamil_category,
+    normalize_tamil_narration,
+    validate_tamil_video_bundle,
+    validate_tamil_visual_text,
+)
+
+
+class TamilReelValidationError(ValueError):
+    """Raised when Tamil Reel visual, subtitle, or audio fields fail strict script validation."""
+
+
+def _project_is_published(project: VideoProject) -> bool:
+    from apps.publishing.models import ContentDraft, DailyReelSlot, PublishedPost
+
+    if DailyReelSlot.objects.filter(
+        video_project=project,
+        status=DailyReelSlot.Status.PUBLISHED,
+    ).exists():
+        return True
+    if DailyReelSlot.objects.filter(
+        video_project=project,
+        scheduled_post__published_post__isnull=False,
+    ).exists():
+        return True
+    if project.output_media_id:
+        if ContentDraft.objects.filter(
+            workspace=project.workspace,
+            media_assets__id=project.output_media_id,
+            status=ContentDraft.Status.PUBLISHED,
+        ).exists():
+            return True
+        if PublishedPost.objects.filter(
+            workspace=project.workspace,
+            draft__media_assets__id=project.output_media_id,
+        ).exists():
+            return True
+    return False
+
+
+def _validate_existing_tamil_project(
+    project: VideoProject,
+    scenes: list[VideoScene],
+    *,
+    require_narration_script: bool = False,
+) -> dict:
+    proj_ds = project.design_settings if isinstance(project.design_settings, dict) else {}
+    scene_dicts = [
+        {
+            "headline": s.headline or "",
+            "on_screen_text": s.on_screen_text or "",
+            "narration_text": s.narration_text or "",
+            "source_credit": s.source_credit or "",
+        }
+        for s in scenes
+    ]
+    bundle = validate_tamil_video_bundle(
+        scenes=scene_dicts,
+        narration_script=project.narration_script or "",
+        opening_hook=project.opening_hook or "",
+        ticker=str(proj_ds.get("ticker_text") or ""),
+        subtitles_srt=project.subtitles_srt or "",
+        require_opening_hook=False,
+        require_narration_script=require_narration_script,
+    )
+    title_foreign = detect_foreign_scripts(project.title or "", expected_lang="ta")
+    if title_foreign:
+        msg = f"title: {format_foreign_script_error(title_foreign)}"
+        bundle["field_errors"].setdefault("title", []).append(msg)
+        if msg not in bundle["errors"]:
+            bundle["errors"].append(msg)
+        for h in title_foreign:
+            if h not in bundle["foreign_script_hits"]:
+                bundle["foreign_script_hits"].append(h)
+        bundle["is_valid"] = False
+    return bundle
 
 ALLOWED_VIDEO_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 ALLOWED_VIDEO_IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp"}
@@ -261,10 +341,25 @@ def _build_deterministic_scenes(articles: list[NewsArticle], language: str, targ
         if len(articles) == 1:
             # Split single article into crisp 3-scene vertical Reel: Headline -> Summary/Facts -> Attribution
             hook_narr = f"{headline}."
+            if lang == "ta":
+                cat_label = localize_tamil_category(art.category)
+                credit_ta = normalize_tamil_narration(credit)
+                credit_ok, _, _ = validate_tamil_visual_text(
+                    credit_ta, field_name="source_credit", min_tamil_chars=1, allow_empty=False
+                )
+                hook_on_screen = f"{labels['hook']} · {cat_label}"
+                closing_headline = f"{labels['closing']} {credit_ta}" if credit_ok else labels["closing"]
+                closing_on_screen = f"{cat_label} · {credit_ta}" if credit_ok else f"{cat_label} · {labels['closing']}"
+                closing_credit_spoken = credit_ta if credit_ok else ""
+            else:
+                hook_on_screen = f"{labels['hook']} · {art.category.replace('_', ' ').title()}"
+                closing_headline = f"{labels['closing']} {credit}"
+                closing_on_screen = f"{art.category.replace('_', ' ').title()} · {credit}"
+                closing_credit_spoken = credit
             scenes.append({
                 "source_article_id": str(art.id),
                 "headline": headline,
-                "on_screen_text": f"{labels['hook']} · {art.category.replace('_', ' ').title()}",
+                "on_screen_text": hook_on_screen,
                 "narration_text": hook_narr,
                 "visual_instruction": "Vertical headline plate with category accent and subtle slow zoom",
                 "duration_seconds": max(4.0, round(target_seconds * 0.28, 1)),
@@ -288,14 +383,15 @@ def _build_deterministic_scenes(articles: list[NewsArticle], language: str, targ
             })
             narration_parts.append(detail_text)
 
+            closing_base = f"{labels['closing']} {closing_credit_spoken}".strip() if closing_credit_spoken else labels["closing"]
             closing_narr = (
-                f"{labels['closing']} {credit}."
+                f"{closing_base}."
                 + (f" {key_facts[0]}" if key_facts and len(key_facts) > 2 else "")
             ).strip()
             scenes.append({
                 "source_article_id": str(art.id),
-                "headline": f"{labels['closing']} {credit}",
-                "on_screen_text": f"{art.category.replace('_', ' ').title()} · {credit}",
+                "headline": closing_headline,
+                "on_screen_text": closing_on_screen,
                 "narration_text": closing_narr,
                 "visual_instruction": "Branded attribution closing card with source credit",
                 "duration_seconds": max(4.0, round(target_seconds * 0.24, 1)),
@@ -558,6 +654,20 @@ class VideoSceneViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         src_art = serializer.validated_data.get("source_article")
         if src_art and src_art.workspace_id != project.workspace_id:
             raise serializers.ValidationError({"source_article": "Selected article does not belong to this workspace."})
+        if str(project.language or "").strip().lower() == "ta":
+            bundle = validate_tamil_video_bundle(
+                scenes=[
+                    {
+                        "headline": serializer.validated_data.get("headline", ""),
+                        "on_screen_text": serializer.validated_data.get("on_screen_text", ""),
+                        "narration_text": serializer.validated_data.get("narration_text", ""),
+                        "source_credit": serializer.validated_data.get("source_credit", ""),
+                    }
+                ],
+                require_narration_script=False,
+            )
+            if not bundle["is_valid"]:
+                raise serializers.ValidationError(bundle["field_errors"] or {"detail": bundle["errors"]})
         serializer.save()
 
     def perform_update(self, serializer):
@@ -565,6 +675,22 @@ class VideoSceneViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         src_art = serializer.validated_data.get("source_article")
         if src_art and src_art.workspace_id != project.workspace_id:
             raise serializers.ValidationError({"source_article": "Selected article does not belong to this workspace."})
+        if str(project.language or "").strip().lower() == "ta":
+            inst = serializer.instance
+            vd = serializer.validated_data
+            bundle = validate_tamil_video_bundle(
+                scenes=[
+                    {
+                        "headline": vd.get("headline", inst.headline),
+                        "on_screen_text": vd.get("on_screen_text", inst.on_screen_text),
+                        "narration_text": vd.get("narration_text", inst.narration_text),
+                        "source_credit": vd.get("source_credit", inst.source_credit),
+                    }
+                ],
+                require_narration_script=False,
+            )
+            if not bundle["is_valid"]:
+                raise serializers.ValidationError(bundle["field_errors"] or {"detail": bundle["errors"]})
         serializer.save()
 
 
@@ -607,6 +733,7 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
             raise serializers.ValidationError({"voice_config": "Selected voice does not belong to this workspace."})
         # Merge incoming design_settings cleanly with existing saved overrides
         save_kwargs = {"workspace": serializer.instance.workspace}
+        merged_ds = dict(serializer.instance.design_settings or {})
         if "design_settings" in serializer.validated_data:
             existing_ds = dict(serializer.instance.design_settings or {})
             prev_text_only = bool(existing_ds.get("text_only_approved", False))
@@ -630,6 +757,28 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
                 if serializer.instance.output_media_id:
                     record_invalidated_media_asset(merged, serializer.instance.output_media_id)
             save_kwargs["design_settings"] = merged
+            merged_ds = merged
+
+        vd = serializer.validated_data
+        effective_lang = str(vd.get("language") or serializer.instance.language or "en").strip().lower()
+        if effective_lang == "ta":
+            inst = serializer.instance
+            bundle = validate_tamil_video_bundle(
+                narration_script=vd.get("narration_script", inst.narration_script or ""),
+                opening_hook=vd.get("opening_hook", inst.opening_hook or ""),
+                ticker=str(merged_ds.get("ticker_text") or ""),
+                subtitles_srt=vd.get("subtitles_srt", inst.subtitles_srt or ""),
+                require_narration_script=False,
+            )
+            title_val = vd.get("title", inst.title or "")
+            title_foreign = detect_foreign_scripts(title_val, expected_lang="ta")
+            if title_foreign:
+                bundle["field_errors"].setdefault("title", []).append(
+                    f"title: {format_foreign_script_error(title_foreign)}"
+                )
+                bundle["is_valid"] = False
+            if not bundle["is_valid"]:
+                raise serializers.ValidationError(bundle["field_errors"] or {"detail": bundle["errors"]})
         serializer.save(**save_kwargs)
 
     def _enqueue_render(
@@ -662,6 +811,108 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
             safety_error = _validate_articles_for_reel(linked_articles)
             if safety_error:
                 return Response({"detail": safety_error}, status=status.HTTP_409_CONFLICT)
+
+        if str(project.language or "").strip().lower() == "ta":
+            validation = _validate_existing_tamil_project(
+                project, scenes, require_narration_script=False
+            )
+            if not validation["is_valid"]:
+                if _project_is_published(project):
+                    return Response(
+                        {
+                            "detail": (
+                                "Published Tamil Reel cannot be automatically regenerated; "
+                                "create a new draft instead."
+                            ),
+                            "field_errors": validation["field_errors"],
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                if not linked_articles or not getattr(settings, "GEMINI_API_KEY", "").strip():
+                    return Response(
+                        {
+                            "detail": (
+                                "Tamil Reel validation failed before rendering: "
+                                + " ".join(validation["errors"])[:300]
+                            ),
+                            "field_errors": validation["field_errors"],
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                try:
+                    regen = generate_video_script(
+                        project.workspace,
+                        linked_articles,
+                        language="ta",
+                        target_seconds=project.target_duration_seconds,
+                    )
+                    article_by_id = {str(a.id): a for a in linked_articles}
+                    regen_scenes = []
+                    for s_idx, s in enumerate(regen.scenes):
+                        matched_art = article_by_id.get(str(getattr(s, "article_id", "") or "").strip())
+                        if matched_art is None:
+                            matched_art = linked_articles[0] if len(linked_articles) == 1 else (
+                                linked_articles[s_idx] if s_idx < len(linked_articles) else None
+                            )
+                        regen_scenes.append({
+                            "source_article": matched_art,
+                            "headline": str(s.headline or "")[:200],
+                            "on_screen_text": str(s.on_screen_text or ""),
+                            "narration_text": str(s.narration_text or ""),
+                            "visual_instruction": str(s.visual_instruction or "")[:255],
+                            "duration_seconds": float(s.duration_seconds or 5.0),
+                            "source_credit": str(
+                                s.source_credit
+                                or (matched_art.publisher_name if matched_art else linked_articles[0].publisher_name)
+                            )[:180],
+                        })
+                    regen_srt = _build_draft_srt(regen.narration_script, float(project.target_duration_seconds or 30))
+                    regen_bundle = validate_tamil_video_bundle(
+                        scenes=regen_scenes,
+                        narration_script=regen.narration_script,
+                        opening_hook=regen.opening_hook,
+                        ticker="",
+                        subtitles_srt=regen_srt,
+                        require_opening_hook=True,
+                        require_narration_script=True,
+                    )
+                    if not regen_bundle["is_valid"]:
+                        raise TamilReelValidationError(" ".join(regen_bundle["errors"]))
+                    with transaction.atomic():
+                        project.scenes.all().delete()
+                        new_scene_objs: list[VideoScene] = []
+                        for idx, rs in enumerate(regen_scenes, start=1):
+                            new_scene_objs.append(
+                                VideoScene.objects.create(
+                                    project=project,
+                                    source_article=rs["source_article"],
+                                    order_index=idx,
+                                    headline=rs["headline"],
+                                    on_screen_text=rs["on_screen_text"],
+                                    narration_text=rs["narration_text"],
+                                    visual_instruction=rs["visual_instruction"],
+                                    duration_seconds=rs["duration_seconds"],
+                                    source_credit=rs["source_credit"],
+                                )
+                            )
+                        project.opening_hook = regen.opening_hook
+                        project.narration_script = regen.narration_script
+                        project.subtitles_srt = regen_srt
+                        if detect_foreign_scripts(project.title or "", expected_lang="ta"):
+                            project.title = (regen_scenes[0]["headline"] or regen.opening_hook)[:200]
+                        project.save(update_fields=["title", "opening_hook", "narration_script", "subtitles_srt", "updated_at"])
+                        scenes = new_scene_objs
+                except Exception as exc:
+                    return Response(
+                        {
+                            "detail": (
+                                "Tamil Reel validation failed and bounded Gemini regeneration could not repair all scenes: "
+                                + str(exc)[:260]
+                            ),
+                            "field_errors": validation["field_errors"],
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
 
         existing = _find_active_render_job(project)
         if existing:
@@ -916,39 +1167,74 @@ class VideoProjectViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
             design_settings["text_only_approved"] = True
 
         draft_srt = _build_draft_srt(narration_script, float(target_seconds))
-        project = VideoProject.objects.create(
-            workspace=workspace,
-            title=title,
-            video_type=video_type,
-            language=language,
-            target_duration_seconds=target_seconds,
-            aspect_ratio="9:16",
-            fps=30,
-            template_id=template_id,
-            design_settings=design_settings,
-            voice_config=voice_config,
-            opening_hook=opening_hook,
-            narration_script=narration_script,
-            subtitles_srt=draft_srt,
-            status=VideoProject.Status.QUEUED,
-            progress_percent=0,
-        )
-        project.source_articles.set(articles)
-        for idx, s in enumerate(scenes_payload, start=1):
-            scene_art = article_by_id.get(str(s.get("source_article_id") or "").strip())
-            if scene_art is None and len(articles) == 1:
-                scene_art = articles[0]
-            VideoScene.objects.create(
-                project=project,
-                source_article=scene_art,
-                order_index=idx,
-                headline=str(s.get("headline") or (scene_art.title if scene_art else articles[0].title))[:200],
-                on_screen_text=str(s.get("on_screen_text") or ""),
-                narration_text=str(s.get("narration_text") or ""),
-                visual_instruction=str(s.get("visual_instruction") or "")[:255],
-                duration_seconds=float(s.get("duration_seconds") or 5.0),
-                source_credit=str(s.get("source_credit") or (scene_art.publisher_name if scene_art else articles[0].publisher_name))[:180],
+        if language == "ta":
+            gen_bundle = validate_tamil_video_bundle(
+                scenes=scenes_payload,
+                narration_script=narration_script,
+                opening_hook=opening_hook,
+                ticker=str(design_settings.get("ticker_text") or ""),
+                subtitles_srt=draft_srt,
+                require_opening_hook=True,
+                require_narration_script=True,
             )
+            if not gen_bundle["is_valid"]:
+                return Response(
+                    {
+                        "detail": (
+                            "Tamil translation validation failed before saving scenes: "
+                            + " ".join(gen_bundle["errors"])[:260]
+                        ),
+                        "field_errors": gen_bundle["field_errors"],
+                    },
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+            explicit_req_title = str(request.data.get("title") or "").strip()
+            if not explicit_req_title:
+                first_ta_headline = str((scenes_payload[0] if scenes_payload else {}).get("headline") or opening_hook).strip()
+                if not validate_tamil_visual_text(title, field_name="title", min_tamil_chars=2, allow_empty=False)[0] and first_ta_headline:
+                    title = first_ta_headline[:200]
+            else:
+                title_foreign = detect_foreign_scripts(explicit_req_title, expected_lang="ta")
+                if title_foreign:
+                    return Response(
+                        {"detail": f"title: {format_foreign_script_error(title_foreign)}"},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+        with transaction.atomic():
+            project = VideoProject.objects.create(
+                workspace=workspace,
+                title=title,
+                video_type=video_type,
+                language=language,
+                target_duration_seconds=target_seconds,
+                aspect_ratio="9:16",
+                fps=30,
+                template_id=template_id,
+                design_settings=design_settings,
+                voice_config=voice_config,
+                opening_hook=opening_hook,
+                narration_script=narration_script,
+                subtitles_srt=draft_srt,
+                status=VideoProject.Status.QUEUED,
+                progress_percent=0,
+            )
+            project.source_articles.set(articles)
+            for idx, s in enumerate(scenes_payload, start=1):
+                scene_art = article_by_id.get(str(s.get("source_article_id") or "").strip())
+                if scene_art is None and len(articles) == 1:
+                    scene_art = articles[0]
+                VideoScene.objects.create(
+                    project=project,
+                    source_article=scene_art,
+                    order_index=idx,
+                    headline=str(s.get("headline") or (scene_art.title if scene_art else articles[0].title))[:200],
+                    on_screen_text=str(s.get("on_screen_text") or ""),
+                    narration_text=str(s.get("narration_text") or ""),
+                    visual_instruction=str(s.get("visual_instruction") or "")[:255],
+                    duration_seconds=float(s.get("duration_seconds") or 5.0),
+                    source_credit=str(s.get("source_credit") or (scene_art.publisher_name if scene_art else articles[0].publisher_name))[:180],
+                )
 
         data = VideoProjectSerializer(project).data
         data["script_source"] = script_source
