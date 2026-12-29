@@ -160,6 +160,7 @@ def _make_authorized_photo_article(
         image_license_type="cc_by",
         image_license_url="https://creativecommons.org/licenses/by/4.0/",
         image_source_page_url="https://commons.wikimedia.org/wiki/File:Example.jpg",
+        image_permission_evidence="https://commons.wikimedia.org/wiki/File:Example.jpg",
         image_rights_status=NewsArticle.ImageRightsStatus.APPROVED,
         image_rights_approved_by=owner,
         image_rights_approved_at=when_utc,
@@ -620,6 +621,7 @@ def test_worker_create_draft_passes_blocked_reason_to_slot_instead_of_marking_re
         idempotency_key=f"reel_render:{reel_slot.id}",
         payload={"video_project_id": str(vp.id), "daily_reel_slot_id": str(reel_slot.id)},
         status=AutomationJob.Status.LEASED,
+        run_after=_ist(2026, 12, 29, 18, 0),
     )
 
     api = APIClient()
