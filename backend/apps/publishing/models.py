@@ -181,9 +181,18 @@ class DailyReelSlot(UUIDTimeStampedModel):
         db_table = "np_daily_reel_slots"
         ordering = ["slot_date_ist", "slot_index"]
         indexes = [
-            models.Index(fields=["workspace", "slot_date_ist", "status"]),
-            models.Index(fields=["status", "scheduled_for"]),
-            models.Index(fields=["workspace", "slot_date_ist", "cycle_index"]),
+            models.Index(
+                fields=["workspace", "slot_date_ist", "status"],
+                name="np_daily_re_workspa_f2a8c3_idx",
+            ),
+            models.Index(
+                fields=["status", "scheduled_for"],
+                name="np_daily_re_status_4d9e1b_idx",
+            ),
+            models.Index(
+                fields=["workspace", "slot_date_ist", "cycle_index"],
+                name="np_daily_re_workspa_cycle_idx",
+            ),
         ]
         constraints = [
             models.UniqueConstraint(

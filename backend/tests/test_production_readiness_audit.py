@@ -5,7 +5,7 @@ Regression tests for production-readiness audit fixes:
   3. DailyReelDashboard classifies healthy sources cleanly and returns real DB-backed instagram_health.
   4. Image slot preparation validates clean Tamil summaries and swaps to a bounded clean replacement article.
   5. Image worker rejects Tamil cards containing untranslated English text and only sets is_ai_generated=True for AI illustrations.
-  6. Analytics and Instagram APIs reject malformed X-Workspace-Id UUIDs with HTTP 400 and block viewer OAuth mutations.
+  6. Analytics and Instagram APIs reject malformed X-Workspace-Id UUIDs with HTTP 403 (tenant isolation) and missing workspace IDs with HTTP 400, and block viewer OAuth mutations.
 """
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ from apps.ai_agents.services import _call_gemini_json, collect_news_for_source
 from apps.instagram.models import InstagramAccount
 from apps.news.models import NewsArticle, NewsSummary
 from apps.publishing.daily_reels import (
+    ensure_daily_reel_slots,
     get_daily_reel_dashboard,
     get_ist_date,
     prepare_cycle_content,
@@ -152,6 +153,7 @@ def test_dashboard_treats_legacy_cap_note_as_healthy_and_exposes_instagram_healt
 
 
 @pytest.mark.django_db
+@override_settings(GEMINI_API_KEY="", MAX_VIDEOS_DAILY=12, MAX_IMAGES_DAILY=24, DRY_RUN=True)
 def test_prepare_cycle_content_skips_non_tamil_image_article_and_uses_clean_replacement():
     _, ws, _ = _make_workspace("img-repl@ismanews.test")
     prep_now = datetime(2026, 12, 28, 3, 55, tzinfo=dt_timezone.utc)  # 09:25 IST -> cycle 6 (10:00 IST)
@@ -211,24 +213,30 @@ def test_prepare_cycle_content_skips_non_tamil_image_article_and_uses_clean_repl
         caption="தமிழ்நாட்டில் புதிய தொழில்நுட்ப பூங்கா திறப்பு.",
     )
 
-    slot = DailyReelSlot.objects.create(
-        workspace=ws,
-        slot_date_ist=slot_date,
-        batch=DailyReelSlot.Batch.ROLLING,
-        post_type=ContentDraft.PostType.IMAGE,
-        cycle_index=6,
-        slot_index=16,
-        slot_time_ist="10:05",
-        scheduled_for=datetime(2026, 12, 28, 4, 35, tzinfo=dt_timezone.utc),
-        idempotency_key=f"img-slot:{ws.id}:6",
-        status=DailyReelSlot.Status.PENDING,
-    )
+    cycle_slots = [
+        s
+        for s in ensure_daily_reel_slots(ws, slot_date_ist=slot_date, now=prep_now)
+        if s.cycle_index == 6
+    ]
+    # Isolate the 10:05 image slot so the cycle's Reel / second Image slots do not consume good_art.
+    img_slots = [s for s in cycle_slots if s.post_type == ContentDraft.PostType.IMAGE]
+    slot = next(s for s in img_slots if s.slot_time_ist == "10:05")
+    other_ids = [s.id for s in cycle_slots if s.id != slot.id]
+    DailyReelSlot.objects.filter(id__in=other_ids).update(status=DailyReelSlot.Status.SKIPPED)
 
-    with patch("apps.ai_agents.services.summarize_article_with_gemini", return_value=None):
+    with (
+        patch("apps.publishing.daily_reels._discover_wikimedia_if_needed"),
+        patch("apps.ai_agents.services.summarize_article_with_gemini", return_value=None),
+        patch(
+            "apps.ai_agents.services.generate_video_script",
+            side_effect=AssertionError("Reel script generation must not run for image-only slot test"),
+        ),
+    ):
         res = prepare_cycle_content(ws, cycle_index=6, slot_date_ist=slot_date, now=prep_now)
 
     slot.refresh_from_db()
     assert res["images_prepared"] == 1, res
+    assert res["reels_prepared"] == 0, res
     assert slot.article_id == good_art.id
 
 
@@ -259,16 +267,29 @@ def test_image_worker_blocks_english_tamil_card_and_marks_text_only_non_ai(tmp_p
         ],
     }
     job = {"id": "job-ta-eng", "job_type": "render_image", "payload": {"language": "ta", "dry_run": True}}
-    with patch.dict(
-        "os.environ",
-        {
-            "CLOUDINARY_CLOUD_NAME": "demo",
-            "CLOUDINARY_API_KEY": "key",
-            "CLOUDINARY_API_SECRET": "secret",
-        },
+    def _fake_render_eng(out_png: Path, **_kwargs):
+        out_png.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    with (
+        patch.dict(
+            "os.environ",
+            {
+                "CLOUDINARY_CLOUD_NAME": "demo",
+                "CLOUDINARY_API_KEY": "key",
+                "CLOUDINARY_API_SECRET": "secret",
+            },
+        ),
+        patch("workers.image_worker.render_temp_workspace", return_value=tmp_path),
+        patch("workers.image_worker.render_news_graphic", side_effect=_fake_render_eng),
+        patch(
+            "workers.image_worker._upload_image_to_cloudinary",
+            return_value={"secure_url": "https://res.cloudinary.com/demo/image/upload/v1/blocked.png", "public_id": "blocked"},
+        ) as mock_blocked_upload,
+        patch("workers.image_worker._verify_public_url", return_value=None),
     ):
         with pytest.raises(ImageWorkerError, match="Tamil image text validation failed"):
             _process_job(fake_client, job)
+    mock_blocked_upload.assert_not_called()
 
     # Case 2: Valid Tamil text-only graphic registers is_ai_generated=False
     fake_client.reset_mock()
@@ -312,6 +333,10 @@ def test_image_worker_blocks_english_tamil_card_and_marks_text_only_non_ai(tmp_p
 
     asset_payload = fake_client.register_media_asset.call_args.args[1]
     assert asset_payload["is_ai_generated"] is False
+    assert asset_payload["is_rights_verified"] is False
+    assert asset_payload["asset_role"] == "rendered_image"
+    assert asset_payload["storage_provider"] == "cloudinary"
+    assert asset_payload["url"] == "https://res.cloudinary.com/demo/image/upload/v1/ok.png"
 
 
 @pytest.mark.django_db
@@ -321,13 +346,20 @@ def test_analytics_and_instagram_enforce_uuid_validation_and_write_rbac():
     viewer = User.objects.create_user(email="rbac-viewer@ismanews.test", password="StrongPassword123!")
     WorkspaceMember.objects.create(workspace=ws, user=viewer, role=WorkspaceMember.Role.VIEWER)
 
-    # Malformed workspace UUID returns 400 (never 500)
+    # Malformed workspace UUID header is denied by IsWorkspaceMember with HTTP 403 (never 500),
+    # matching the repository-wide tenant isolation contract in test_auth.py.
     bad_client = APIClient()
     bad_client.force_authenticate(user=owner)
     bad_client.credentials(HTTP_X_WORKSPACE_ID="not-a-uuid")
-    assert bad_client.get("/api/v1/analytics/").status_code == 400
-    assert bad_client.get("/api/v1/instagram/accounts/").status_code == 400
-    assert bad_client.post("/api/v1/instagram/connect/", {}, format="json").status_code == 400
+    assert bad_client.get("/api/v1/analytics/").status_code == 403
+    assert bad_client.get("/api/v1/instagram/accounts/").status_code == 403
+    assert bad_client.post("/api/v1/instagram/connect/", {}, format="json").status_code == 403
+
+    # Missing workspace ID on analytics/instagram connect returns HTTP 400 at the view layer.
+    no_ws_client = APIClient()
+    no_ws_client.force_authenticate(user=owner)
+    assert no_ws_client.get("/api/v1/analytics/").status_code == 400
+    assert no_ws_client.post("/api/v1/instagram/connect/", {}, format="json").status_code == 400
 
     # Valid owner GET analytics returns 200 with collected_today_ist
     ok_res = owner_client.get("/api/v1/analytics/")

@@ -363,7 +363,7 @@ def _process_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 headline = art.get("headline") or art.get("title") or "Verified News Update"
                 summary = art.get("summary") or art.get("excerpt") or ""
                 art_caption = art.get("caption") or ""
-                art_lang = ("ta" if is_rolling_24_7 else (art.get("language") or language)).lower()
+                art_lang = ("ta" if (is_rolling_24_7 or language == "ta") else (art.get("language") or language)).lower()
                 if art_lang == "ta":
                     ok_h, errs_h, _ = validate_tamil_visual_text(
                         headline, field_name="headline", min_tamil_chars=2, allow_empty=False

@@ -22,7 +22,7 @@ from apps.analytics.models import AuditLog
 from apps.core.security import validate_external_url
 from apps.media.models import MediaAsset
 from apps.media.urls import _configure_cloudinary
-from apps.publishing.scheduler import get_ist_date
+from apps.publishing.daily_reels import get_ist_date
 from apps.sources.models import NewsSource
 from apps.workspaces.models import Workspace
 from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, WorkspaceScopedQuerySetMixin, _parse_uuid

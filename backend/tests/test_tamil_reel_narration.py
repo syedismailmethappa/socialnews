@@ -1146,10 +1146,14 @@ def test_prepare_cycle_and_worker_completion_skip_unrecoverable_story_and_pick_a
     retry_job = AutomationJob.objects.get(idempotency_key=f"reel_render:{slot.id}:retry:1")
     assert retry_job.payload["voice_id"] == "ta-IN-ValluvarNeural"
 
-    # Expired slot must NEVER auto-recover / republish
+    # Expired slot must NEVER auto-recover / republish (use a date strictly before both today IST and slot_date)
+    expired_date = min(
+        (timezone.now() + timedelta(hours=5, minutes=30)).date() - timedelta(days=1),
+        slot_date - timedelta(days=1),
+    )
     expired_slot = DailyReelSlot.objects.create(
         workspace=ws,
-        slot_date_ist=(timezone.now() + timedelta(hours=5, minutes=30)).date() - timedelta(days=1),
+        slot_date_ist=expired_date,
         batch=DailyReelSlot.Batch.ROLLING,
         post_type=ContentDraft.PostType.REEL,
         cycle_index=2,

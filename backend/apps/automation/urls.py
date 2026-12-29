@@ -36,10 +36,10 @@ from apps.news.rights import (
     get_visual_label_ta,
     record_invalidated_media_asset,
 )
+from apps.publishing.daily_reels import get_ist_date
 from apps.publishing.models import ContentDraft, DailyReelSlot, PublishedPost, ScheduledPost
 from apps.publishing.scheduler import (
     format_ist,
-    get_ist_date,
     inspect_publish_queue,
     is_scheduled_live_env_allowed,
     sync_due_scheduled_publish_jobs,

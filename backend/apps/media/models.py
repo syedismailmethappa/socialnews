@@ -56,6 +56,12 @@ class MediaAsset(UUIDTimeStampedModel):
     class Meta:
         db_table = "np_media_assets"
         indexes = [
-            models.Index(fields=["workspace", "asset_type", "created_at"]),
-            models.Index(fields=["workspace", "asset_role", "is_generated_output", "is_rights_verified"]),
+            models.Index(
+                fields=["workspace", "asset_type", "created_at"],
+                name="np_media_as_workspa_d888d0_idx",
+            ),
+            models.Index(
+                fields=["workspace", "asset_role", "is_generated_output", "is_rights_verified"],
+                name="np_media_as_workspa_role_idx",
+            ),
         ]
