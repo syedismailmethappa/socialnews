@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import threading
 from datetime import date, datetime, time, timedelta, timezone as dt_timezone
 from typing import Any
 
@@ -97,6 +98,69 @@ _BLOCKED_VERIFICATION_STATUSES = {
 }
 
 _ALLOWED_INTERVAL_MINUTES = {60, 120, 180, 240, 360}
+_LAST_TAMIL_SUMMARY_STATE = threading.local()
+_FALLBACK_ARTICLE_SCAN_LIMIT = 250
+_MAX_IMAGE_REPLACEMENT_ATTEMPTS = 12
+_ARTICLE_MAX_AGE_HOURS = 36
+
+
+def _set_last_tamil_summary_error(reason: str = "", *, is_global: bool = False, is_retryable: bool = False) -> None:
+    _LAST_TAMIL_SUMMARY_STATE.error = {
+        "reason": str(reason or "")[:240],
+        "is_global": bool(is_global),
+        "is_retryable": bool(is_retryable),
+    }
+
+
+def _get_last_tamil_summary_error() -> dict[str, Any]:
+    raw = getattr(_LAST_TAMIL_SUMMARY_STATE, "error", None)
+    if isinstance(raw, dict):
+        return raw
+    return {"reason": "", "is_global": False, "is_retryable": False}
+
+
+def _classify_tamil_summary_error(exc: Exception) -> tuple[str, bool, bool]:
+    """Return (sanitized_reason, is_global_ai_block, is_retryable)."""
+    msg = re.sub(r"\s+", " ", str(exc or type(exc).__name__)).strip()[:220]
+    low = msg.lower()
+    if "gemini_api_key" in low and "not configured" in low:
+        return msg, True, False
+    if "daily free-tier ai request quota" in low or "max_ai_requests_daily" in low:
+        return msg, True, True
+    if any(
+        tok in low
+        for tok in (
+            "429",
+            "resource_exhausted",
+            "rate limit",
+            "rate_limit",
+            "quota",
+            "too many requests",
+            "timeout",
+            "timed out",
+            "deadline exceeded",
+            "503",
+            "502",
+            "unavailable",
+            "connection reset",
+            "connection aborted",
+            "temporary failure",
+        )
+    ):
+        return msg, True, True
+    return msg, False, False
+
+
+def _preload_clean_tamil_summary_article_ids(articles: list[NewsArticle]) -> set[Any]:
+    if not articles:
+        return set()
+    art_ids = [a.id for a in articles]
+    clean_ids: set[Any] = set()
+    for summary in NewsSummary.objects.filter(article_id__in=art_ids, language="ta"):
+        ok, _ = _is_clean_tamil_summary(summary)
+        if ok:
+            clean_ids.add(summary.article_id)
+    return clean_ids
 
 
 def get_ist_date(when: datetime | None = None) -> date:
@@ -432,12 +496,18 @@ def select_batch_articles(
     require_cleared_rights: bool = False,
     selection_stats: dict[str, Any] | None = None,
     exclude_article_ids: set[Any] | None = None,
+    prefer_tamil_summary: bool = False,
+    require_existing_tamil_summary: bool = False,
 ) -> list[NewsArticle]:
     """
-    Select up to `limit` unique, eligible, non-repeated stories.
+    Select up to `limit` unique, eligible, non-expired, non-repeated stories.
     Prevents duplicates and excludes stories already assigned in recent DailyReelSlots.
     When `require_cleared_rights=True`, attempts licensed visual discovery where
     appropriate and excludes articles whose effective publishing rights remain unresolved.
+    When `prefer_tamil_summary=True`, orders candidates that already have a valid Tamil
+    summary ahead of untranslated candidates without weakening rights or verification rules.
+    When `require_existing_tamil_summary=True`, only selects candidates that already have
+    a valid Tamil summary (useful when live AI translation is rate-limited or quota-capped).
     """
     del batch
     check_now = now or timezone.now()
@@ -445,6 +515,7 @@ def select_batch_articles(
         check_now = timezone.make_aware(check_now, dt_timezone.utc)
     target_date = slot_date_ist or get_ist_date(check_now)
     batch_cap = max(1, min(int(limit or 5), 10))
+    freshness_cutoff = check_now - timedelta(hours=_ARTICLE_MAX_AGE_HOURS)
 
     recent_cutoff_date = target_date - timedelta(days=max(1, lookback_days))
     recent_cutoff_utc, _ = ist_day_bounds_utc(recent_cutoff_date)
@@ -498,15 +569,26 @@ def select_batch_articles(
         NewsArticle.objects.filter(
             workspace=workspace,
             is_duplicate=False,
-            published_at__gte=check_now - timedelta(hours=36),
+            published_at__gte=freshness_cutoff,
         )
         .exclude(editorial_status=NewsArticle.EditorialStatus.REJECTED)
-        .order_by("-rank_score", "-published_at")[:80]
+        .order_by("-rank_score", "-published_at")[:_FALLBACK_ARTICLE_SCAN_LIMIT]
     )
     for art in fallback_qs:
         if art.id not in seen_ids:
             ranked_pool.append(art)
             seen_ids.add(art.id)
+
+    clean_ta_ids: set[Any] = set()
+    if prefer_tamil_summary or require_existing_tamil_summary:
+        clean_ta_ids = _preload_clean_tamil_summary_article_ids(ranked_pool)
+        if require_existing_tamil_summary:
+            ranked_pool = [art for art in ranked_pool if art.id in clean_ta_ids]
+        elif prefer_tamil_summary and clean_ta_ids:
+            # Stable partition: keep rank order within each group.
+            ranked_pool = [art for art in ranked_pool if art.id in clean_ta_ids] + [
+                art for art in ranked_pool if art.id not in clean_ta_ids
+            ]
 
     selected: list[NewsArticle] = []
     for art in ranked_pool:
@@ -517,6 +599,18 @@ def select_batch_articles(
         if art.content_hash and art.content_hash in used_hashes:
             continue
         if art.canonical_url and art.canonical_url in used_urls:
+            continue
+        # Never select expired stories even if referenced by a stale DailyNewsSelection row.
+        if art.published_at and art.published_at < freshness_cutoff:
+            if selection_stats is not None:
+                selection_stats.setdefault("skipped", []).append(
+                    {
+                        "article_id": str(art.id),
+                        "title": art.title[:80],
+                        "reason": f"Article expired (older than {_ARTICLE_MAX_AGE_HOURS} hours).",
+                    }
+                )
+                selection_stats["expired_count"] = int(selection_stats.get("expired_count") or 0) + 1
             continue
         eligible, elig_reason = is_article_eligible_for_auto_reel(
             art,
@@ -903,6 +997,7 @@ def _is_clean_tamil_summary(summary: NewsSummary | None) -> tuple[bool, list[str
 def _ensure_tamil_summary(article: NewsArticle) -> NewsSummary | None:
     from apps.ai_agents.services import summarize_article_with_gemini
 
+    _set_last_tamil_summary_error()
     summary = NewsSummary.objects.filter(article=article, language="ta").first()
     was_contaminated = False
     if summary:
@@ -921,14 +1016,18 @@ def _ensure_tamil_summary(article: NewsArticle) -> NewsSummary | None:
         clean_ok, clean_reasons = _is_clean_tamil_summary(regenerated)
         if clean_ok:
             return regenerated
+        joined = "; ".join(clean_reasons[:3]) or "Missing valid Tamil summary."
+        _set_last_tamil_summary_error(joined, is_global=False, is_retryable=False)
         logger.warning(
             "Regenerated Tamil summary for article %s failed validation (%s).",
             article.id,
-            "; ".join(clean_reasons[:3]),
+            joined,
         )
         return None
     except Exception as exc:
-        logger.warning("Tamil Gemini summary failed for article %s: %s", article.id, exc)
+        err_msg, is_global, is_retryable = _classify_tamil_summary_error(exc)
+        _set_last_tamil_summary_error(err_msg, is_global=is_global, is_retryable=is_retryable)
+        logger.warning("Tamil Gemini summary failed for article %s: %s", article.id, err_msg)
         return None if was_contaminated else summary
 
 
@@ -1104,17 +1203,49 @@ def prepare_cycle_content(
 
     slots = ensure_daily_reel_slots(workspace, slot_date_ist=target_date, now=check_now)
 
+    overdue_skipped_slots: list[dict[str, Any]] = []
     # Pick target cycle: explicit cycle_index OR earliest cycle with pending unassigned slots
     # whose start is either upcoming within lead window or currently active.
     if cycle_index is not None:
         target_cycle = int(cycle_index)
     else:
+        overdue_cutoff = check_now - timedelta(minutes=15)
+        for overdue_slot in slots:
+            if (
+                overdue_slot.status == DailyReelSlot.Status.PENDING
+                and overdue_slot.article_id is None
+                and overdue_slot.scheduled_for < overdue_cutoff
+            ):
+                prior_reason = (overdue_slot.skip_or_error_reason or "").strip()
+                if prior_reason and not prior_reason.lower().startswith("skipped overdue"):
+                    overdue_reason = (
+                        f"Skipped overdue unassigned slot ({overdue_slot.slot_time_ist} IST): "
+                        f"preparation window expired ({prior_reason})"
+                    )[:300]
+                else:
+                    overdue_reason = (
+                        f"Skipped overdue unassigned slot ({overdue_slot.slot_time_ist} IST): "
+                        "preparation window expired before an eligible verified article with valid Tamil summary "
+                        "and cleared visual rights was prepared."
+                    )[:300]
+                overdue_slot.status = DailyReelSlot.Status.SKIPPED
+                overdue_slot.skip_or_error_reason = overdue_reason
+                overdue_slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
+                overdue_skipped_slots.append(
+                    {
+                        "slot_id": str(overdue_slot.id),
+                        "post_type": overdue_slot.post_type,
+                        "slot_time_ist": overdue_slot.slot_time_ist,
+                        "status": overdue_slot.status,
+                        "reason": overdue_reason,
+                    }
+                )
         upcoming_pending = [
             s
             for s in slots
             if s.status == DailyReelSlot.Status.PENDING
             and s.article_id is None
-            and s.scheduled_for >= check_now - timedelta(minutes=15)
+            and s.scheduled_for >= overdue_cutoff
             and s.scheduled_for <= check_now + timedelta(minutes=lead_minutes + 120)
         ]
         # Overnight midnight rollover: e.g. 23:25-23:59 IST prepares next day's 00:00 IST cycle.
@@ -1138,7 +1269,7 @@ def prepare_cycle_content(
                 for s in slots
                 if s.status == DailyReelSlot.Status.PENDING
                 and s.article_id is None
-                and s.scheduled_for >= check_now - timedelta(minutes=15)
+                and s.scheduled_for >= overdue_cutoff
             ]
         target_cycle = upcoming_pending[0].cycle_index if upcoming_pending else 0
 
@@ -1159,11 +1290,11 @@ def prepare_cycle_content(
             "prepared_count": 0,
             "reels_prepared": 0,
             "images_prepared": 0,
-            "skipped_count": 0,
+            "skipped_count": len(overdue_skipped_slots),
             "deferred_count": 0,
             "deferred": False,
             "retry_after_utc": None,
-            "slots": [],
+            "slots": overdue_skipped_slots,
             "reason": "No unassigned pending slots for this cycle.",
         }
 
@@ -1209,14 +1340,19 @@ def prepare_cycle_content(
 
     prepared_reels = 0
     prepared_images = 0
-    skipped_count = 0
+    skipped_count = len(overdue_skipped_slots)
     deferred_count = 0
-    updated_slots: list[dict[str, Any]] = []
+    updated_slots: list[dict[str, Any]] = list(overdue_skipped_slots)
     pending_articles: list[NewsArticle] = [a for a in articles if a]
     excluded_article_ids: set[Any] = set()
+    ai_block_state: dict[str, Any] = {"blocked": False, "retryable": False, "reason": ""}
 
-    def _pop_next_article() -> NewsArticle | None:
-        if pending_articles:
+    def _pop_next_article(
+        *,
+        prefer_tamil_summary: bool = False,
+        require_existing_tamil_summary: bool = False,
+    ) -> NewsArticle | None:
+        if not prefer_tamil_summary and not require_existing_tamil_summary and pending_articles:
             return pending_articles.pop(0)
         exclude_now = set(excluded_article_ids)
         repl = select_batch_articles(
@@ -1228,8 +1364,15 @@ def prepare_cycle_content(
             require_cleared_rights=True,
             selection_stats=selection_stats,
             exclude_article_ids=exclude_now,
+            prefer_tamil_summary=prefer_tamil_summary,
+            require_existing_tamil_summary=require_existing_tamil_summary,
         )
-        return repl[0] if repl else None
+        if repl:
+            pending_articles[:] = [a for a in pending_articles if a.id != repl[0].id]
+            return repl[0]
+        if not require_existing_tamil_summary and pending_articles:
+            return pending_articles.pop(0)
+        return None
 
     for slot in cycle_slots:
         slot_is_upcoming = target_date > today_ist or slot.scheduled_for >= check_now - timedelta(minutes=15)
@@ -1297,7 +1440,55 @@ def prepare_cycle_content(
             skipped_count += 1
             updated_slots.append({"slot_id": str(slot.id), "post_type": slot.post_type, "slot_time_ist": slot.slot_time_ist, "status": slot.status, "reason": slot.skip_or_error_reason})
             continue
-        article = _pop_next_article()
+        if slot.post_type == ContentDraft.PostType.IMAGE and ai_block_state["blocked"]:
+            article = _pop_next_article(
+                prefer_tamil_summary=True,
+                require_existing_tamil_summary=True,
+            )
+            if article is None:
+                err_detail = str(ai_block_state["reason"] or "Tamil translation temporarily unavailable.")
+                if ai_block_state["retryable"] and slot_is_upcoming:
+                    if "quota" in err_detail.lower() and "free-tier ai" in err_detail.lower():
+                        slot.skip_or_error_reason = (
+                            f"Deferred until IST quota reset (00:00 IST): Tamil summary unavailable — {err_detail}"
+                        )[:300]
+                        retry_at = next_reset_utc
+                    else:
+                        slot.skip_or_error_reason = (
+                            f"Deferred (Tamil translation unavailable): {err_detail}"
+                        )[:300]
+                        retry_at = check_now + timedelta(minutes=10)
+                    slot.status = DailyReelSlot.Status.PENDING
+                    slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
+                    deferred_count += 1
+                    updated_slots.append(
+                        {
+                            "slot_id": str(slot.id),
+                            "post_type": slot.post_type,
+                            "slot_time_ist": slot.slot_time_ist,
+                            "status": slot.status,
+                            "deferred": True,
+                            "retry_after_utc": to_utc_iso(retry_at),
+                            "reason": slot.skip_or_error_reason,
+                        }
+                    )
+                else:
+                    slot.status = DailyReelSlot.Status.SKIPPED
+                    slot.skip_or_error_reason = f"Tamil summary unavailable: {err_detail}"[:300]
+                    slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
+                    skipped_count += 1
+                    updated_slots.append(
+                        {
+                            "slot_id": str(slot.id),
+                            "post_type": slot.post_type,
+                            "slot_time_ist": slot.slot_time_ist,
+                            "status": slot.status,
+                            "reason": slot.skip_or_error_reason,
+                        }
+                    )
+                continue
+        else:
+            article = _pop_next_article()
         if article is None:
             skipped_items = selection_stats.get("skipped") or []
             if skipped_items:
@@ -1439,30 +1630,75 @@ def prepare_cycle_content(
                 chosen_img_article = article
                 img_ready = False
                 last_img_err = ""
+                deferred_for_ai = False
                 candidate_img_queue = [article]
-                max_img_repl = 3 if slot_is_upcoming else 0
+                max_img_repl = _MAX_IMAGE_REPLACEMENT_ATTEMPTS if slot_is_upcoming else 0
                 for _attempt in range(max_img_repl + 1):
                     if _attempt >= len(candidate_img_queue):
-                        repl_img = _pop_next_article()
+                        repl_img = _pop_next_article(
+                            prefer_tamil_summary=True,
+                            require_existing_tamil_summary=bool(ai_block_state["blocked"]),
+                        )
                         if repl_img is None:
                             break
                         excluded_article_ids.add(repl_img.id)
                         candidate_img_queue.append(repl_img)
                     cand_img = candidate_img_queue[_attempt]
                     _discover_wikimedia_if_needed(workspace, cand_img)
+                    _set_last_tamil_summary_error()
                     cand_sum = _ensure_tamil_summary(cand_img)
                     clean_img_ok, clean_img_errs = _is_clean_tamil_summary(cand_sum)
                     if not clean_img_ok:
-                        last_img_err = "; ".join(clean_img_errs[:3]) or "Missing valid Tamil summary."
+                        sum_err = _get_last_tamil_summary_error()
+                        last_img_err = (
+                            str(sum_err.get("reason") or "").strip()
+                            or "; ".join(clean_img_errs[:3])
+                            or "Missing valid Tamil summary."
+                        )
+                        if sum_err.get("is_global"):
+                            ai_block_state["blocked"] = True
+                            ai_block_state["retryable"] = bool(sum_err.get("is_retryable"))
+                            ai_block_state["reason"] = last_img_err
+                            # Immediately pivot to eligible alternates that already have a clean Tamil summary.
+                            if not slot_is_upcoming:
+                                break
+                            deferred_for_ai = bool(sum_err.get("is_retryable"))
                         continue
                     chosen_img_article = cand_img
                     img_ready = True
+                    deferred_for_ai = False
                     break
 
                 if not img_ready:
+                    if deferred_for_ai and slot_is_upcoming:
+                        if "quota" in last_img_err.lower() and "free-tier ai" in last_img_err.lower():
+                            locked_slot.skip_or_error_reason = (
+                                f"Deferred until IST quota reset (00:00 IST): Tamil summary unavailable — {last_img_err}"
+                            )[:300]
+                            retry_at = next_reset_utc
+                        else:
+                            locked_slot.skip_or_error_reason = (
+                                f"Deferred (Tamil translation unavailable): {last_img_err}"
+                            )[:300]
+                            retry_at = check_now + timedelta(minutes=10)
+                        locked_slot.status = DailyReelSlot.Status.PENDING
+                        locked_slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
+                        deferred_count += 1
+                        updated_slots.append(
+                            {
+                                "slot_id": str(locked_slot.id),
+                                "post_type": locked_slot.post_type,
+                                "slot_time_ist": locked_slot.slot_time_ist,
+                                "status": locked_slot.status,
+                                "deferred": True,
+                                "retry_after_utc": to_utc_iso(retry_at),
+                                "reason": locked_slot.skip_or_error_reason,
+                            }
+                        )
+                        continue
                     locked_slot.status = DailyReelSlot.Status.SKIPPED
                     locked_slot.skip_or_error_reason = (
-                        f"Tamil image text validation failed after bounded retries: {last_img_err}"
+                        f"Tamil image text validation failed after {len(candidate_img_queue)} candidate(s): {last_img_err}"
                     )[:300]
                     locked_slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
                     skipped_count += 1

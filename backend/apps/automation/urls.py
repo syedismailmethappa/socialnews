@@ -1450,7 +1450,7 @@ class WorkerExecuteJobView(APIView):
             return Response({"succeeded": True, "result": totals})
 
         if job.job_type == AutomationJob.JobType.VERIFY_AND_RANK:
-            articles = NewsArticle.objects.filter(workspace=job.workspace, is_duplicate=False)[:60]
+            articles = NewsArticle.objects.filter(workspace=job.workspace, is_duplicate=False).order_by("-published_at")[:60]
             for art in articles:
                 verify_article(art)
             raw_limit = (job.payload or {}).get("limit") or job.workspace.daily_news_limit or settings.DAILY_NEWS_LIMIT
