@@ -16,6 +16,18 @@ const OAUTH_ERROR_MESSAGES: Record<string, string> = {
   no_business_account: 'No Instagram Professional account is linked to your accessible Facebook Page.',
   missing_publish_permission:
     'Publishing permission was not granted during reauthorization. Existing connection and token were preserved.',
+  missing_insights_permission:
+    'Insights permission (instagram_manage_insights) was not verified for this Instagram account. Existing connection and token were preserved.',
+  invalid_token:
+    'Returned Meta token was invalid. Existing connection and token were preserved.',
+  app_mismatch:
+    'Returned Meta token does not belong to this app. Existing connection and token were preserved.',
+  token_verification_failed:
+    'Unable to verify the Meta Unified Login token. Existing connection and token were preserved.',
+  account_mismatch:
+    'The authorized Instagram account does not match your connected workspace account. Existing connection and token were preserved.',
+  permissions_unverified:
+    'Meta permissions could not be verified. Existing connection and token were preserved.',
 };
 
 export function InstagramPage() {

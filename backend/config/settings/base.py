@@ -220,6 +220,7 @@ INSTAGRAM_APP_SECRET = os.getenv("INSTAGRAM_APP_SECRET", "")
 INSTAGRAM_REDIRECT_URI = os.getenv("INSTAGRAM_REDIRECT_URI", "")
 INSTAGRAM_GRAPH_API_VERSION = os.getenv("INSTAGRAM_GRAPH_API_VERSION", "v22.0")
 INSTAGRAM_LOGIN_MODE = os.getenv("INSTAGRAM_LOGIN_MODE", "instagram_login")
+INSTAGRAM_CONFIG_ID = os.getenv("INSTAGRAM_CONFIG_ID", "").strip()
 INSTAGRAM_OAUTH_SCOPES = env_list(
     "INSTAGRAM_OAUTH_SCOPES",
     "instagram_business_basic,instagram_business_content_publish",

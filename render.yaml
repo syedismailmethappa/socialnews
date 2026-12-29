@@ -66,6 +66,8 @@ services:
         sync: false
       - key: INSTAGRAM_LOGIN_MODE
         value: "facebook_login"
+      - key: INSTAGRAM_CONFIG_ID
+        sync: false
       - key: INSTAGRAM_OAUTH_SCOPES
         sync: false
       - key: TTS_PROVIDER
