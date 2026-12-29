@@ -230,6 +230,31 @@ def _validate_media_and_image_rights(
                     "Re-render the video in text-only mode before publishing."
                 )
 
+            authorized_rendered_article_ids = {
+                str(d.get("source_article_id") or "").strip()
+                for d in diags
+                if isinstance(d, dict)
+                and bool(d.get("rendered"))
+                and str(d.get("rights_status") or "").strip().lower() == "authorized"
+                and str(d.get("source_article_id") or "").strip()
+            }
+
+            def _diag_is_same_article_duplicate_skip(d: dict) -> bool:
+                if d.get("rendered"):
+                    return False
+                if str(d.get("rights_status") or "").strip().lower() in {"rights_pending", "rejected"}:
+                    return False
+                d_status = str(d.get("status") or "").strip().lower()
+                d_reason = str(d.get("reason") or "").strip().lower()
+                is_dup_skip = (
+                    d_status == "duplicate_photo_skipped"
+                    or "duplicate photo url skipped" in d_reason
+                )
+                if not is_dup_skip:
+                    return False
+                d_aid = str(d.get("source_article_id") or "").strip()
+                return bool(d_aid and d_aid in authorized_rendered_article_ids)
+
             def _diag_is_text_only_ok(d: dict) -> bool:
                 if d.get("rendered"):
                     return False
@@ -252,13 +277,23 @@ def _validate_media_and_image_rights(
                 1
                 for d in diags
                 if isinstance(d, dict)
-                and (d.get("rendered") or d.get("status") in {"rendered", "downloaded"} or _diag_is_text_only_ok(d))
+                and (
+                    d.get("rendered")
+                    or d.get("status") in {"rendered", "downloaded"}
+                    or _diag_is_text_only_ok(d)
+                    or _diag_is_same_article_duplicate_skip(d)
+                )
             )
             missing_scene_count = sum(
                 1
                 for d in diags
                 if isinstance(d, dict)
-                and not (d.get("rendered") or d.get("status") in {"rendered", "downloaded"} or _diag_is_text_only_ok(d))
+                and not (
+                    d.get("rendered")
+                    or d.get("status") in {"rendered", "downloaded"}
+                    or _diag_is_text_only_ok(d)
+                    or _diag_is_same_article_duplicate_skip(d)
+                )
             )
             vp_rendered_photo = rendered_count > 0
             if not text_only_approved:

@@ -1925,6 +1925,7 @@ def sync_slot_after_render(
     *,
     slot_id: str | None = None,
     rendered_unauthorized_photo: bool = False,
+    blocked_reason: str = "",
     dry_run: bool = True,
     now: datetime | None = None,
 ) -> DailyReelSlot | None:
@@ -1961,17 +1962,18 @@ def sync_slot_after_render(
         slot.article,
         rendered_unauthorized_photo=rendered_unauthorized_photo,
     )
+    effective_block_reason = str(blocked_reason or "").strip() or block_reason
     if dry_run:
         slot.status = DailyReelSlot.Status.AWAITING_REVIEW
-        slot.skip_or_error_reason = block_reason or "Dry-run mode active; draft prepared for review."
+        slot.skip_or_error_reason = effective_block_reason or "Dry-run mode active; draft prepared for review."
         slot.save(update_fields=["draft", "status", "skip_or_error_reason", "updated_at"])
         return slot
 
-    if not can_auto_approve:
+    if not can_auto_approve or str(blocked_reason or "").strip():
         draft.status = ContentDraft.Status.AWAITING_REVIEW
         draft.save(update_fields=["status", "updated_at"])
         slot.status = DailyReelSlot.Status.AWAITING_REVIEW
-        slot.skip_or_error_reason = block_reason
+        slot.skip_or_error_reason = effective_block_reason[:500]
         slot.save(update_fields=["draft", "status", "skip_or_error_reason", "updated_at"])
         return slot
 
@@ -2366,6 +2368,17 @@ def get_daily_reel_dashboard(
             "source": "local_estimate",
         }
 
+    pub_jobs_by_key: dict[str, AutomationJob] = {}
+    sched_ids = [s.scheduled_post_id for s in slots if s.scheduled_post_id]
+    if sched_ids:
+        idem_keys = [f"pub:{sid}" for sid in sched_ids]
+        for pj in AutomationJob.objects.filter(
+            workspace=workspace,
+            job_type=AutomationJob.JobType.PUBLISH_POST,
+            idempotency_key__in=idem_keys,
+        ):
+            pub_jobs_by_key[pj.idempotency_key] = pj
+
     def _effective_slot_status(s: DailyReelSlot) -> tuple[str, bool, bool, str]:
         sched_cancelled = bool(
             s.scheduled_post_id
@@ -2387,9 +2400,34 @@ def get_daily_reel_dashboard(
                 False,
                 s.skip_or_error_reason or "Scheduled post was cancelled.",
             )
-        return s.status, sched_cancelled, is_deferred, s.skip_or_error_reason
+        reason = s.skip_or_error_reason or ""
+        if (
+            not reason
+            and s.scheduled_post_id
+            and s.status in {DailyReelSlot.Status.READY, DailyReelSlot.Status.CONTAINER_READY}
+        ):
+            pj = pub_jobs_by_key.get(f"pub:{s.scheduled_post_id}")
+            pj_err = (pj.last_error or "") if pj else ""
+            sp_err = (s.scheduled_post.last_error or "") if s.scheduled_post else ""
+            if pj_err:
+                reason = pj_err
+            elif sp_err:
+                reason = sp_err
+        return s.status, sched_cancelled, is_deferred, reason
 
     enriched_slots = [(s, *_effective_slot_status(s)) for s in slots]
+
+    def _slot_is_due_blocked(s: DailyReelSlot, eff: str, eff_reason: str) -> bool:
+        if eff not in {DailyReelSlot.Status.READY, DailyReelSlot.Status.CONTAINER_READY}:
+            return False
+        if not s.scheduled_for or s.scheduled_for > check_now:
+            return False
+        pj = pub_jobs_by_key.get(f"pub:{s.scheduled_post_id}") if s.scheduled_post_id else None
+        if pj and pj.status == AutomationJob.Status.QUEUED:
+            pl = pj.payload or {}
+            if pl.get("dry_run", True) is not False or pl.get("live_publish_authorized") is not True:
+                return bool(eff_reason or pl.get("deferred_until_due") is False)
+        return bool(eff_reason.startswith("Live promotion blocked:"))
 
     rendering_count = sum(1 for _, eff, _, _, _ in enriched_slots if eff in {DailyReelSlot.Status.PREPARING, DailyReelSlot.Status.RENDERING})
     pending_count = sum(1 for _, eff, _, _, _ in enriched_slots if eff == DailyReelSlot.Status.PENDING)
@@ -2401,7 +2439,8 @@ def get_daily_reel_dashboard(
     failed_count = sum(1 for _, eff, _, _, _ in enriched_slots if eff == DailyReelSlot.Status.FAILED)
     skipped_count = sum(1 for _, eff, _, _, _ in enriched_slots if eff == DailyReelSlot.Status.SKIPPED)
     cancelled_count = sum(1 for _, _, is_canc, _, _ in enriched_slots if is_canc)
-    blocked_count = awaiting_review_count + skipped_count
+    due_blocked_count = sum(1 for s, eff, _, _, rsn in enriched_slots if _slot_is_due_blocked(s, eff, rsn))
+    blocked_count = awaiting_review_count + skipped_count + due_blocked_count
     remaining_slots = sum(
         1
         for _, eff, _, _, _ in enriched_slots
@@ -2440,37 +2479,46 @@ def get_daily_reel_dashboard(
     total_target = min(reel_target + image_target, max_posts_cap)
 
     morning_slots, evening_slots = get_workspace_slot_lists(workspace)
-    slot_items = [
-        {
-            "id": str(s.id),
-            "batch": s.batch,
-            "post_type": s.post_type,
-            "cycle_index": s.cycle_index,
-            "slot_index": s.slot_index,
-            "slot_time_ist": s.slot_time_ist,
-            "scheduled_for": to_utc_iso(s.scheduled_for),
-            "scheduled_for_ist": format_ist(s.scheduled_for),
-            "status": eff_status,
-            "scheduled_post_status": s.scheduled_post.status if s.scheduled_post_id and s.scheduled_post else None,
-            "is_cancelled": is_cancelled,
-            "is_deferred": is_deferred,
-            "article_id": str(s.article_id) if s.article_id else None,
-            "article_title": s.article.title if s.article_id and s.article else "",
-            "video_project_id": str(s.video_project_id) if s.video_project_id else None,
-            "draft_id": str(s.draft_id) if s.draft_id else None,
-            "scheduled_post_id": str(s.scheduled_post_id) if s.scheduled_post_id else None,
-            "ig_container_ready": bool(
-                s.scheduled_post_id
-                and s.scheduled_post
-                and s.scheduled_post.ig_container_id
-                and s.scheduled_post.container_status in {"FINISHED", "PUBLISHED"}
-            ),
-            "actual_published_at": to_utc_iso(s.actual_published_at),
-            "publish_delay_seconds": s.publish_delay_seconds,
-            "reason": eff_reason,
-        }
-        for s, eff_status, is_cancelled, is_deferred, eff_reason in enriched_slots
-    ]
+    slot_items = []
+    for s, eff_status, is_cancelled, is_deferred, eff_reason in enriched_slots:
+        pj = pub_jobs_by_key.get(f"pub:{s.scheduled_post_id}") if s.scheduled_post_id else None
+        pj_payload = (pj.payload or {}) if pj else {}
+        is_due_blocked = _slot_is_due_blocked(s, eff_status, eff_reason)
+        slot_items.append(
+            {
+                "id": str(s.id),
+                "batch": s.batch,
+                "post_type": s.post_type,
+                "cycle_index": s.cycle_index,
+                "slot_index": s.slot_index,
+                "slot_time_ist": s.slot_time_ist,
+                "scheduled_for": to_utc_iso(s.scheduled_for),
+                "scheduled_for_ist": format_ist(s.scheduled_for),
+                "status": eff_status,
+                "scheduled_post_status": s.scheduled_post.status if s.scheduled_post_id and s.scheduled_post else None,
+                "publish_job_status": pj.status if pj else None,
+                "publish_dry_run": pj_payload.get("dry_run") if pj else None,
+                "publish_live_authorized": pj_payload.get("live_publish_authorized") if pj else None,
+                "is_promotion_blocked": is_due_blocked,
+                "is_cancelled": is_cancelled,
+                "is_deferred": is_deferred,
+                "article_id": str(s.article_id) if s.article_id else None,
+                "article_title": s.article.title if s.article_id and s.article else "",
+                "video_project_id": str(s.video_project_id) if s.video_project_id else None,
+                "draft_id": str(s.draft_id) if s.draft_id else None,
+                "scheduled_post_id": str(s.scheduled_post_id) if s.scheduled_post_id else None,
+                "ig_container_ready": bool(
+                    s.scheduled_post_id
+                    and s.scheduled_post
+                    and s.scheduled_post.ig_container_id
+                    and s.scheduled_post.container_status in {"FINISHED", "PUBLISHED"}
+                ),
+                "actual_published_at": to_utc_iso(s.actual_published_at),
+                "publish_delay_seconds": s.publish_delay_seconds,
+                "reason": eff_reason,
+                "blocking_reason": eff_reason if (is_due_blocked or eff_status == DailyReelSlot.Status.AWAITING_REVIEW) else "",
+            }
+        )
 
     # Real database-backed worker, source, Gemini AI quota, jobs summary, and skipped reasons
     from apps.ai_agents.models import AIUsageLog
@@ -2625,9 +2673,10 @@ def get_daily_reel_dashboard(
 
     reason_counts: dict[tuple[str, str], int] = {}
     for _s, eff, _is_canc, is_def, eff_reason in enriched_slots:
-        if eff in {DailyReelSlot.Status.SKIPPED, DailyReelSlot.Status.FAILED} or is_def:
-            label = (eff_reason or f"Slot {eff}").strip()[:160]
-            key = ("deferred" if is_def else eff, label)
+        is_promo_blocked = _slot_is_due_blocked(_s, eff, eff_reason)
+        if eff in {DailyReelSlot.Status.SKIPPED, DailyReelSlot.Status.FAILED} or is_def or is_promo_blocked:
+            label = (eff_reason or ("Blocked from live promotion." if is_promo_blocked else f"Slot {eff}")).strip()[:160]
+            key = ("deferred" if is_def else ("blocked" if is_promo_blocked else eff), label)
             reason_counts[key] = reason_counts.get(key, 0) + 1
     skipped_reasons = [
         {"status": st, "reason": rsn, "count": cnt}

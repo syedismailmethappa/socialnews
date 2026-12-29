@@ -923,10 +923,30 @@ class WorkerCreateDraftView(APIView):
                 "Re-render in text-only mode or approve image rights first."
             )
         elif vp_for_links and not text_only_approved:
+            authorized_rendered_article_ids = {
+                str(d.get("source_article_id") or "").strip()
+                for d in diags
+                if isinstance(d, dict)
+                and bool(d.get("rendered"))
+                and str(d.get("rights_status") or "").strip().lower() == "authorized"
+                and str(d.get("source_article_id") or "").strip()
+            }
+
             def _diag_satisfied(d: dict) -> bool:
                 if d.get("rendered") or d.get("status") in ("rendered", "downloaded"):
                     return True
-                return bool(d.get("text_only_approved") or d.get("status") == "text_only_approved")
+                if d.get("text_only_approved") or d.get("status") == "text_only_approved":
+                    return True
+                if str(d.get("rights_status") or "").strip().lower() in {"rights_pending", "rejected"}:
+                    return False
+                d_status = str(d.get("status") or "").strip().lower()
+                d_reason = str(d.get("reason") or "").strip().lower()
+                d_aid = str(d.get("source_article_id") or "").strip()
+                return bool(
+                    (d_status == "duplicate_photo_skipped" or "duplicate photo url skipped" in d_reason)
+                    and d_aid
+                    and d_aid in authorized_rendered_article_ids
+                )
 
             satisfied_count = sum(1 for d in diags if isinstance(d, dict) and _diag_satisfied(d))
             missing_scene_count = sum(1 for d in diags if isinstance(d, dict) and not _diag_satisfied(d))
@@ -1272,6 +1292,7 @@ class WorkerCreateDraftView(APIView):
                 draft,
                 slot_id=str(valid_slot.id) if valid_slot else None,
                 rendered_unauthorized_photo=rendered_unauthorized_photo,
+                blocked_reason=auto_publish_blocked_reason,
                 dry_run=dry_run,
             )
             if synced_slot and synced_slot.scheduled_post_id and not scheduled_id:

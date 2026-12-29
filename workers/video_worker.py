@@ -2263,6 +2263,9 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             elif diag_status in ("fallback_ineligible_url",) and ("aggregator" in diag_reason.lower() or "http instead of https" in diag_reason.lower()):
                 final_diag_status = "restricted"
                 eff_rights = "missing"
+            elif diag_status == "duplicate_photo_skipped":
+                final_diag_status = "duplicate_photo_skipped"
+                eff_rights = "duplicate_skipped"
             elif diag_status in ("fallback_og_failed",):
                 final_diag_status = "restricted" if "aggregator" in diag_reason.lower() else "missing"
                 eff_rights = "missing"
