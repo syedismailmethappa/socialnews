@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timedelta, timezone as dt_timezone
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -279,7 +280,7 @@ def test_image_worker_blocks_english_tamil_card_and_marks_text_only_non_ai(tmp_p
                 "CLOUDINARY_API_SECRET": "secret",
             },
         ),
-        patch("workers.image_worker.render_temp_workspace", return_value=tmp_path),
+        patch("workers.image_worker.render_temp_workspace", return_value=nullcontext(tmp_path)),
         patch("workers.image_worker.render_news_graphic", side_effect=_fake_render_eng),
         patch(
             "workers.image_worker._upload_image_to_cloudinary",
@@ -324,7 +325,7 @@ def test_image_worker_blocks_english_tamil_card_and_marks_text_only_non_ai(tmp_p
                 "CLOUDINARY_API_SECRET": "secret",
             },
         ),
-        patch("workers.image_worker.render_temp_workspace", return_value=tmp_path),
+        patch("workers.image_worker.render_temp_workspace", return_value=nullcontext(tmp_path)),
         patch("workers.image_worker.render_news_graphic", side_effect=_fake_render),
         patch("workers.image_worker._upload_image_to_cloudinary", return_value={"secure_url": "https://res.cloudinary.com/demo/image/upload/v1/ok.png", "public_id": "ok"}),
         patch("workers.image_worker._verify_public_url", return_value=None),

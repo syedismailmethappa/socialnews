@@ -316,7 +316,7 @@ def test_old_bbc_mp4_stays_blocked_after_text_only_approval_while_fresh_text_onl
 
     # 4. Fresh text-only MP4 passes image rights preflight cleanly
     issues_fresh, media_ok = _validate_media_and_image_rights(sched, draft, [fresh_mp4], is_explicitly_approved=True)
-    assert media_ok is True
+    assert media_ok is True, issues_fresh
     assert issues_fresh == [], issues_fresh
 
 
