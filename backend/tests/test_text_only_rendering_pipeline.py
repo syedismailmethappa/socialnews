@@ -14,6 +14,7 @@ Run locally with: pytest backend/tests/test_text_only_rendering_pipeline.py -v
 """
 from __future__ import annotations
 
+import socket
 import uuid
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -210,114 +211,120 @@ def test_approve_text_only_clears_cached_photos_invalidates_old_mp4_and_propagat
 @pytest.mark.django_db
 @override_settings(DRY_RUN=True, ALLOW_LIVE_PUBLISHING=False, WORKER_SERVICE_TOKEN=WORKER_TOKEN)
 def test_old_bbc_mp4_stays_blocked_after_text_only_approval_while_fresh_text_only_mp4_passes():
-    owner, ws = _make_workspace("Text-Only Gate WS")
-    article = _make_bbc_article(ws, text_only=True)
-    project, _, old_mp4, _ = _make_bbc_rendered_project(ws, article)
+    def _fake_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        if str(host).lower() == "res.cloudinary.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+        raise socket.gaierror(f"Unexpected DNS lookup in offline test: {host}")
 
-    draft = ContentDraft.objects.create(
-        workspace=ws,
-        title="Energy Bill Reel",
-        post_type=ContentDraft.PostType.REEL,
-        language="en",
-        status=ContentDraft.Status.APPROVED,
-    )
-    draft.articles.add(article)
-    draft.media_assets.add(old_mp4)
-    sched = ScheduledPost(workspace=ws, draft=draft)
+    with patch("apps.core.security.socket.getaddrinfo", side_effect=_fake_getaddrinfo):
+        owner, ws = _make_workspace("Text-Only Gate WS")
+        article = _make_bbc_article(ws, text_only=True)
+        project, _, old_mp4, _ = _make_bbc_rendered_project(ws, article)
 
-    # 1. Old MP4 still attached to project (even WITHOUT invalidated_media_asset_ids) MUST be blocked
-    issues_old, _ = _validate_media_and_image_rights(sched, draft, [old_mp4], is_explicitly_approved=True)
-    assert any("unauthorized photograph" in i.lower() or "before text-only approval" in i.lower() for i in issues_old), issues_old
+        draft = ContentDraft.objects.create(
+            workspace=ws,
+            title="Energy Bill Reel",
+            post_type=ContentDraft.PostType.REEL,
+            language="en",
+            status=ContentDraft.Status.APPROVED,
+        )
+        draft.articles.add(article)
+        draft.media_assets.add(old_mp4)
+        sched = ScheduledPost(workspace=ws, draft=draft)
 
-    # 2. Simulate worker registering a fresh text-only MP4 and attaching it to the draft
-    job = AutomationJob.objects.create(
-        workspace=ws,
-        job_type=AutomationJob.JobType.RENDER_VIDEO,
-        status=AutomationJob.Status.LEASED,
-        payload={
-            "video_project_id": str(project.id),
-            "article_ids": [str(article.id)],
-            "target_draft_id": str(draft.id),
-            "text_only_approved": True,
-            "dry_run": True,
-        },
-        idempotency_key=f"rerender-{uuid.uuid4().hex[:8]}",
-        run_after=timezone.now(),
-    )
-    project.design_settings["requires_rerender"] = True
-    project.design_settings["text_only_approved"] = True
-    project.save(update_fields=["design_settings"])
+        # 1. Old MP4 still attached to project (even WITHOUT invalidated_media_asset_ids) MUST be blocked
+        issues_old, _ = _validate_media_and_image_rights(sched, draft, [old_mp4], is_explicitly_approved=True)
+        assert any("unauthorized photograph" in i.lower() or "before text-only approval" in i.lower() for i in issues_old), issues_old
 
-    worker_client = APIClient()
-    reg = worker_client.post(
-        f"/api/v1/automation/internal/jobs/{job.id}/register-media/",
-        {
-            "title": "Energy Bill Reel (Text-Only)",
-            "asset_type": "video",
-            "url": f"https://res.cloudinary.com/demo/video/upload/textonly_{uuid.uuid4().hex[:8]}.mp4",
-            "mime_type": "video/mp4",
-            "license_name": "Text-Only Graphic Reel (Modern News) / TTS: edge_tts",
-            "attribution_text": "BBC News | Mode: text_only_graphic",
-        },
-        format="json",
-        HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}",
-    )
-    assert reg.status_code == 201, reg.data
-    fresh_mp4 = MediaAsset.objects.get(id=reg.data["id"])
-
-    fresh_report = {
-        "text_only_mode": True,
-        "text_only_scenes": 1,
-        "images_rendered": 0,
-        "rights_pending_count": 0,
-        "image_diagnostics": [
-            {
-                "scene_index": 1,
-                "source_article_id": str(article.id),
-                "origin": "text_only_graphic",
-                "source_url": "",
-                "status": "text_only_approved",
-                "downloaded": False,
-                "rendered": False,
+        # 2. Simulate worker registering a fresh text-only MP4 and attaching it to the draft
+        job = AutomationJob.objects.create(
+            workspace=ws,
+            job_type=AutomationJob.JobType.RENDER_VIDEO,
+            status=AutomationJob.Status.LEASED,
+            payload={
+                "video_project_id": str(project.id),
+                "article_ids": [str(article.id)],
+                "target_draft_id": str(draft.id),
                 "text_only_approved": True,
-                "rights_status": "text_only_approved",
-                "photo_credit": "",
-            }
-        ],
-    }
-    draft_resp = worker_client.post(
-        f"/api/v1/automation/internal/jobs/{job.id}/create-draft/",
-        {
-            "title": "Energy Bill Reel",
-            "post_type": "reel",
-            "language": "en",
-            "article_ids": [str(article.id)],
-            "media_asset_ids": [str(fresh_mp4.id)],
-            "target_draft_id": str(draft.id),
-            "dry_run": True,
-            "ffprobe_report": fresh_report,
-        },
-        format="json",
-        HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}",
-    )
-    assert draft_resp.status_code == 201, draft_resp.data
-    assert draft_resp.data["draft_id"] == str(draft.id)
+                "dry_run": True,
+            },
+            idempotency_key=f"rerender-{uuid.uuid4().hex[:8]}",
+            run_after=timezone.now(),
+        )
+        project.design_settings["requires_rerender"] = True
+        project.design_settings["text_only_approved"] = True
+        project.save(update_fields=["design_settings"])
 
-    draft.refresh_from_db()
-    project.refresh_from_db()
-    assert list(draft.media_assets.values_list("id", flat=True)) == [fresh_mp4.id]
-    assert project.output_media_id == fresh_mp4.id
-    assert not project.design_settings.get("requires_rerender")
-    assert str(old_mp4.id) in (project.design_settings.get("invalidated_media_asset_ids") or [])
+        worker_client = APIClient()
+        reg = worker_client.post(
+            f"/api/v1/automation/internal/jobs/{job.id}/register-media/",
+            {
+                "title": "Energy Bill Reel (Text-Only)",
+                "asset_type": "video",
+                "url": f"https://res.cloudinary.com/demo/video/upload/textonly_{uuid.uuid4().hex[:8]}.mp4",
+                "mime_type": "video/mp4",
+                "license_name": "Text-Only Graphic Reel (Modern News) / TTS: edge_tts",
+                "attribution_text": "BBC News | Mode: text_only_graphic",
+            },
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}",
+        )
+        assert reg.status_code == 201, reg.data
+        fresh_mp4 = MediaAsset.objects.get(id=reg.data["id"])
 
-    # 3. Old invalidated MP4 MUST STILL be blocked even though project.output_media is now fresh_mp4
-    issues_stale, _ = _validate_media_and_image_rights(sched, draft, [old_mp4], is_explicitly_approved=True)
-    assert any("outdated video blocked" in i.lower() or "invalidated" in i.lower() for i in issues_stale), issues_stale
+        fresh_report = {
+            "text_only_mode": True,
+            "text_only_scenes": 1,
+            "images_rendered": 0,
+            "rights_pending_count": 0,
+            "image_diagnostics": [
+                {
+                    "scene_index": 1,
+                    "source_article_id": str(article.id),
+                    "origin": "text_only_graphic",
+                    "source_url": "",
+                    "status": "text_only_approved",
+                    "downloaded": False,
+                    "rendered": False,
+                    "text_only_approved": True,
+                    "rights_status": "text_only_approved",
+                    "photo_credit": "",
+                }
+            ],
+        }
+        draft_resp = worker_client.post(
+            f"/api/v1/automation/internal/jobs/{job.id}/create-draft/",
+            {
+                "title": "Energy Bill Reel",
+                "post_type": "reel",
+                "language": "en",
+                "article_ids": [str(article.id)],
+                "media_asset_ids": [str(fresh_mp4.id)],
+                "target_draft_id": str(draft.id),
+                "dry_run": True,
+                "ffprobe_report": fresh_report,
+            },
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}",
+        )
+        assert draft_resp.status_code == 201, draft_resp.data
+        assert draft_resp.data["draft_id"] == str(draft.id)
 
-    # 4. Fresh text-only MP4 passes image rights preflight cleanly
-    issues_fresh, media_ok = _validate_media_and_image_rights(sched, draft, [fresh_mp4], is_explicitly_approved=True)
-    assert media_ok is True, issues_fresh
-    assert issues_fresh == [], issues_fresh
+        draft.refresh_from_db()
+        project.refresh_from_db()
+        assert list(draft.media_assets.values_list("id", flat=True)) == [fresh_mp4.id]
+        assert project.output_media_id == fresh_mp4.id
+        assert not project.design_settings.get("requires_rerender")
+        assert str(old_mp4.id) in (project.design_settings.get("invalidated_media_asset_ids") or [])
+
+        # 3. Old invalidated MP4 MUST STILL be blocked even though project.output_media is now fresh_mp4
+        issues_stale, _ = _validate_media_and_image_rights(sched, draft, [old_mp4], is_explicitly_approved=True)
+        assert any("outdated video blocked" in i.lower() or "invalidated" in i.lower() for i in issues_stale), issues_stale
+
+        # 4. Fresh text-only MP4 passes image rights preflight cleanly
+        issues_fresh, media_ok = _validate_media_and_image_rights(sched, draft, [fresh_mp4], is_explicitly_approved=True)
+        assert media_ok is True, issues_fresh
+        assert issues_fresh == [], issues_fresh
 
 
 def test_video_worker_disables_all_downloads_and_og_lookups_for_text_only_scenes(tmp_path, monkeypatch):
