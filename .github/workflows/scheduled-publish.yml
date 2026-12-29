@@ -43,6 +43,6 @@ jobs:
           ENABLE_SCHEDULED_LIVE_PUBLISHING: ${{ secrets.ENABLE_SCHEDULED_LIVE_PUBLISHING || 'false' }}
           ALLOW_LIVE_PUBLISHING: ${{ secrets.ALLOW_LIVE_PUBLISHING || 'false' }}
           DRY_RUN: ${{ (((github.event_name == 'schedule' && secrets.ENABLE_SCHEDULED_LIVE_PUBLISHING == 'true' && secrets.ALLOW_LIVE_PUBLISHING == 'true') || (github.event_name == 'workflow_dispatch' && inputs.trigger_source == 'external_schedule' && inputs.dry_run == false && secrets.ENABLE_SCHEDULED_LIVE_PUBLISHING == 'true' && secrets.ALLOW_LIVE_PUBLISHING == 'true') || (github.event_name == 'workflow_dispatch' && inputs.trigger_source != 'external_schedule' && inputs.dry_run == false && secrets.ALLOW_LIVE_PUBLISHING == 'true'))) && 'false' || 'true' }}
-          MAX_PUBLISH_PER_RUN: "2"
+          MAX_PUBLISH_PER_RUN: "3"
         run: python workers/publishing_worker.py
 

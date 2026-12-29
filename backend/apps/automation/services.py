@@ -126,6 +126,36 @@ def claim_next_job(
                 job.last_error = "Exceeded maximum retry attempts."
                 job.save(update_fields=["status", "last_error", "updated_at"])
                 continue
+            if job.job_type == AutomationJob.JobType.PUBLISH_POST:
+                payload = dict(job.payload or {})
+                if payload.get("explicit_dry_run") is True:
+                    # Never promote or lease explicit manual/test dry-run jobs to a live worker.
+                    continue
+                if payload.get("dry_run") is not False or payload.get("live_publish_authorized") is not True:
+                    sched_id = str(payload.get("scheduled_post_id") or "").strip()
+                    if sched_id:
+                        from apps.publishing.models import ScheduledPost
+                        from apps.publishing.scheduler import (
+                            ensure_publish_job_for_scheduled_post,
+                            is_scheduled_live_env_allowed,
+                        )
+                        if is_scheduled_live_env_allowed():
+                            sched = ScheduledPost.objects.select_related(
+                                "workspace", "draft", "instagram_account"
+                            ).filter(id=sched_id, workspace_id=job.workspace_id).first()
+                            if sched:
+                                # Re-queue stale-leased dry-run jobs before syncing (dry_run never called Meta API).
+                                if job.status == AutomationJob.Status.LEASED:
+                                    job.status = AutomationJob.Status.QUEUED
+                                    job.lease_expires_at = None
+                                    job.save(update_fields=["status", "lease_expires_at", "updated_at"])
+                                ensure_publish_job_for_scheduled_post(sched, now=now, sync_existing=True)
+                                job.refresh_from_db(fields=["payload", "status", "run_after"])
+                                payload = dict(job.payload or {})
+                    if payload.get("dry_run") is not False or payload.get("live_publish_authorized") is not True:
+                        # Do not lease unpromoted/blocked dry-run jobs just to fail them with no_retry=True
+                        # or consume MAX_PUBLISH_PER_RUN slots ahead of authorized posts.
+                        continue
             job.status = AutomationJob.Status.LEASED
             job.worker_id = worker_id
             job.attempts += 1

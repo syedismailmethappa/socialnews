@@ -1725,66 +1725,24 @@ def execute_due_scheduled_publishes(
         .order_by("scheduled_for")[:30]
     )
 
-    # Map automated ScheduledPosts to their DailyReelSlot cycle group.
-    slot_by_sched_id: dict[Any, DailyReelSlot] = {}
-    if all_due:
-        for sl in DailyReelSlot.objects.filter(scheduled_post_id__in=[s.id for s in all_due]):
-            slot_by_sched_id[sl.scheduled_post_id] = sl
+    from apps.publishing.scheduler import skip_stale_missed_cycles
 
-    ws_cycles: dict[Any, list[tuple[date, int]]] = {}
-    for sched in all_due:
-        sl = slot_by_sched_id.get(sched.id)
-        if not sl:
-            continue
-        key = (sl.slot_date_ist, sl.cycle_index)
-        bucket = ws_cycles.setdefault(sched.workspace_id, [])
-        if key not in bucket:
-            bucket.append(key)
-
-    allowed_cycles_by_ws: dict[Any, set[tuple[date, int]]] = {}
-    for ws_id, keys in ws_cycles.items():
-        # Sort newest first and permit at most max_missed_cycles_per_tick (default 1) cycle per tick.
-        keys.sort(reverse=True)
-        ws_obj = next((s.workspace for s in all_due if s.workspace_id == ws_id), None)
-        ws_cap = int(getattr(ws_obj, "max_missed_cycles_per_tick", max_missed_cycles) or max_missed_cycles)
-        cap = max(1, min(ws_cap, 2))
-        allowed_cycles_by_ws[ws_id] = set(keys[:cap])
-
-    eligible_to_publish: list[ScheduledPost] = []
-    for sched in all_due:
-        sl = slot_by_sched_id.get(sched.id)
-        if sl is not None:
-            key = (sl.slot_date_ist, sl.cycle_index)
-            if key not in allowed_cycles_by_ws.get(sched.workspace_id, set()):
-                # Stale missed cycle: skip cleanly so multiple missed batches are never published at once.
-                sl.status = DailyReelSlot.Status.SKIPPED
-                sl.skip_or_error_reason = (
-                    "Skipped stale missed cycle to prevent publishing multiple missed batches at once."
-                )
-                sl.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
-                sched.status = ContentDraft.Status.CANCELLED
-                sched.last_error = sl.skip_or_error_reason
-                sched.save(update_fields=["status", "last_error", "updated_at"])
-                AutomationJob.objects.filter(
-                    idempotency_key=f"pub:{sched.id}",
-                    status=AutomationJob.Status.QUEUED,
-                ).update(
-                    status=AutomationJob.Status.CANCELLED,
-                    last_error=sl.skip_or_error_reason[:1000],
-                    updated_at=check_now,
-                )
-                report["skipped_count"] += 1
-                report["skipped_stale_cycles"] += 1
-                report["results"].append(
-                    {
-                        "scheduled_post_id": str(sched.id),
-                        "action": "skipped_stale_cycle",
-                        "reason": sl.skip_or_error_reason,
-                        "retryable": False,
-                    }
-                )
-                continue
-        eligible_to_publish.append(sched)
+    eligible_to_publish, skipped_stale = skip_stale_missed_cycles(
+        all_due,
+        now=check_now,
+        max_missed_cycles_default=max_missed_cycles,
+    )
+    for sched, stale_reason in skipped_stale:
+        report["skipped_count"] += 1
+        report["skipped_stale_cycles"] += 1
+        report["results"].append(
+            {
+                "scheduled_post_id": str(sched.id),
+                "action": "skipped_stale_cycle",
+                "reason": stale_reason,
+                "retryable": False,
+            }
+        )
 
     for sched in eligible_to_publish[:run_limit]:
         pub_job = AutomationJob.objects.filter(idempotency_key=f"pub:{sched.id}").first()

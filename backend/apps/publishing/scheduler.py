@@ -290,9 +290,85 @@ def ensure_publish_job_for_scheduled_post(
         return job, False, blockers
 
 
-def sync_due_scheduled_publish_jobs(*, now: datetime | None = None, limit: int = 25, only_scheduled_id: str | None = None) -> dict[str, int]:
+def skip_stale_missed_cycles(
+    due_posts: list[ScheduledPost],
+    *,
+    now: datetime,
+    max_missed_cycles_default: int = 1,
+) -> tuple[list[ScheduledPost], list[tuple[ScheduledPost, str]]]:
+    """
+    Filter due ScheduledPost rows so multiple missed automated DailyReelSlot cycles
+    are never published at once. Keeps only the newest `max_missed_cycles_per_tick`
+    cycle(s) per workspace (default 1) and cancels older stale missed cycle slots,
+    schedules, and queued publish_post jobs.
+
+    Manually scheduled posts (not linked to a DailyReelSlot) are always preserved.
+    Returns (eligible_posts, skipped_entries).
+    """
+    if not due_posts:
+        return [], []
+
+    check_now = now if timezone.is_aware(now) else timezone.make_aware(now, dt_timezone.utc)
+    check_now = check_now.astimezone(dt_timezone.utc)
+
+    slot_by_sched_id: dict[Any, DailyReelSlot] = {
+        sl.scheduled_post_id: sl
+        for sl in DailyReelSlot.objects.filter(scheduled_post_id__in=[s.id for s in due_posts])
+    }
+    if not slot_by_sched_id:
+        return list(due_posts), []
+
+    ws_cycles: dict[Any, list[tuple[Any, int]]] = {}
+    for sched in due_posts:
+        sl = slot_by_sched_id.get(sched.id)
+        if not sl:
+            continue
+        key = (sl.slot_date_ist, sl.cycle_index)
+        bucket = ws_cycles.setdefault(sched.workspace_id, [])
+        if key not in bucket:
+            bucket.append(key)
+
+    allowed_cycles_by_ws: dict[Any, set[tuple[Any, int]]] = {}
+    for ws_id, keys in ws_cycles.items():
+        keys.sort(reverse=True)
+        ws_obj = next((s.workspace for s in due_posts if s.workspace_id == ws_id), None)
+        ws_cap = int(getattr(ws_obj, "max_missed_cycles_per_tick", max_missed_cycles_default) or max_missed_cycles_default)
+        cap = max(1, min(ws_cap, 2))
+        allowed_cycles_by_ws[ws_id] = set(keys[:cap])
+
+    eligible: list[ScheduledPost] = []
+    skipped: list[tuple[ScheduledPost, str]] = []
+    stale_reason = "Skipped stale missed cycle to prevent publishing multiple missed batches at once."
+    for sched in due_posts:
+        sl = slot_by_sched_id.get(sched.id)
+        if sl is not None:
+            key = (sl.slot_date_ist, sl.cycle_index)
+            if key not in allowed_cycles_by_ws.get(sched.workspace_id, set()):
+                sl.status = DailyReelSlot.Status.SKIPPED
+                sl.skip_or_error_reason = stale_reason
+                sl.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
+                sched.status = ContentDraft.Status.CANCELLED
+                sched.last_error = stale_reason
+                sched.save(update_fields=["status", "last_error", "updated_at"])
+                AutomationJob.objects.filter(
+                    idempotency_key=f"pub:{sched.id}",
+                    status=AutomationJob.Status.QUEUED,
+                ).update(
+                    status=AutomationJob.Status.CANCELLED,
+                    last_error=stale_reason[:1000],
+                    updated_at=check_now,
+                )
+                skipped.append((sched, stale_reason))
+                continue
+        eligible.append(sched)
+    return eligible, skipped
+
+
+def sync_due_scheduled_publish_jobs(*, now: datetime | None = None, limit: int = 100, only_scheduled_id: str | None = None) -> dict[str, int]:
     """
     Materialize and safely promote publish_post AutomationJobs for due ScheduledPost records.
+    Skips stale missed automated cycles (keeping only the newest eligible cycle per workspace)
+    so older missed slots are never automatically republished or starve the current cycle.
     Never creates or promotes live jobs unless all backend env, eligibility, editorial approval,
     image rights, rolling 24/7 safeguard, reconciliation, and daily quota gates pass.
     Never publishes before scheduled_for (UTC). Never flips explicit dry-run jobs.
@@ -313,12 +389,23 @@ def sync_due_scheduled_publish_jobs(*, now: datetime | None = None, limit: int =
         qs = qs.filter(id=only_scheduled_id)
     due_posts = list(qs[: max(1, limit)])
 
+    skipped_stale_count = 0
+    if not only_scheduled_id and due_posts:
+        max_missed_default = max(1, min(2, int(getattr(settings, "MAX_MISSED_CYCLES_PER_TICK", 1) or 1)))
+        due_posts, skipped_stale = skip_stale_missed_cycles(
+            due_posts,
+            now=check_now,
+            max_missed_cycles_default=max_missed_default,
+        )
+        skipped_stale_count = len(skipped_stale)
+
     stats = {
         "due_checked": len(due_posts),
         "jobs_created": 0,
         "jobs_promoted": 0,
         "jobs_live_ready": 0,
         "jobs_blocked": 0,
+        "skipped_stale_cycles": skipped_stale_count,
     }
     for sched in due_posts:
         prev_job = AutomationJob.objects.filter(idempotency_key=f"pub:{sched.id}").first()

@@ -307,8 +307,15 @@ def run_worker(client: Any | None = None, environ: Mapping[str, str] | None = No
             active_client.complete(job_id, succeeded=False, error=clean_exc)
             stats["failed"] += 1
 
-        if stats["processed"] >= max_publish:
+        live_attempts = stats["published"] + stats["failed"]
+        if live_attempts >= max_publish:
             _log_safe(f"[LIVE] Reached MAX_PUBLISH_PER_RUN={max_publish}; stopping run.", secret_token)
+            break
+        if stats["processed"] >= max_publish * 3 + 5:
+            _log_safe(
+                f"[LIVE] Reached safety processing ceiling ({stats['processed']}); stopping run.",
+                secret_token,
+            )
             break
 
     return stats
