@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from datetime import date, datetime, timedelta, timezone as dt_timezone
+from datetime import datetime, timedelta, timezone as dt_timezone
 from unittest.mock import patch
 
 import pytest
@@ -31,7 +31,7 @@ from apps.publishing.daily_reels import (
     prepare_cycle_content,
     select_batch_articles,
 )
-from apps.publishing.models import ContentDraft, DailyReelSlot
+from apps.publishing.models import DailyReelSlot
 from apps.sources.models import NewsSource
 from apps.workspaces.models import BrandKit, Workspace, WorkspaceMember
 
@@ -76,7 +76,7 @@ def _make_article(
     *,
     published_at: datetime,
     rank_score: float = 50.0,
-    rights_status: str = NewsArticle.ImageRightsStatus.AUTHORIZED,
+    rights_status: str = NewsArticle.ImageRightsStatus.APPROVED,
     image_url: str = "https://images.example.org/licensed-photo.jpg",
     title: str | None = None,
     verification_status: str = NewsArticle.VerificationStatus.MULTIPLE_SOURCES,
@@ -84,8 +84,10 @@ def _make_article(
     is_sensitive: bool = False,
     is_duplicate: bool = False,
     text_only_approved: bool = False,
+    approved_by: User | None = None,
 ) -> NewsArticle:
     clean_title = title or f"Verified Story {idx} About Infrastructure"
+    is_rights_approved = rights_status == NewsArticle.ImageRightsStatus.APPROVED
     return NewsArticle.objects.create(
         workspace=ws,
         primary_source=src,
@@ -104,7 +106,12 @@ def _make_article(
         is_duplicate=is_duplicate,
         image_url=image_url,
         image_rights_status=rights_status,
-        image_license_name="CC BY 4.0" if rights_status == NewsArticle.ImageRightsStatus.AUTHORIZED else "",
+        image_license="CC BY 4.0" if is_rights_approved else "",
+        image_license_type="cc_by" if is_rights_approved else "",
+        image_credit="Verified Wire" if is_rights_approved else "",
+        image_permission_evidence="https://example.org/license/cc-by-4.0" if is_rights_approved else "",
+        image_rights_approved_by=(approved_by or ws.owner) if is_rights_approved else None,
+        image_rights_approved_at=published_at if is_rights_approved else None,
         text_only_approved=text_only_approved,
     )
 
@@ -140,7 +147,7 @@ def test_select_batch_articles_scans_beyond_80_and_skips_expired_daily_selection
         999,
         published_at=now_utc - timedelta(hours=40),
         rank_score=100.0,
-        rights_status=NewsArticle.ImageRightsStatus.AUTHORIZED,
+        rights_status=NewsArticle.ImageRightsStatus.APPROVED,
     )
     DailyNewsSelection.objects.create(
         workspace=ws,
@@ -169,7 +176,7 @@ def test_select_batch_articles_scans_beyond_80_and_skips_expired_daily_selection
             116 + j,
             published_at=now_utc - timedelta(hours=2, minutes=j),
             rank_score=float(10 - j),
-            rights_status=NewsArticle.ImageRightsStatus.AUTHORIZED,
+            rights_status=NewsArticle.ImageRightsStatus.APPROVED,
         )
         for j in range(4)
     ]
@@ -216,7 +223,7 @@ def test_prepare_cycle_content_marks_overdue_2010_skipped_and_prepares_2205_2210
             i,
             published_at=prep_now - timedelta(minutes=20 + i),
             rank_score=float(90 - i),
-            rights_status=NewsArticle.ImageRightsStatus.AUTHORIZED,
+            rights_status=NewsArticle.ImageRightsStatus.APPROVED,
         )
         for i in range(4)
     ]
@@ -279,7 +286,7 @@ def test_prepare_cycle_content_retries_past_four_failed_candidates_and_prefers_e
             i,
             published_at=prep_now - timedelta(minutes=10 + i),
             rank_score=float(100 - i),
-            rights_status=NewsArticle.ImageRightsStatus.AUTHORIZED,
+            rights_status=NewsArticle.ImageRightsStatus.APPROVED,
         )
         bad_ids.add(art.id)
 
@@ -290,7 +297,7 @@ def test_prepare_cycle_content_retries_past_four_failed_candidates_and_prefers_e
         99,
         published_at=prep_now - timedelta(hours=3),
         rank_score=10.0,
-        rights_status=NewsArticle.ImageRightsStatus.AUTHORIZED,
+        rights_status=NewsArticle.ImageRightsStatus.APPROVED,
     )
     _make_clean_tamil_summary(clean_alt)
 
