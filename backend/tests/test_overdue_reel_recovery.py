@@ -579,7 +579,7 @@ def test_safeguards_still_block_rights_pending_sensitive_explicit_dry_run_and_da
 
 @pytest.mark.django_db
 @override_settings(
-    INTERNAL_WORKER_TOKEN=WORKER_TOKEN,
+    WORKER_SERVICE_TOKEN=WORKER_TOKEN,
     AUTOMATION_ENABLED=True,
     ROLLING_24_7_NEWS=True,
     DRY_RUN=False,
