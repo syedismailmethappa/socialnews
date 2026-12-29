@@ -28,6 +28,8 @@ const OAUTH_ERROR_MESSAGES: Record<string, string> = {
     'The authorized Instagram account does not match your connected workspace account. Existing connection and token were preserved.',
   permissions_unverified:
     'Meta permissions could not be verified. Existing connection and token were preserved.',
+  token_persistence_failed:
+    'Unable to securely save the new Instagram token. Existing connection and token were preserved.',
 };
 
 export function InstagramPage() {

@@ -629,7 +629,12 @@ class InstagramGraphClient:
     def refresh_long_lived_token(self) -> str:
         """Refresh Instagram Login long-lived token (60 days validity)."""
         if self.account.login_mode != InstagramAccount.LoginMode.INSTAGRAM_LOGIN:
-            raise InstagramAPIError("Token refresh endpoint applies to Instagram Login tokens.", recoverable=False)
+            raise InstagramAPIError(
+                "Token refresh endpoint applies only to Instagram Login tokens. "
+                "Facebook Login and Unified Login System User tokens do not use legacy "
+                "ig_refresh_token or fb_exchange_token refresh endpoints.",
+                recoverable=False,
+            )
         try:
             res = requests.get(
                 "https://graph.instagram.com/refresh_access_token",

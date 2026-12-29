@@ -539,7 +539,10 @@ def test_unified_login_reauth_verifies_app_ownership_account_and_insights():
     existing = _make_existing_account(ws, ig_user_id="1784140099999")
     raw_state, state_obj = _create_state(user, ws, login_mode=InstagramAccount.LoginMode.FACEBOOK_LOGIN)
 
+    called_urls: list[str] = []
+
     def _mock_get(url, *args, **kwargs):
+        called_urls.append(url)
         if url.endswith("/oauth/access_token"):
             # Unified Login SUAT often omits expires_in
             return _make_response(200, {"access_token": NEW_FB_TOKEN})
@@ -562,29 +565,9 @@ def test_unified_login_reauth_verifies_app_ownership_account_and_insights():
                     }
                 },
             )
-        if url.endswith("/me/accounts"):
-            return _make_response(
-                200,
-                {
-                    "data": [
-                        {"id": "other_page", "instagram_business_account": {"id": "1784140000001", "username": "other"}},
-                        {"id": "page_123", "instagram_business_account": {"id": existing.ig_user_id, "username": "ismanews.tamil"}},
-                    ]
-                },
-            )
-        if url.endswith("/me/permissions"):
-            return _make_response(
-                200,
-                {
-                    "data": [
-                        {"permission": "instagram_basic", "status": "granted"},
-                        {"permission": "instagram_content_publish", "status": "granted"},
-                        {"permission": "instagram_manage_insights", "status": "granted"},
-                        {"permission": "pages_show_list", "status": "granted"},
-                        {"permission": "pages_read_engagement", "status": "granted"},
-                    ]
-                },
-            )
+        if url.endswith(f"/{existing.ig_user_id}"):
+            assert kwargs.get("headers", {}).get("Authorization") == f"Bearer {NEW_FB_TOKEN}"
+            return _make_response(200, {"id": existing.ig_user_id, "username": "ismanews.tamil"})
         raise AssertionError(f"Unexpected GET URL: {url}")
 
     client = APIClient()
@@ -592,6 +575,8 @@ def test_unified_login_reauth_verifies_app_ownership_account_and_insights():
         resp = client.get(f"/api/v1/instagram/callback/?code={AUTH_CODE}&state={raw_state}")
 
     assert resp.status_code == 302
+    assert not any(u.endswith("/me/accounts") for u in called_urls)
+    assert not any(u.endswith("/me/permissions") for u in called_urls)
     qs = parse_qs(urlparse(resp["Location"]).query)
     assert qs["instagram"] == ["connected"]
     assert qs["insights"] == ["granted"]
@@ -605,6 +590,7 @@ def test_unified_login_reauth_verifies_app_ownership_account_and_insights():
 
     existing.refresh_from_db()
     assert existing.login_mode == InstagramAccount.LoginMode.FACEBOOK_LOGIN
+    assert existing.page_id == "page_123"
     assert existing.get_access_token() == NEW_FB_TOKEN
     assert existing.token_expires_at is None
     assert existing.can_publish is True
@@ -756,4 +742,226 @@ def test_unified_login_rejects_missing_or_wrong_asset_insights_and_preserves_exi
     assert existing.get_access_token() == EXISTING_TOKEN
     assert existing.can_publish is True
     assert existing.granted_scopes == orig_scopes
+
+
+@pytest.mark.django_db
+@override_settings(**_oauth_settings(INSTAGRAM_CONFIG_ID=UNIFIED_CONFIG_ID))
+def test_unified_login_system_user_falls_back_to_assigned_ig_accounts_when_legacy_edges_fail():
+    user, ws = _setup_workspace()
+    existing = _make_existing_account(ws, ig_user_id="1784140099999")
+    raw_state, _ = _create_state(user, ws, login_mode=InstagramAccount.LoginMode.FACEBOOK_LOGIN)
+    called_urls: list[str] = []
+
+    def _mock_get(url, *args, **kwargs):
+        called_urls.append(url)
+        if url.endswith("/oauth/access_token"):
+            return _make_response(200, {"access_token": NEW_FB_TOKEN})
+        if url.endswith("/debug_token"):
+            return _make_response(
+                200,
+                {
+                    "data": {
+                        "app_id": "1234567890",
+                        "type": "SYSTEM_USER",
+                        "is_valid": True,
+                        "expires_at": 0,
+                        "scopes": ["instagram_basic"],
+                        "granular_scopes": [
+                            {"scope": "instagram_content_publish", "target_ids": [existing.ig_user_id]},
+                            {"scope": "instagram_manage_insights", "target_ids": [existing.ig_user_id]},
+                        ],
+                    }
+                },
+            )
+        if url.endswith(f"/{existing.ig_user_id}"):
+            return _make_response(400, {"error": {"type": "GraphMethodException", "code": 100, "error_subcode": 33}})
+        if url.endswith("/me/assigned_instagram_accounts"):
+            return _make_response(200, {"data": [{"id": existing.ig_user_id, "username": "ismanews.tamil"}]})
+        if url.endswith("/me/accounts") or url.endswith("/me/permissions"):
+            raise AssertionError(f"Legacy endpoint should not be called for SYSTEM_USER: {url}")
+        raise AssertionError(f"Unexpected GET URL: {url}")
+
+    client = APIClient()
+    with patch("apps.instagram.urls.requests.get", side_effect=_mock_get):
+        resp = client.post(
+            "/api/v1/instagram/callback/",
+            {"code": AUTH_CODE, "state": raw_state},
+            format="json",
+        )
+
+    assert resp.status_code == 200, resp.data
+    assert resp.data["oauth_flow"] == "unified_login"
+    assert resp.data["token_type"] == "SYSTEM_USER"
+    assert resp.data["has_insights_permission"] is True
+    assert resp.data["has_publish_permission"] is True
+    assert any(u.endswith("/me/assigned_instagram_accounts") for u in called_urls)
+    existing.refresh_from_db()
+    assert existing.get_access_token() == NEW_FB_TOKEN
+    assert existing.page_id == "page_123"
+
+
+@pytest.mark.django_db
+@override_settings(**_oauth_settings(INSTAGRAM_CONFIG_ID=UNIFIED_CONFIG_ID))
+def test_unified_login_retries_once_without_redirect_uri_only_on_subcode_36008():
+    user, ws = _setup_workspace()
+    existing = _make_existing_account(ws, ig_user_id="1784140099999")
+    raw_state, _ = _create_state(user, ws, login_mode=InstagramAccount.LoginMode.FACEBOOK_LOGIN)
+    exchange_calls: list[dict] = []
+
+    def _mock_get(url, *args, **kwargs):
+        if url.endswith("/oauth/access_token"):
+            params = dict(kwargs.get("params") or {})
+            exchange_calls.append(params)
+            if len(exchange_calls) == 1:
+                assert "redirect_uri" in params
+                return _make_response(
+                    400,
+                    {
+                        "error": {
+                            "type": "OAuthException",
+                            "code": 100,
+                            "error_subcode": 36008,
+                            "message": f"secret-message-{AUTH_CODE}",
+                        }
+                    },
+                )
+            assert "redirect_uri" not in params
+            return _make_response(200, {"access_token": NEW_FB_TOKEN})
+        if url.endswith("/debug_token"):
+            return _make_response(
+                200,
+                {
+                    "data": {
+                        "app_id": "1234567890",
+                        "type": "SYSTEM_USER",
+                        "is_valid": True,
+                        "expires_at": 0,
+                        "scopes": ["instagram_basic"],
+                        "granular_scopes": [
+                            {"scope": "instagram_content_publish", "target_ids": [existing.ig_user_id]},
+                            {"scope": "instagram_manage_insights", "target_ids": [existing.ig_user_id]},
+                        ],
+                    }
+                },
+            )
+        if url.endswith(f"/{existing.ig_user_id}"):
+            return _make_response(200, {"id": existing.ig_user_id, "username": "ismanews.tamil"})
+        raise AssertionError(f"Unexpected GET URL: {url}")
+
+    client = APIClient()
+    with patch("apps.instagram.urls.requests.get", side_effect=_mock_get):
+        resp = client.get(f"/api/v1/instagram/callback/?code={AUTH_CODE}&state={raw_state}")
+
+    assert resp.status_code == 302
+    assert len(exchange_calls) == 2
+    existing.refresh_from_db()
+    assert existing.get_access_token() == NEW_FB_TOKEN
+
+
+@pytest.mark.django_db
+@override_settings(**_oauth_settings(INSTAGRAM_CONFIG_ID=UNIFIED_CONFIG_ID))
+def test_unified_login_non_36008_exchange_error_does_not_retry_and_logs_sanitized_metadata(caplog):
+    user, ws = _setup_workspace()
+    existing = _make_existing_account(ws)
+    raw_state, _ = _create_state(user, ws, login_mode=InstagramAccount.LoginMode.FACEBOOK_LOGIN)
+    raw_meta_msg = f"Meta raw diagnostic {AUTH_CODE} super-secret-app-secret"
+
+    client = APIClient()
+    with caplog.at_level("WARNING", logger="apps.instagram.urls"):
+        with patch(
+            "apps.instagram.urls.requests.get",
+            return_value=_make_response(
+                400,
+                {
+                    "error": {
+                        "type": "OAuthException",
+                        "code": 190,
+                        "error_subcode": 463,
+                        "message": raw_meta_msg,
+                    }
+                },
+            ),
+        ) as mock_get:
+            resp = client.get(f"/api/v1/instagram/callback/?code={AUTH_CODE}&state={raw_state}")
+
+    assert resp.status_code == 400
+    assert resp.data["error"] == "exchange_failed"
+    assert mock_get.call_count == 1
+    log_text = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "stage=code_exchange" in log_text
+    assert "flow=unified_login" in log_text
+    assert "http_status=400" in log_text
+    assert "meta_code=190" in log_text
+    assert "meta_subcode=463" in log_text
+    for forbidden in (AUTH_CODE, "super-secret-app-secret", EXISTING_TOKEN, NEW_FB_TOKEN, raw_meta_msg):
+        assert forbidden not in log_text
+    existing.refresh_from_db()
+    assert existing.get_access_token() == EXISTING_TOKEN
+
+
+@pytest.mark.django_db
+@override_settings(**_oauth_settings(INSTAGRAM_CONFIG_ID=UNIFIED_CONFIG_ID))
+def test_token_persistence_failure_returns_500_and_preserves_existing_token(caplog):
+    user, ws = _setup_workspace()
+    existing = _make_existing_account(ws, ig_user_id="1784140099999")
+    orig_scopes = list(existing.granted_scopes)
+    raw_state, _ = _create_state(user, ws, login_mode=InstagramAccount.LoginMode.FACEBOOK_LOGIN)
+
+    def _mock_get(url, *args, **kwargs):
+        if url.endswith("/oauth/access_token"):
+            return _make_response(200, {"access_token": NEW_FB_TOKEN})
+        if url.endswith("/debug_token"):
+            return _make_response(
+                200,
+                {
+                    "data": {
+                        "app_id": "1234567890",
+                        "type": "SYSTEM_USER",
+                        "is_valid": True,
+                        "expires_at": 0,
+                        "scopes": ["instagram_basic"],
+                        "granular_scopes": [
+                            {"scope": "instagram_content_publish", "target_ids": [existing.ig_user_id]},
+                            {"scope": "instagram_manage_insights", "target_ids": [existing.ig_user_id]},
+                        ],
+                    }
+                },
+            )
+        if url.endswith(f"/{existing.ig_user_id}"):
+            return _make_response(200, {"id": existing.ig_user_id, "username": "ismanews.tamil"})
+        raise AssertionError(f"Unexpected GET URL: {url}")
+
+    client = APIClient()
+    with caplog.at_level("WARNING", logger="apps.instagram.urls"):
+        with patch("apps.instagram.urls.requests.get", side_effect=_mock_get), patch(
+            "apps.instagram.urls.encrypt_secret",
+            side_effect=ValueError(f"encryption failed for {NEW_FB_TOKEN}"),
+        ):
+            resp = client.get(f"/api/v1/instagram/callback/?code={AUTH_CODE}&state={raw_state}")
+
+    assert resp.status_code == 500
+    assert resp.data["error"] == "token_persistence_failed"
+    log_text = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "stage=token_persistence" in log_text
+    assert "exc=ValueError" in log_text
+    assert NEW_FB_TOKEN not in log_text
+    existing.refresh_from_db()
+    assert existing.get_access_token() == EXISTING_TOKEN
+    assert existing.can_publish is True
+    assert existing.granted_scopes == orig_scopes
+
+
+@pytest.mark.django_db
+def test_refresh_long_lived_token_rejects_facebook_and_system_user_tokens():
+    from apps.instagram.client import InstagramAPIError, InstagramGraphClient
+
+    _, ws = _setup_workspace()
+    acc = _make_existing_account(ws, login_mode=InstagramAccount.LoginMode.FACEBOOK_LOGIN)
+    with patch("apps.instagram.client.requests.get") as mock_get:
+        with pytest.raises(InstagramAPIError) as exc_info:
+            InstagramGraphClient(acc).refresh_long_lived_token()
+    assert "System User" in str(exc_info.value)
+    assert exc_info.value.recoverable is False
+    mock_get.assert_not_called()
+
 
