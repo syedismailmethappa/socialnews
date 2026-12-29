@@ -714,23 +714,179 @@ function mapApiNotification(raw: Record<string, unknown>): NotificationItem {
   };
 }
 
+function toNullableNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value;
+  }
+  return null;
+}
+
+function mapApiPermissions(raw: unknown): AnalyticsOverview['permissions'] {
+  if (!raw || typeof raw !== 'object') return null;
+  const p = raw as Record<string, unknown>;
+  return {
+    accountConnected: Boolean(p.account_connected),
+    loginMode: String(p.login_mode || ''),
+    grantedScopes: Array.isArray(p.granted_scopes) ? p.granted_scopes.map(String) : [],
+    requiredInsightsScope: String(p.required_insights_scope || ''),
+    missingScopes: Array.isArray(p.missing_scopes) ? p.missing_scopes.map(String) : [],
+    hasInsightsPermission: Boolean(p.has_insights_permission),
+    reauthRequired: Boolean(p.reauth_required),
+    recommendedScopes: Array.isArray(p.recommended_scopes) ? p.recommended_scopes.map(String) : [],
+    preservedPublishingScopes: Array.isArray(p.preserved_publishing_scopes)
+      ? p.preserved_publishing_scopes.map(String)
+      : [],
+    reason: String(p.reason || ''),
+  };
+}
+
+function mapApiMediaPerformanceItem(raw: Record<string, unknown>): AnalyticsOverview['mediaPerformance'][number] {
+  const statusRaw = String(raw.status || 'unavailable');
+  const status =
+    statusRaw === 'available' ||
+    statusRaw === 'partial' ||
+    statusRaw === 'missing_media_id'
+      ? statusRaw
+      : 'unavailable';
+  return {
+    publishedPostId: String(raw.published_post_id || ''),
+    draftId: raw.draft_id ? String(raw.draft_id) : null,
+    title: String(raw.title || 'Instagram Post'),
+    postType: String(raw.post_type || 'image'),
+    igMediaId: String(raw.ig_media_id || ''),
+    permalink: String(raw.permalink || ''),
+    publishedAt: raw.published_at ? String(raw.published_at) : null,
+    snapshotDate: raw.snapshot_date ? String(raw.snapshot_date) : null,
+    syncedAt: raw.synced_at ? String(raw.synced_at) : null,
+    views: toNullableNumber(raw.views),
+    reach: toNullableNumber(raw.reach),
+    likes: toNullableNumber(raw.likes),
+    comments: toNullableNumber(raw.comments),
+    saves: toNullableNumber(raw.saves),
+    shares: toNullableNumber(raw.shares),
+    engagementTotal: toNullableNumber(raw.engagement_total),
+    engagementRate: toNullableNumber(raw.engagement_rate),
+    unavailableMetrics: Array.isArray(raw.unavailable_metrics)
+      ? raw.unavailable_metrics.map(String)
+      : [],
+    status,
+    reason: String(raw.reason || ''),
+  };
+}
+
 function mapApiAnalytics(raw: Record<string, unknown>): AnalyticsOverview {
   const snapshots = Array.isArray(raw.snapshots) ? (raw.snapshots as Record<string, unknown>[]) : [];
+  const topReels = Array.isArray(raw.top_reels) ? (raw.top_reels as Record<string, unknown>[]) : [];
+  const mediaPerf = Array.isArray(raw.media_performance)
+    ? (raw.media_performance as Record<string, unknown>[])
+    : [];
+  const acctRaw =
+    raw.account_insights && typeof raw.account_insights === 'object'
+      ? (raw.account_insights as Record<string, unknown>)
+      : null;
+  const sumRaw =
+    raw.summary && typeof raw.summary === 'object'
+      ? (raw.summary as Record<string, unknown>)
+      : null;
+  const dfRaw =
+    raw.date_filter && typeof raw.date_filter === 'object'
+      ? (raw.date_filter as Record<string, unknown>)
+      : null;
+  const srRaw =
+    raw.sync_result && typeof raw.sync_result === 'object'
+      ? (raw.sync_result as Record<string, unknown>)
+      : null;
+
   return {
     publishedPosts: Number(raw.published_posts || 0),
+    publishedReelsCount: Number(raw.published_reels_count || 0),
+    publishedImagesCount: Number(raw.published_images_count || 0),
+    publishedWithMediaIdCount: Number(raw.published_with_media_id_count || 0),
     failedPosts: Number(raw.failed_posts || 0),
     collectedArticles: Number(raw.collected_articles || 0),
+    collectedTodayIst: Number(raw.collected_today_ist || 0),
     insightsAvailable: Boolean(raw.insights_available),
+    insightsStatus: String(raw.insights_status || 'not_synced'),
+    insightsReason: String(raw.insights_reason || ''),
+    rateLimited: Boolean(raw.rate_limited),
+    lastSyncedAt: raw.last_synced_at ? String(raw.last_synced_at) : null,
+    cached: Boolean(raw.cached),
+    accountConnected: Boolean(raw.account_connected),
+    accountUsername: String(raw.account_username || ''),
+    accountLoginMode: String(raw.account_login_mode || ''),
+    accountStatus: String(raw.account_status || 'disconnected'),
+    permissions: mapApiPermissions(raw.permissions),
+    accountInsights: acctRaw
+      ? {
+          snapshotDate: acctRaw.snapshot_date ? String(acctRaw.snapshot_date) : null,
+          updatedAt: acctRaw.updated_at ? String(acctRaw.updated_at) : null,
+          reach: toNullableNumber(acctRaw.reach),
+          views: toNullableNumber(acctRaw.views),
+          followersCount: toNullableNumber(acctRaw.followers_count),
+          unavailableReason: String(acctRaw.unavailable_reason || ''),
+        }
+      : null,
+    summary: sumRaw
+      ? {
+          totalViews: toNullableNumber(sumRaw.total_views),
+          reelViews: toNullableNumber(sumRaw.reel_views),
+          totalReach: toNullableNumber(sumRaw.total_reach),
+          totalLikes: toNullableNumber(sumRaw.total_likes),
+          totalComments: toNullableNumber(sumRaw.total_comments),
+          totalSaves: toNullableNumber(sumRaw.total_saves),
+          totalShares: toNullableNumber(sumRaw.total_shares),
+          totalEngagement: toNullableNumber(sumRaw.total_engagement),
+          engagementRate: toNullableNumber(sumRaw.engagement_rate),
+          postsInRange: Number(sumRaw.posts_in_range || 0),
+          postsWithInsights: Number(sumRaw.posts_with_insights || 0),
+        }
+      : null,
+    topReels: topReels.map(mapApiMediaPerformanceItem),
+    mediaPerformance: mediaPerf.map(mapApiMediaPerformanceItem),
     snapshots: snapshots.map((s) => ({
       snapshotDate: String(s.snapshot_date || ''),
-      reach: Number(s.reach || 0),
-      views: Number(s.views || 0),
-      likes: Number(s.likes || 0),
-      comments: Number(s.comments || 0),
-      shares: Number(s.shares || 0),
-      saves: Number(s.saves || 0),
-      followersCount: Number(s.followers_count || 0),
+      reach: toNullableNumber(s.reach),
+      views: toNullableNumber(s.views),
+      likes: toNullableNumber(s.likes),
+      comments: toNullableNumber(s.comments),
+      shares: toNullableNumber(s.shares),
+      saves: toNullableNumber(s.saves),
+      followersCount: toNullableNumber(s.followers_count),
     })),
+    dateFilter: dfRaw
+      ? {
+          days: toNullableNumber(dfRaw.days),
+          startDate: dfRaw.start_date ? String(dfRaw.start_date) : null,
+          endDate: dfRaw.end_date ? String(dfRaw.end_date) : null,
+          postType: String(dfRaw.post_type || 'all'),
+        }
+      : null,
+    syncResult: srRaw
+      ? {
+          synced: Boolean(srRaw.synced),
+          cached: Boolean(srRaw.cached),
+          status: String(srRaw.status || ''),
+          reason: String(srRaw.reason || ''),
+          mediaSynced: Number(srRaw.media_synced || 0),
+          mediaFailed: Number(srRaw.media_failed || 0),
+          accountSynced: Boolean(srRaw.account_synced),
+          rateLimited: Boolean(srRaw.rate_limited),
+          reauthRequired: Boolean(srRaw.reauth_required),
+          permissions: mapApiPermissions(srRaw.permissions) || {
+            accountConnected: false,
+            loginMode: '',
+            grantedScopes: [],
+            requiredInsightsScope: '',
+            missingScopes: [],
+            hasInsightsPermission: false,
+            reauthRequired: false,
+            recommendedScopes: [],
+            preservedPublishingScopes: [],
+            reason: '',
+          },
+          lastSyncedAt: srRaw.last_synced_at ? String(srRaw.last_synced_at) : null,
+        }
+      : null,
   };
 }
 
@@ -854,6 +1010,18 @@ interface AppState {
   upsertWorkflow: (workflow: AutomationWorkflow) => void;
   setInstagramAccounts: (accounts: InstagramAccount[]) => void;
   setAnalyticsOverview: (overview: AnalyticsOverview | null) => void;
+  fetchAnalyticsOverview: (params?: {
+    days?: number;
+    start_date?: string;
+    end_date?: string;
+    post_type?: string;
+  }) => Promise<ActionResult<AnalyticsOverview>>;
+  refreshAnalyticsInsights: (params?: {
+    days?: number;
+    limit?: number;
+    force?: boolean;
+    post_type?: string;
+  }) => Promise<ActionResult<AnalyticsOverview>>;
   setContentDrafts: (drafts: ContentDraft[]) => void;
   upsertScheduledPost: (post: ScheduledPost) => void;
   addScheduledPost: (post: ScheduledPost) => void;
@@ -1615,6 +1783,56 @@ export const useAppStore = create<AppState>((set, get) => {
 
     setInstagramAccounts: (instagramAccounts) => set({ instagramAccounts }),
     setAnalyticsOverview: (analyticsOverview) => set({ analyticsOverview }),
+    fetchAnalyticsOverview: async (params) => {
+      const { activeWorkspaceId, isDemoMode } = get();
+      if (isDemoMode || !activeWorkspaceId) {
+        return {
+          ok: false,
+          error: {
+            message: 'Connect a live workspace to load Instagram insights.',
+            status: 400,
+            fieldErrors: {},
+            isNetworkError: false,
+          },
+        };
+      }
+      try {
+        const resp = await newspilotApi.analytics.overview(activeWorkspaceId, params);
+        const mapped = mapApiAnalytics(resp.data as Record<string, unknown>);
+        set({ analyticsOverview: mapped });
+        return { ok: true, data: mapped };
+      } catch (err) {
+        return { ok: false, error: extractApiError(err, 'Failed to load analytics overview.') };
+      }
+    },
+    refreshAnalyticsInsights: async (params) => {
+      const { activeWorkspaceId, isDemoMode } = get();
+      if (isDemoMode || !activeWorkspaceId) {
+        return {
+          ok: false,
+          error: {
+            message: 'Connect a live workspace to refresh Instagram insights.',
+            status: 400,
+            fieldErrors: {},
+            isNetworkError: false,
+          },
+        };
+      }
+      try {
+        const resp = await newspilotApi.analytics.refresh({
+          workspace_id: activeWorkspaceId,
+          days: params?.days ?? 30,
+          limit: params?.limit ?? 50,
+          force: params?.force ?? true,
+          post_type: params?.post_type ?? 'all',
+        });
+        const mapped = mapApiAnalytics(resp.data as Record<string, unknown>);
+        set({ analyticsOverview: mapped });
+        return { ok: true, data: mapped };
+      } catch (err) {
+        return { ok: false, error: extractApiError(err, 'Failed to refresh Instagram insights.') };
+      }
+    },
     setContentDrafts: (contentDrafts) => set({ contentDrafts }),
 
     upsertScheduledPost: (post) =>

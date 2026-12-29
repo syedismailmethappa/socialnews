@@ -764,21 +764,121 @@ export interface AutomationWorkflow {
 
 export interface AnalyticsSnapshot {
   snapshotDate: string;
-  reach: number;
-  views: number;
-  likes: number;
-  comments: number;
-  shares: number;
-  saves: number;
-  followersCount: number;
+  reach: number | null;
+  views: number | null;
+  likes: number | null;
+  comments: number | null;
+  shares: number | null;
+  saves: number | null;
+  followersCount: number | null;
+}
+
+export interface AnalyticsPermissions {
+  accountConnected: boolean;
+  loginMode: string;
+  grantedScopes: string[];
+  requiredInsightsScope: string;
+  missingScopes: string[];
+  hasInsightsPermission: boolean;
+  reauthRequired: boolean;
+  recommendedScopes: string[];
+  preservedPublishingScopes: string[];
+  reason: string;
+}
+
+export interface AnalyticsAccountInsights {
+  snapshotDate: string | null;
+  updatedAt: string | null;
+  reach: number | null;
+  views: number | null;
+  followersCount: number | null;
+  unavailableReason: string;
+}
+
+export interface AnalyticsSummary {
+  totalViews: number | null;
+  reelViews: number | null;
+  totalReach: number | null;
+  totalLikes: number | null;
+  totalComments: number | null;
+  totalSaves: number | null;
+  totalShares: number | null;
+  totalEngagement: number | null;
+  engagementRate: number | null;
+  postsInRange: number;
+  postsWithInsights: number;
+}
+
+export interface MediaPerformanceItem {
+  publishedPostId: string;
+  draftId: string | null;
+  title: string;
+  postType: string;
+  igMediaId: string;
+  permalink: string;
+  publishedAt: string | null;
+  snapshotDate: string | null;
+  syncedAt: string | null;
+  views: number | null;
+  reach: number | null;
+  likes: number | null;
+  comments: number | null;
+  saves: number | null;
+  shares: number | null;
+  engagementTotal: number | null;
+  engagementRate: number | null;
+  unavailableMetrics: string[];
+  status: 'available' | 'partial' | 'unavailable' | 'missing_media_id';
+  reason: string;
+}
+
+export interface AnalyticsDateFilter {
+  days: number | null;
+  startDate: string | null;
+  endDate: string | null;
+  postType: string;
+}
+
+export interface AnalyticsSyncResult {
+  synced: boolean;
+  cached: boolean;
+  status: string;
+  reason: string;
+  mediaSynced: number;
+  mediaFailed: number;
+  accountSynced: boolean;
+  rateLimited: boolean;
+  reauthRequired: boolean;
+  permissions: AnalyticsPermissions;
+  lastSyncedAt: string | null;
 }
 
 export interface AnalyticsOverview {
   publishedPosts: number;
+  publishedReelsCount: number;
+  publishedImagesCount: number;
+  publishedWithMediaIdCount: number;
   failedPosts: number;
   collectedArticles: number;
+  collectedTodayIst: number;
   insightsAvailable: boolean;
+  insightsStatus: string;
+  insightsReason: string;
+  rateLimited: boolean;
+  lastSyncedAt: string | null;
+  cached: boolean;
+  accountConnected: boolean;
+  accountUsername: string;
+  accountLoginMode: string;
+  accountStatus: string;
+  permissions: AnalyticsPermissions | null;
+  accountInsights: AnalyticsAccountInsights | null;
+  summary: AnalyticsSummary | null;
+  topReels: MediaPerformanceItem[];
+  mediaPerformance: MediaPerformanceItem[];
   snapshots: AnalyticsSnapshot[];
+  dateFilter: AnalyticsDateFilter | null;
+  syncResult?: AnalyticsSyncResult | null;
 }
 
 export interface MediaAsset {

@@ -2,16 +2,22 @@ from django.urls import path
 from rest_framework import permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from apps.ai_agents.services import _ist_day_bounds_utc
-from apps.workspaces.models import WorkspaceMember
-from apps.workspaces.permissions import IsWorkspaceMember, _parse_uuid
-from apps.publishing.models import PublishedPost, ScheduledPost
-from apps.news.models import NewsArticle
-from .models import AnalyticsSnapshot
+from apps.workspaces.models import Workspace, WorkspaceMember
+from apps.workspaces.permissions import CanEditWorkspace, IsWorkspaceMember, _parse_uuid
+from .services import build_analytics_overview, sync_instagram_insights
+
+
+def _parse_days(raw_value, default: int = 30) -> int:
+    if raw_value in (None, ""):
+        return default
+    try:
+        return max(1, min(int(raw_value), 365))
+    except (TypeError, ValueError):
+        return default
 
 
 class AnalyticsOverviewView(APIView):
-    """Returns real workspace publishing metrics. Unavailable Instagram insights stay null."""
+    """Returns real workspace publishing metrics and synced Instagram insights. Unavailable values stay null."""
 
     permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
 
@@ -20,31 +26,64 @@ class AnalyticsOverviewView(APIView):
         ws_id = _parse_uuid(raw_ws)
         if not ws_id:
             return Response({"detail": "Valid workspace ID is required."}, status=status.HTTP_400_BAD_REQUEST)
-        if not WorkspaceMember.objects.filter(workspace_id=ws_id, user=request.user).exists():
+        workspace = Workspace.objects.filter(id=ws_id, members__user=request.user).first()
+        if not workspace:
             return Response({"detail": "Workspace not found."}, status=status.HTTP_404_NOT_FOUND)
-        start_utc, end_utc = _ist_day_bounds_utc()
-        published_count = PublishedPost.objects.filter(workspace_id=ws_id).count()
-        failed_count = ScheduledPost.objects.filter(workspace_id=ws_id, status="failed").count()
-        unique_articles = NewsArticle.objects.filter(workspace_id=ws_id, is_duplicate=False).count()
-        collected_today_ist = NewsArticle.objects.filter(
-            workspace_id=ws_id,
-            is_duplicate=False,
-            created_at__gte=start_utc,
-            created_at__lt=end_utc,
-        ).count()
-        snapshots = list(
-            AnalyticsSnapshot.objects.filter(workspace_id=ws_id)
-            .order_by("-snapshot_date")[:30]
-            .values("snapshot_date", "reach", "views", "likes", "comments", "shares", "saves", "followers_count")
+
+        raw_days = request.query_params.get("days")
+        start_date = request.query_params.get("start_date")
+        end_date = request.query_params.get("end_date")
+        post_type = str(request.query_params.get("post_type") or "all").strip().lower()
+        days = None if (start_date or end_date) else _parse_days(raw_days, default=30)
+
+        payload = build_analytics_overview(
+            workspace,
+            days=days,
+            start_date_str=start_date,
+            end_date_str=end_date,
+            post_type=post_type,
         )
-        return Response({
-            "published_posts": published_count,
-            "failed_posts": failed_count,
-            "collected_articles": unique_articles,
-            "collected_today_ist": collected_today_ist,
-            "snapshots": snapshots,
-            "insights_available": len(snapshots) > 0,
-        })
+        return Response(payload)
 
 
-urlpatterns = [path("", AnalyticsOverviewView.as_view(), name="analytics-overview")]
+class AnalyticsRefreshView(APIView):
+    """Triggers a real Meta Graph API insights sync into AnalyticsSnapshot rows."""
+
+    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember, CanEditWorkspace]
+
+    def post(self, request):
+        raw_ws = request.headers.get("X-Workspace-Id") or request.data.get("workspace_id")
+        ws_id = _parse_uuid(raw_ws)
+        if not ws_id:
+            return Response({"detail": "Valid workspace ID is required."}, status=status.HTTP_400_BAD_REQUEST)
+        workspace = Workspace.objects.filter(
+            id=ws_id,
+            members__user=request.user,
+            members__role__in=CanEditWorkspace.ALLOWED_WRITE_ROLES,
+        ).first()
+        if not workspace:
+            return Response({"detail": "Workspace not found or insufficient permissions."}, status=status.HTTP_404_NOT_FOUND)
+
+        days = _parse_days(request.data.get("days"), default=30)
+        try:
+            limit = max(1, min(int(request.data.get("limit") or 50), 100))
+        except (TypeError, ValueError):
+            limit = 50
+        raw_force = request.data.get("force", True)
+        force = raw_force if isinstance(raw_force, bool) else True
+        post_type = str(request.data.get("post_type") or "all").strip().lower()
+
+        sync_result = sync_instagram_insights(workspace, days=days, limit=limit, force=force)
+        overview = build_analytics_overview(
+            workspace,
+            days=days,
+            post_type=post_type,
+            use_cache=False,
+        )
+        return Response({**overview, "sync_result": sync_result})
+
+
+urlpatterns = [
+    path("", AnalyticsOverviewView.as_view(), name="analytics-overview"),
+    path("refresh/", AnalyticsRefreshView.as_view(), name="analytics-refresh"),
+]

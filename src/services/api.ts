@@ -399,7 +399,11 @@ export const newspilotApi = {
     status: (id: string) => apiClient.get(`/videos/${id}/status/`),
   },
   instagram: {
-    connect: (workspace_id: string) => apiClient.post('/instagram/connect/', { workspace_id }),
+    connect: (workspace_id: string, options?: { include_insights?: boolean }) =>
+      apiClient.post('/instagram/connect/', {
+        workspace_id,
+        ...(options?.include_insights ? { include_insights: true } : {}),
+      }),
     callback: (payload: { code: string; state: string }) => apiClient.post('/instagram/callback/', payload),
     accounts: (workspace_id: string) => apiClient.get('/instagram/accounts/', { params: { workspace_id } }),
     refreshToken: (id: string) => apiClient.post(`/instagram/refresh/${id}/`),
@@ -445,7 +449,17 @@ export const newspilotApi = {
     resume: (workspace_id: string) => apiClient.post('/automation/resume/', { workspace_id }),
   },
   analytics: {
-    overview: (workspace_id: string) => apiClient.get('/analytics/', { params: { workspace_id } }),
+    overview: (
+      workspace_id: string,
+      params?: { days?: number; start_date?: string; end_date?: string; post_type?: string }
+    ) => apiClient.get('/analytics/', { params: { workspace_id, ...params } }),
+    refresh: (payload: {
+      workspace_id: string;
+      days?: number;
+      limit?: number;
+      force?: boolean;
+      post_type?: string;
+    }) => apiClient.post('/analytics/refresh/', payload, { timeout: 60000 }),
   },
   notifications: {
     list: () => apiClient.get('/notifications/'),

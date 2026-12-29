@@ -829,9 +829,94 @@ class InstagramGraphClient:
             return item
         return None
 
-    def get_media_insights(self, media_id: str, metrics: list[str]) -> dict[str, Any]:
-        res = self._request("GET", f"{media_id}/insights", params={"metric": ",".join(metrics)})
-        return {item["name"]: item["values"][0]["value"] for item in res.get("data", []) if item.get("values")}
+    @staticmethod
+    def _parse_insights_payload(payload: dict[str, Any]) -> dict[str, int | None]:
+        """
+        Parse Meta Graph API insights response preserving real 0 values while
+        leaving absent or non-numeric metrics as None (never fabricating 0).
+        Supports both legacy `values[0].value` and v22.0 `total_value.value`.
+        """
+        out: dict[str, int | None] = {}
+        rows = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            return out
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            raw_val: Any = None
+            has_val = False
+            values = item.get("values")
+            if isinstance(values, list) and values and isinstance(values[0], dict) and "value" in values[0]:
+                raw_val = values[0].get("value")
+                has_val = True
+            elif isinstance(item.get("total_value"), dict) and "value" in item["total_value"]:
+                raw_val = item["total_value"].get("value")
+                has_val = True
+            if not has_val or raw_val is None or isinstance(raw_val, bool):
+                out[name] = None
+                continue
+            try:
+                out[name] = max(0, int(round(float(raw_val))))
+            except (TypeError, ValueError):
+                out[name] = None
+        return out
+
+    def get_media_insights(self, media_id: str, metrics: list[str]) -> dict[str, int | None]:
+        res = self._request("GET", f"{media_id}/insights", params={"metric": ",".join(metrics)}, timeout=20)
+        return self._parse_insights_payload(res)
+
+    def get_account_insights(
+        self,
+        metrics: list[str],
+        *,
+        period: str = "day",
+        since: int | None = None,
+        until: int | None = None,
+        metric_type: str | None = None,
+    ) -> dict[str, int | None]:
+        params: dict[str, Any] = {
+            "metric": ",".join(metrics),
+            "period": period,
+        }
+        if metric_type:
+            params["metric_type"] = metric_type
+        if since is not None:
+            params["since"] = int(since)
+        if until is not None:
+            params["until"] = int(until)
+        res = self._request("GET", f"{self.account.ig_user_id}/insights", params=params, timeout=20)
+        return self._parse_insights_payload(res)
+
+    def get_account_profile_metrics(self) -> dict[str, Any]:
+        res = self._request(
+            "GET",
+            f"{self.account.ig_user_id}",
+            params={"fields": "id,username,followers_count,media_count"},
+            timeout=15,
+        )
+        raw_followers = res.get("followers_count")
+        followers_count: int | None = None
+        if raw_followers is not None and not isinstance(raw_followers, bool):
+            try:
+                followers_count = max(0, int(raw_followers))
+            except (TypeError, ValueError):
+                followers_count = None
+        raw_media = res.get("media_count")
+        media_count: int | None = None
+        if raw_media is not None and not isinstance(raw_media, bool):
+            try:
+                media_count = max(0, int(raw_media))
+            except (TypeError, ValueError):
+                media_count = None
+        return {
+            "id": str(res.get("id") or self.account.ig_user_id),
+            "username": str(res.get("username") or self.account.username),
+            "followers_count": followers_count,
+            "media_count": media_count,
+        }
 
 
 def _build_draft_caption(draft: ContentDraft) -> str:

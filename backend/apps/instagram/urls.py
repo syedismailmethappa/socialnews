@@ -44,15 +44,34 @@ class InstagramConnectView(APIView):
 
         raw_state = secrets.token_urlsafe(32)
         state_hash = hashlib.sha256(raw_state.encode("utf-8")).hexdigest()
+        include_insights = bool(request.data.get("include_insights", False))
+        existing_account = InstagramAccount.objects.filter(workspace=workspace).order_by("-updated_at").first()
+        login_mode = (
+            existing_account.login_mode
+            if existing_account and existing_account.login_mode in {
+                InstagramAccount.LoginMode.INSTAGRAM_LOGIN,
+                InstagramAccount.LoginMode.FACEBOOK_LOGIN,
+            }
+            else settings.INSTAGRAM_LOGIN_MODE
+        )
         OAuthState.objects.create(
             workspace=workspace,
             user=request.user,
             state_hash=state_hash,
-            login_mode=settings.INSTAGRAM_LOGIN_MODE,
+            login_mode=login_mode,
             expires_at=timezone.now() + timedelta(minutes=10),
         )
-        scopes = ",".join(settings.INSTAGRAM_OAUTH_SCOPES)
-        if settings.INSTAGRAM_LOGIN_MODE == "instagram_login":
+        if include_insights:
+            from apps.analytics.services import build_reauth_scopes
+
+            base_scopes = list(settings.INSTAGRAM_OAUTH_SCOPES)
+            if existing_account and existing_account.granted_scopes:
+                base_scopes = [*existing_account.granted_scopes, *base_scopes]
+            scopes_list = build_reauth_scopes(login_mode, base_scopes, include_insights=True)
+        else:
+            scopes_list = list(settings.INSTAGRAM_OAUTH_SCOPES)
+        scopes = ",".join(scopes_list)
+        if login_mode == InstagramAccount.LoginMode.INSTAGRAM_LOGIN:
             auth_base = "https://www.instagram.com/oauth/authorize"
         else:
             auth_base = f"https://www.facebook.com/{settings.INSTAGRAM_GRAPH_API_VERSION}/dialog/oauth"
@@ -63,7 +82,11 @@ class InstagramConnectView(APIView):
             "scope": scopes,
             "state": raw_state,
         })
-        return Response({"authorization_url": f"{auth_base}?{query}", "login_mode": settings.INSTAGRAM_LOGIN_MODE})
+        return Response({
+            "authorization_url": f"{auth_base}?{query}",
+            "login_mode": login_mode,
+            "requested_scopes": scopes_list,
+        })
 
 
 class InstagramCallbackView(APIView):
