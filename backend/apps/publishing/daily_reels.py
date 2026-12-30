@@ -149,6 +149,36 @@ def _get_last_tamil_summary_error() -> dict[str, Any]:
     }
 
 
+def _set_last_reel_ai_error(
+    reason: str = "",
+    *,
+    is_global: bool = False,
+    is_retryable: bool = False,
+    error_kind: str = "",
+    retry_after_seconds: int | None = None,
+) -> None:
+    _LAST_TAMIL_SUMMARY_STATE.reel_error = {
+        "reason": str(reason or "")[:240],
+        "is_global": bool(is_global),
+        "is_retryable": bool(is_retryable),
+        "error_kind": str(error_kind or ""),
+        "retry_after_seconds": retry_after_seconds,
+    }
+
+
+def _get_last_reel_ai_error() -> dict[str, Any]:
+    raw = getattr(_LAST_TAMIL_SUMMARY_STATE, "reel_error", None)
+    if isinstance(raw, dict):
+        return raw
+    return {
+        "reason": "",
+        "is_global": False,
+        "is_retryable": False,
+        "error_kind": "",
+        "retry_after_seconds": None,
+    }
+
+
 def _classify_ai_error(exc: Exception) -> dict[str, Any]:
     """Classify a Gemini/AI error into a structured dict distinguishing internal cap, 429 daily, 429 rate-limit, 503, and budget reservation."""
     from apps.ai_agents.services import classify_gemini_exception
@@ -1103,6 +1133,8 @@ def _create_single_article_tamil_reel_project(
     workspace: Workspace,
     article: NewsArticle,
     slot: DailyReelSlot,
+    *,
+    skip_ai_script: bool = False,
 ) -> VideoProject:
     """
     Create ONE individual 1080x1920 (9:16) Tamil VideoProject for a single article.
@@ -1111,6 +1143,7 @@ def _create_single_article_tamil_reel_project(
     from apps.ai_agents.services import generate_video_script
     from apps.videos.urls import _build_deterministic_scenes, _build_draft_srt, _ensure_workspace_default_voices
 
+    _set_last_reel_ai_error()
     _ensure_workspace_default_voices(workspace)
     voice_cfg = _pick_tamil_voice(workspace)
     art_cat_norm = (article.category or "").strip().lower().replace("-", "_").replace(" ", "_")
@@ -1127,6 +1160,15 @@ def _create_single_article_tamil_reel_project(
     _discover_wikimedia_if_needed(workspace, article)
     with ai_call_priority("reel"):
         summary = _ensure_tamil_summary(article)
+    sum_err = _get_last_tamil_summary_error()
+    if sum_err.get("is_global"):
+        _set_last_reel_ai_error(
+            str(sum_err.get("reason") or ""),
+            is_global=True,
+            is_retryable=bool(sum_err.get("is_retryable")),
+            error_kind=str(sum_err.get("error_kind") or ""),
+            retry_after_seconds=sum_err.get("retry_after_seconds"),
+        )
     if summary:
         sum_foreign = detect_foreign_scripts(
             f"{summary.headline or ''}\n{summary.summary or ''}\n{summary.caption or ''}",
@@ -1141,25 +1183,7 @@ def _create_single_article_tamil_reel_project(
     narration_script = ""
     scene_payloads: list[dict[str, Any]] = []
     script_err: Exception | None = None
-    try:
-        script = generate_video_script(workspace, [article], language="ta", target_seconds=35)
-        opening_hook = script.opening_hook
-        narration_script = script.narration_script
-        for idx, sc in enumerate(script.scenes[:5]):
-            scene_payloads.append(
-                {
-                    "order_index": idx,
-                    "headline": str(sc.headline or (summary.headline if summary else article.title))[:200],
-                    "on_screen_text": str(sc.on_screen_text or "")[:400],
-                    "narration_text": str(sc.narration_text or sc.headline or article.title)[:800],
-                    "visual_instruction": str(sc.visual_instruction or "")[:255],
-                    "duration_seconds": max(3.0, min(15.0, float(sc.duration_seconds or 6.0))),
-                    "source_credit": str(sc.source_credit or article.image_credit or article.publisher_name)[:180],
-                }
-            )
-    except Exception as exc:
-        script_err = exc
-        logger.warning("Tamil script generation fallback for article %s: %s", article.id, exc)
+    if skip_ai_script:
         det = _build_deterministic_scenes([article], "ta", 35)
         opening_hook = str(det.get("opening_hook") or "")
         narration_script = str(det.get("narration_script") or "")
@@ -1175,6 +1199,51 @@ def _create_single_article_tamil_reel_project(
                     "source_credit": str(sc.get("source_credit") or article.image_credit or article.publisher_name)[:180],
                 }
             )
+    else:
+        try:
+            script = generate_video_script(workspace, [article], language="ta", target_seconds=35)
+            opening_hook = script.opening_hook
+            narration_script = script.narration_script
+            for idx, sc in enumerate(script.scenes[:5]):
+                scene_payloads.append(
+                    {
+                        "order_index": idx,
+                        "headline": str(sc.headline or (summary.headline if summary else article.title))[:200],
+                        "on_screen_text": str(sc.on_screen_text or "")[:400],
+                        "narration_text": str(sc.narration_text or sc.headline or article.title)[:800],
+                        "visual_instruction": str(sc.visual_instruction or "")[:255],
+                        "duration_seconds": max(3.0, min(15.0, float(sc.duration_seconds or 6.0))),
+                        "source_credit": str(sc.source_credit or article.image_credit or article.publisher_name)[:180],
+                    }
+                )
+        except Exception as exc:
+            script_err = exc
+            err_info = _classify_ai_error(exc)
+            if err_info["is_global"]:
+                _set_last_reel_ai_error(
+                    err_info["reason"],
+                    is_global=True,
+                    is_retryable=err_info["is_retryable"],
+                    error_kind=err_info["error_kind"],
+                    retry_after_seconds=err_info["retry_after_seconds"],
+                )
+            logger.warning("Tamil script generation fallback for article %s: %s", article.id, exc)
+            det = _build_deterministic_scenes([article], "ta", 35)
+        if not skip_ai_script and script_err is not None:
+            opening_hook = str(det.get("opening_hook") or "")
+            narration_script = str(det.get("narration_script") or "")
+            for idx, sc in enumerate(det.get("scenes") or []):
+                scene_payloads.append(
+                    {
+                        "order_index": idx,
+                        "headline": str(sc.get("headline") or article.title)[:200],
+                        "on_screen_text": str(sc.get("on_screen_text") or "")[:400],
+                        "narration_text": str(sc.get("narration_text") or article.title)[:800],
+                        "visual_instruction": str(sc.get("visual_instruction") or "")[:255],
+                        "duration_seconds": max(3.0, min(15.0, float(sc.get("duration_seconds") or 6.0))),
+                        "source_credit": str(sc.get("source_credit") or article.image_credit or article.publisher_name)[:180],
+                    }
+                )
 
     text_only_approved = bool(getattr(article, "text_only_approved", False))
     design_settings: dict[str, Any] = {
@@ -1220,14 +1289,12 @@ def _create_single_article_tamil_reel_project(
                     error_kind=err_info["error_kind"],
                     retry_after_seconds=err_info["retry_after_seconds"],
                 )
-        else:
-            sum_err = _get_last_tamil_summary_error()
-            if sum_err.get("is_global") and sum_err.get("is_retryable"):
-                raise TamilReelAIDeferredError(
-                    str(sum_err.get("reason") or "Tamil summary AI unavailable."),
-                    error_kind=str(sum_err.get("error_kind") or "provider_rate_limit"),
-                    retry_after_seconds=sum_err.get("retry_after_seconds"),
-                )
+        if sum_err.get("is_global") and sum_err.get("is_retryable"):
+            raise TamilReelAIDeferredError(
+                str(sum_err.get("reason") or "Tamil summary AI unavailable."),
+                error_kind=str(sum_err.get("error_kind") or "provider_rate_limit"),
+                retry_after_seconds=sum_err.get("retry_after_seconds"),
+            )
         raise TamilReelContentError(
             prefix + "Tamil Reel pre-save validation failed: " + " ".join(bundle["errors"])[:280]
         )
@@ -1430,6 +1497,7 @@ def prepare_cycle_content(
     prepared_images = 0
     skipped_count = len(overdue_skipped_slots)
     deferred_count = 0
+    earliest_retry_at: datetime | None = None
     updated_slots: list[dict[str, Any]] = list(overdue_skipped_slots)
     pending_articles: list[NewsArticle] = [a for a in articles if a]
     excluded_article_ids: set[Any] = set()
@@ -1440,6 +1508,11 @@ def prepare_cycle_content(
         "error_kind": "",
         "retry_after_seconds": None,
     }
+
+    def _record_retry_at(retry_dt: datetime) -> None:
+        nonlocal earliest_retry_at
+        if earliest_retry_at is None or retry_dt < earliest_retry_at:
+            earliest_retry_at = retry_dt
 
     def _pop_next_article(
         *,
@@ -1481,6 +1554,7 @@ def prepare_cycle_content(
                 )
                 slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
                 deferred_count += 1
+                _record_retry_at(next_reset_utc)
                 updated_slots.append(
                     {
                         "slot_id": str(slot.id),
@@ -1513,6 +1587,7 @@ def prepare_cycle_content(
                 )
                 slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
                 deferred_count += 1
+                _record_retry_at(next_reset_utc)
                 updated_slots.append(
                     {
                         "slot_id": str(slot.id),
@@ -1534,7 +1609,7 @@ def prepare_cycle_content(
             skipped_count += 1
             updated_slots.append({"slot_id": str(slot.id), "post_type": slot.post_type, "slot_time_ist": slot.slot_time_ist, "status": slot.status, "reason": slot.skip_or_error_reason})
             continue
-        if slot.post_type == ContentDraft.PostType.IMAGE and ai_block_state["blocked"]:
+        if ai_block_state["blocked"]:
             article = _pop_next_article(
                 prefer_tamil_summary=True,
                 require_existing_tamil_summary=True,
@@ -1553,6 +1628,7 @@ def prepare_cycle_content(
                     slot.status = DailyReelSlot.Status.PENDING
                     slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
                     deferred_count += 1
+                    _record_retry_at(retry_at)
                     updated_slots.append(
                         {
                             "slot_id": str(slot.id),
@@ -1566,7 +1642,14 @@ def prepare_cycle_content(
                     )
                 else:
                     slot.status = DailyReelSlot.Status.SKIPPED
-                    slot.skip_or_error_reason = f"Tamil summary unavailable: {err_detail}"[:300]
+                    slot_label = "Reel" if slot.post_type == ContentDraft.PostType.REEL else "Image"
+                    if ai_block_state["retryable"] and not slot_is_upcoming:
+                        slot.skip_or_error_reason = (
+                            f"Skipped expired {slot_label} slot ({slot.slot_time_ist} IST): "
+                            f"preparation window expired during AI deferral ({err_detail})"
+                        )[:300]
+                    else:
+                        slot.skip_or_error_reason = f"Tamil summary unavailable: {err_detail}"[:300]
                     slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
                     skipped_count += 1
                     updated_slots.append(
@@ -1635,8 +1718,20 @@ def prepare_cycle_content(
                         cand = candidate_queue[_attempt]
                         try:
                             with transaction.atomic():
-                                project = _create_single_article_tamil_reel_project(workspace, cand, locked_slot)
+                                project = _create_single_article_tamil_reel_project(
+                                    workspace,
+                                    cand,
+                                    locked_slot,
+                                    skip_ai_script=bool(ai_block_state["blocked"]),
+                                )
                             chosen_article = cand
+                            reel_ai_err = _get_last_reel_ai_error()
+                            if reel_ai_err.get("is_global"):
+                                ai_block_state["blocked"] = True
+                                ai_block_state["retryable"] = bool(reel_ai_err.get("is_retryable"))
+                                ai_block_state["reason"] = str(reel_ai_err.get("reason") or "")
+                                ai_block_state["error_kind"] = str(reel_ai_err.get("error_kind") or "")
+                                ai_block_state["retry_after_seconds"] = reel_ai_err.get("retry_after_seconds")
                             break
                         except TamilReelAIDeferredError as exc:
                             reel_ai_deferred = exc
@@ -1671,6 +1766,7 @@ def prepare_cycle_content(
                         locked_slot.skip_or_error_reason = defer_reason
                         locked_slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
                         deferred_count += 1
+                        _record_retry_at(retry_at)
                         updated_slots.append(
                             {
                                 "slot_id": str(locked_slot.id),
@@ -1684,9 +1780,15 @@ def prepare_cycle_content(
                         )
                         continue
                     locked_slot.status = DailyReelSlot.Status.SKIPPED
-                    locked_slot.skip_or_error_reason = (
-                        f"Tamil validation failed after bounded retries; no clean replacement found: {last_reel_err}"
-                    )[:300]
+                    if reel_ai_deferred is not None and not slot_is_upcoming:
+                        locked_slot.skip_or_error_reason = (
+                            f"Skipped expired Reel slot ({locked_slot.slot_time_ist} IST): "
+                            f"preparation window expired during AI deferral ({last_reel_err})"
+                        )[:300]
+                    else:
+                        locked_slot.skip_or_error_reason = (
+                            f"Tamil validation failed after bounded retries; no clean replacement found: {last_reel_err}"
+                        )[:300]
                     locked_slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
                     skipped_count += 1
                     updated_slots.append(
@@ -1810,6 +1912,7 @@ def prepare_cycle_content(
                         locked_slot.status = DailyReelSlot.Status.PENDING
                         locked_slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
                         deferred_count += 1
+                        _record_retry_at(retry_at)
                         updated_slots.append(
                             {
                                 "slot_id": str(locked_slot.id),
@@ -1823,9 +1926,15 @@ def prepare_cycle_content(
                         )
                         continue
                     locked_slot.status = DailyReelSlot.Status.SKIPPED
-                    locked_slot.skip_or_error_reason = (
-                        f"Tamil image text validation failed after {len(candidate_img_queue)} candidate(s): {last_img_err}"
-                    )[:300]
+                    if deferred_for_ai and not slot_is_upcoming:
+                        locked_slot.skip_or_error_reason = (
+                            f"Skipped expired Image slot ({locked_slot.slot_time_ist} IST): "
+                            f"preparation window expired during AI deferral ({last_img_err})"
+                        )[:300]
+                    else:
+                        locked_slot.skip_or_error_reason = (
+                            f"Tamil image text validation failed after {len(candidate_img_queue)} candidate(s): {last_img_err}"
+                        )[:300]
                     locked_slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
                     skipped_count += 1
                     updated_slots.append(
@@ -1894,7 +2003,7 @@ def prepare_cycle_content(
         "skipped_count": skipped_count,
         "deferred_count": deferred_count,
         "deferred": deferred_count > 0,
-        "retry_after_utc": to_utc_iso(next_reset_utc) if deferred_count > 0 else None,
+        "retry_after_utc": to_utc_iso(earliest_retry_at or next_reset_utc) if deferred_count > 0 else None,
         "max_videos_daily": max_videos_daily,
         "max_images_daily": max_images_daily,
         "videos_created_today": videos_used_target + prepared_reels,
@@ -2019,6 +2128,7 @@ def prepare_daily_batch_reels(
             project = None
             last_err = ""
             cands = [article]
+            reel_ai_deferred: TamilReelAIDeferredError | None = None
             for _attempt in range((3 if slot_is_upcoming else 0) + 1):
                 if _attempt >= len(cands):
                     repl_art = _pop_next_batch_article()
@@ -2032,12 +2142,44 @@ def prepare_daily_batch_reels(
                         project = _create_single_article_tamil_reel_project(workspace, cand, locked_slot)
                     chosen_art = cand
                     break
+                except TamilReelAIDeferredError as exc:
+                    reel_ai_deferred = exc
+                    last_err = str(exc)
+                    break
                 except TamilReelContentError as exc:
                     last_err = str(exc)
                     continue
             if project is None:
+                if reel_ai_deferred is not None and slot_is_upcoming:
+                    defer_reason, retry_at = _format_ai_deferral(
+                        reel_ai_deferred.error_kind,
+                        str(reel_ai_deferred),
+                        check_now=check_now,
+                        next_reset_utc=get_next_ist_reset_utc(check_now),
+                        retry_after_seconds=reel_ai_deferred.retry_after_seconds,
+                    )
+                    locked_slot.status = DailyReelSlot.Status.PENDING
+                    locked_slot.skip_or_error_reason = defer_reason
+                    locked_slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
+                    updated_slots.append(
+                        {
+                            "slot_id": str(locked_slot.id),
+                            "slot_time_ist": locked_slot.slot_time_ist,
+                            "status": locked_slot.status,
+                            "deferred": True,
+                            "retry_after_utc": to_utc_iso(retry_at),
+                            "reason": locked_slot.skip_or_error_reason,
+                        }
+                    )
+                    continue
                 locked_slot.status = DailyReelSlot.Status.SKIPPED
-                locked_slot.skip_or_error_reason = f"Tamil Reel validation failed: {last_err}"[:300]
+                if reel_ai_deferred is not None and not slot_is_upcoming:
+                    locked_slot.skip_or_error_reason = (
+                        f"Skipped expired Reel slot ({locked_slot.slot_time_ist} IST): "
+                        f"preparation window expired during AI deferral ({last_err})"
+                    )[:300]
+                else:
+                    locked_slot.skip_or_error_reason = f"Tamil Reel validation failed: {last_err}"[:300]
                 locked_slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
                 skipped_count += 1
                 updated_slots.append({"slot_id": str(locked_slot.id), "slot_time_ist": locked_slot.slot_time_ist, "status": locked_slot.status, "reason": locked_slot.skip_or_error_reason})

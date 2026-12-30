@@ -365,6 +365,63 @@ def test_prepare_cycle_content_reuses_cached_tamil_summaries_first_and_defers_50
 
 
 @pytest.mark.django_db
+@override_settings(MAX_VIDEOS_DAILY=12, MAX_IMAGES_DAILY=24, DRY_RUN=True, CYCLE_PREPARE_LEAD_MINUTES=35)
+def test_prepare_cycle_content_defers_503_reel_when_no_cached_summary_and_skips_expired():
+    cache.clear()
+    ws, src, user = _make_workspace()
+    prep_now = datetime(2026, 12, 30, 16, 0, tzinfo=dt_timezone.utc)  # 21:30 IST
+    slot_date = get_ist_date(prep_now)
+    slots = ensure_daily_reel_slots(ws, slot_date_ist=slot_date, now=prep_now)
+    for sl in slots:
+        if sl.slot_time_ist != "22:00":
+            sl.status = DailyReelSlot.Status.SKIPPED
+            sl.skip_or_error_reason = "Fixture"
+            sl.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
+
+    _make_article(ws, src, user, 101, published_at=prep_now - timedelta(minutes=10), rank_score=90.0)
+
+    # 1. Summary hits 503 AND script raises a non-global ValueError -> upcoming Reel slot MUST stay PENDING.
+    with (
+        patch("apps.publishing.daily_reels._discover_wikimedia_if_needed"),
+        patch(
+            "apps.ai_agents.services.summarize_article_with_gemini",
+            side_effect=GeminiTransientError("Gemini service temporarily unavailable (HTTP 503)", retry_after_seconds=120),
+        ),
+        patch(
+            "apps.ai_agents.services.generate_video_script",
+            side_effect=ValueError("Transient malformed payload"),
+        ),
+    ):
+        res = prepare_cycle_content(ws, cycle_index=12, slot_date_ist=slot_date, dry_run=True, now=prep_now)
+
+    slot_2200 = DailyReelSlot.objects.get(workspace=ws, slot_date_ist=slot_date, slot_time_ist="22:00")
+    assert slot_2200.status == DailyReelSlot.Status.PENDING
+    assert "503" in slot_2200.skip_or_error_reason
+    assert res["deferred_count"] == 1
+    assert res["retry_after_utc"] == (prep_now + timedelta(seconds=120)).isoformat().replace("+00:00", "Z")
+
+    # 2. Same 503 after the slot preparation window expires -> SKIPPED with explicit expiration reason.
+    expired_now = datetime(2026, 12, 30, 17, 0, tzinfo=dt_timezone.utc)  # 22:30 IST (past 22:00 + 15m)
+    with (
+        patch("apps.publishing.daily_reels._discover_wikimedia_if_needed"),
+        patch(
+            "apps.ai_agents.services.summarize_article_with_gemini",
+            side_effect=GeminiTransientError("Gemini service temporarily unavailable (HTTP 503)", retry_after_seconds=120),
+        ),
+        patch(
+            "apps.ai_agents.services.generate_video_script",
+            side_effect=GeminiTransientError("Gemini service temporarily unavailable (HTTP 503)", retry_after_seconds=120),
+        ),
+    ):
+        exp_res = prepare_cycle_content(ws, cycle_index=12, slot_date_ist=slot_date, dry_run=True, now=expired_now)
+
+    slot_2200.refresh_from_db()
+    assert slot_2200.status == DailyReelSlot.Status.SKIPPED
+    assert "expired" in slot_2200.skip_or_error_reason.lower()
+    assert exp_res["skipped_count"] >= 1
+
+
+@pytest.mark.django_db
 @override_settings(MAX_AI_REQUESTS_DAILY=60, MAX_AI_VISUAL_METADATA_DAILY=4)
 def test_dashboard_gemini_quota_reports_real_internal_limit_and_503_separately():
     cache.clear()
