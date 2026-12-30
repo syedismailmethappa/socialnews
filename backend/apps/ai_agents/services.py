@@ -2542,7 +2542,6 @@ def generate_video_script(workspace: Workspace, articles: list[NewsArticle], lan
         )
         for a in articles
     )
-    tamil_intro = TAMIL_BREAKING_INTRO if is_breaking else TAMIL_STANDARD_INTRO
     tamil_rule = (
         f" CRITICAL TAMIL-ONLY REQUIREMENT: Write opening_hook, narration_script, closing_message, "
         f"and every scene's headline, on_screen_text, and narration_text in 100% natural spoken Tamil Unicode script (தமிழ்). "
@@ -2550,7 +2549,7 @@ def generate_video_script(workspace: Workspace, articles: list[NewsArticle], lan
         f"ZERO Bengali/Devanagari/Hindi/Telugu/Malayalam/Kannada characters, and ZERO digits in spoken text. "
         f"Transliterate ALL proper names, publishers, and acronyms naturally into Tamil (e.g. NASA→நாசா, BBC→பி.பி.சி., Instagram→இன்ஸ்டாகிராம், India→இந்தியா, AI→செயற்கை நுண்ணறிவு, Economic Times→எகனாமிக் டைம்ஸ்). "
         f"Spell out ALL numbers and percentages in Tamil words (e.g. 2026→இரண்டாயிரத்து இருபத்தாறு, 50%→ஐம்பது சதவீதம்). "
-        f'Use opening_hook "{tamil_intro}" and closing_message "{TAMIL_OUTRO}". '
+        f'Start directly with the verified news headline (no greeting or channel intro) and use closing_message "{TAMIL_OUTRO}". '
         f"Do NOT repeat headlines across sentences. Use crisp conversational broadcast Tamil."
         if language == "ta"
         else ""
@@ -2586,7 +2585,7 @@ def generate_video_script(workspace: Workspace, articles: list[NewsArticle], lan
             prepared = prepare_tamil_reel_narration(
                 sc_obj.narration_script,
                 is_breaking=is_breaking,
-                include_intro=True,
+                include_intro=False,
                 include_outro=True,
                 min_tamil_chars=12,
             )
@@ -2628,7 +2627,7 @@ def generate_video_script(workspace: Workspace, articles: list[NewsArticle], lan
                 )
             updated = sc_obj.model_copy(
                 update={
-                    "opening_hook": prepared["intro"],
+                    "opening_hook": (norm_scenes[0].headline if norm_scenes else "") or sc_obj.opening_hook,
                     "narration_script": prepared["script"],
                     "closing_message": TAMIL_OUTRO,
                     "scenes": norm_scenes,

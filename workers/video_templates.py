@@ -612,8 +612,9 @@ def resolve_effective_design(
 
     is_v2 = is_broadcast_v2_template(tpl.id)
     broadcast_sequence_enabled = bool(ds.get("broadcast_sequence_enabled", is_v2))
+    intro_enabled = bool(ds.get("intro_enabled", False)) and intro_outro_style != "none"
     outro_enabled = bool(ds.get("outro_enabled", ds.get("include_closing_card", True))) and intro_outro_style != "none"
-    intro_sound_enabled = bool(ds.get("intro_sound_enabled", True)) and intro_outro_style != "none"
+    intro_sound_enabled = bool(ds.get("intro_sound_enabled", False)) and intro_outro_style != "none"
     background_audio_enabled = bool(ds.get("background_audio_enabled", True))
     ticker_enabled = bool(ds.get("ticker_enabled", is_v2))
     is_breaking_story = bool(ds.get("is_breaking_story", False))
@@ -675,6 +676,7 @@ def resolve_effective_design(
         "background_music_volume": raw_bgm_vol,
         "background_image_url": str(ds.get("background_image_url") or "").strip(),
         "broadcast_sequence_enabled": broadcast_sequence_enabled,
+        "intro_enabled": intro_enabled,
         "intro_sound_enabled": intro_sound_enabled,
         "background_audio_enabled": background_audio_enabled,
         "outro_enabled": outro_enabled,

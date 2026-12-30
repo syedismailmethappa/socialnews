@@ -281,27 +281,26 @@ def test_pick_tamil_voice_and_deterministic_scenes_and_rights_filter():
     )
 
     det = _build_deterministic_scenes([valid_art], "ta", 30)
-    # opening_hook represents the visual card headline; spoken intro lives in narration_script.
+    # Intro is disabled by default: narration starts directly with the headline and ends with TAMIL_OUTRO.
     assert det["opening_hook"] == valid_art.title
     assert det["scenes"][0]["headline"] == valid_art.title
-    assert det["narration_script"].startswith(TAMIL_STANDARD_INTRO)
-    assert det["narration_script"].count(TAMIL_STANDARD_INTRO) == 1
+    assert not det["narration_script"].startswith(TAMIL_STANDARD_INTRO)
+    assert TAMIL_STANDARD_INTRO not in det["narration_script"]
     assert det["narration_script"].count(TAMIL_OUTRO) == 1
-    assert valid_art.title in det["narration_script"]
-    assert det["narration_script"].index(TAMIL_STANDARD_INTRO) < det["narration_script"].index(valid_art.title)
+    assert det["narration_script"].startswith(valid_art.title)
     assert det["narration_script"].endswith(TAMIL_OUTRO)
     ok, reasons, _ = validate_tamil_narration(det["narration_script"])
     assert ok, reasons
     assert det["scenes"][0]["source_credit"] == "BBC"
 
-    # Confirmed breaking news uses TAMIL_BREAKING_INTRO while preserving the visual headline.
+    # Confirmed breaking news also omits the spoken intro by default while preserving headline and outro.
     valid_art.category = "breaking_news"
     valid_art.save(update_fields=["category"])
     det_breaking = _build_deterministic_scenes([valid_art], "ta", 30)
     assert det_breaking["opening_hook"] == valid_art.title
-    assert det_breaking["narration_script"].startswith(TAMIL_BREAKING_INTRO)
-    assert det_breaking["narration_script"].count(TAMIL_BREAKING_INTRO) == 1
+    assert not det_breaking["narration_script"].startswith(TAMIL_BREAKING_INTRO)
     assert not det_breaking["narration_script"].startswith(TAMIL_STANDARD_INTRO)
+    assert det_breaking["narration_script"].startswith(valid_art.title)
     assert det_breaking["narration_script"].endswith(TAMIL_OUTRO)
 
     # Restore ordinary category before eligibility assertions

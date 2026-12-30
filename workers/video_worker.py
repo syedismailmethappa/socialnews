@@ -539,7 +539,7 @@ def _generate_scenes_with_gemini(
         f"ZERO non-Tamil Indian/CJK/Cyrillic scripts, ZERO English words, ZERO Roman-script letters, and ZERO digits. "
         f"Transliterate all names/publishers/acronyms naturally into Tamil (e.g., 'Economic Times' -> 'எகனாமிக் டைம்ஸ்') "
         f"and spell out numbers in Tamil words. "
-        f'Start with "{TAMIL_STANDARD_INTRO}" (or "{TAMIL_BREAKING_INTRO}" only for confirmed breaking news) '
+        f'Start directly with the verified news headline (no greeting or channel intro) '
         f'and end with "{TAMIL_OUTRO}".\n'
         if lang == "ta"
         else ""
@@ -618,7 +618,7 @@ def _generate_scenes_with_gemini(
             prepared = prepare_tamil_reel_narration(
                 raw_full,
                 is_breaking=is_breaking_gen,
-                include_intro=True,
+                include_intro=False,
                 include_outro=True,
                 min_tamil_chars=12,
             )
@@ -1568,7 +1568,7 @@ def _mux_final_broadcast_mp4(
     bgm_enabled = bool(design.get("background_audio_enabled", True))
     bgm_vol = max(0.0, min(0.30, float(design.get("background_music_volume", BROADCAST_AUDIO_DEFAULT_VOL))))
     use_bgm = bool(bgm_enabled and bgm_path and bgm_path.exists() and bgm_vol > 0.005)
-    intro_sfx_enabled = bool(design.get("intro_sound_enabled", True))
+    intro_sfx_enabled = bool(design.get("intro_sound_enabled", False))
     use_opening = bool(opening_sting_path and opening_sting_path.exists() and intro_sfx_enabled)
     use_impact = bool(headline_impact_path and headline_impact_path.exists() and intro_sfx_enabled)
     use_closing = bool(closing_sting_path and closing_sting_path.exists() and design.get("outro_enabled", True))
@@ -1803,7 +1803,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             full_script,
             is_breaking=is_breaking_reel,
             pronunciation_map=pron_map,
-            include_intro=True,
+            include_intro=False,
             include_outro=True,
             min_tamil_chars=12,
         )
@@ -1818,7 +1818,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                     rewritten,
                     is_breaking=is_breaking_reel,
                     pronunciation_map=pron_map,
-                    include_intro=True,
+                    include_intro=False,
                     include_outro=True,
                     min_tamil_chars=12,
                 )
@@ -1895,7 +1895,8 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
 
         narration_duration = tts_result.duration_seconds
         broadcast_seq_on = bool(design.get("broadcast_sequence_enabled", False))
-        intro_duration = float(design.get("intro_duration_seconds", INTRO_SCENE_DURATION)) if broadcast_seq_on else 0.0
+        intro_enabled = bool(broadcast_seq_on and design.get("intro_enabled", False))
+        intro_duration = float(design.get("intro_duration_seconds", INTRO_SCENE_DURATION)) if intro_enabled else 0.0
         headline_duration = min(HEADLINE_SCENE_DURATION, max(2.2, narration_duration * 0.16)) if broadcast_seq_on else 0.0
         include_closing = bool(design.get("outro_enabled", design.get("include_closing_card", True)))
         closing_duration = (
@@ -1968,7 +1969,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
         # Compensate for xfade overlap so audio and visual timeline match closely
         transition_style = design.get("transition_style", "crossfade")
         xfade_overlap = 0.45 if transition_style in ("crossfade", "slide") else 0.0
-        extra_seq_clips = 2 if broadcast_seq_on else 0
+        extra_seq_clips = (1 if intro_enabled else 0) + (1 if broadcast_seq_on else 0)
         total_visual_scenes = extra_seq_clips + len(scenes) + (1 if include_closing else 0)
         if xfade_overlap > 0 and total_visual_scenes > 1:
             scene_durations = [d + xfade_overlap * 0.65 for d in scene_durations]
@@ -1981,8 +1982,8 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
         all_sources = sorted({str(s.get("source_credit") or "").strip() for s in scenes if s.get("source_credit")})
         sources_summary = ", ".join(all_sources[:4]) or "Verified Source"
 
-        if broadcast_seq_on:
-            # Scene 1: News Opening (0-2s) — rotating globe, blue/red streaks, logo reveal
+        if intro_enabled:
+            # Scene 1: News Opening (0-2s) — rotating globe, blue/red streaks, logo reveal (opt-in only)
             o_bg, o_globe, o_streaks, o_logo = render_opening_scene_layers(
                 work_dir / "opening_bg.png",
                 work_dir / "opening_globe.png",
@@ -1997,7 +1998,8 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             clip_paths.append(o_mp4)
             final_durations.append(intro_duration)
 
-            # Scene 2: Headline Reveal (2-5s) — gated BREAKING NEWS banner + bold Tamil headline
+        if broadcast_seq_on:
+            # Headline Reveal — gated BREAKING NEWS banner + bold Tamil headline
             lead_scene = scenes[0] if scenes else {}
             lead_cat = str(lead_scene.get("category") or (articles[0].get("category") if articles else "") or "")
             lead_badge = localize_category_badge(lead_cat, language=language, template_id=design["template_id"])
@@ -2428,7 +2430,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             bgm_path=bgm_path,
             intro_offset_sec=intro_duration,
             outro_duration_sec=closing_duration,
-            opening_sting_path=broadcast_audio.get("opening_sting") if broadcast_seq_on else None,
+            opening_sting_path=broadcast_audio.get("opening_sting") if intro_enabled else None,
             headline_impact_path=broadcast_audio.get("headline_impact") if broadcast_seq_on else None,
             closing_sting_path=broadcast_audio.get("closing_sting") if include_closing else None,
             transition_whoosh_path=broadcast_audio.get("transition_whoosh") if broadcast_seq_on else None,
@@ -2440,6 +2442,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
         ffprobe_report = validate_video_with_ffprobe(final_mp4)
         ffprobe_report["template_id"] = design["template_id"]
         ffprobe_report["broadcast_sequence_enabled"] = broadcast_seq_on
+        ffprobe_report["intro_enabled"] = intro_enabled
         ffprobe_report["intro_duration_seconds"] = intro_duration
         ffprobe_report["outro_duration_seconds"] = closing_duration
         ffprobe_report["is_breaking_story"] = story_is_breaking

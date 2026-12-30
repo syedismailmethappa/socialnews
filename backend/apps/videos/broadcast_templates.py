@@ -475,6 +475,7 @@ def sanitize_design_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
         "include_closing_card",
         "text_only_approved",
         "broadcast_sequence_enabled",
+        "intro_enabled",
         "intro_sound_enabled",
         "background_audio_enabled",
         "outro_enabled",

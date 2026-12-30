@@ -451,7 +451,7 @@ def _build_deterministic_scenes(articles: list[NewsArticle], language: str, targ
             prepared = prepare_tamil_reel_narration(
                 narration_script,
                 is_breaking=is_breaking,
-                include_intro=True,
+                include_intro=False,
                 include_outro=True,
                 min_tamil_chars=12,
             )

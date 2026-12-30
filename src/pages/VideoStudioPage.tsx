@@ -567,10 +567,11 @@ export function VideoStudioPage() {
     }
   }, [language, voices, selectedVoiceId, project?.voiceId, activeWorkspace?.defaultAutomationVoiceId]);
 
-  // Cycle full 4-scene broadcast sequence (Opening -> Headline -> News scenes -> Outro) when previewing
+  // Cycle broadcast sequence (Headline -> News scenes -> Outro; Opening only when intro_enabled)
   useEffect(() => {
     if (!isPlayingPreview) return;
     const seqEnabled = design.broadcast_sequence_enabled ?? templateId.startsWith('ismanews_');
+    const introEnabled = Boolean(seqEnabled && design.intro_enabled);
     const outroEnabled = design.outro_enabled ?? design.include_closing_card ?? true;
     const introMs = Math.round((design.intro_duration_seconds ?? 2.0) * 1000);
     const headlineMs = 2600;
@@ -586,7 +587,7 @@ export function VideoStudioPage() {
         setPreviewMode('headline');
       } else if (previewMode === 'headline') {
         setActiveSceneIndex(0);
-        setPreviewMode(scenes.length > 0 ? 'scene' : outroEnabled ? 'closing' : 'opening');
+        setPreviewMode(scenes.length > 0 ? 'scene' : outroEnabled ? 'closing' : 'headline');
       } else if (previewMode === 'scene') {
         if (activeSceneIndex + 1 < scenes.length) {
           setActiveSceneIndex(activeSceneIndex + 1);
@@ -594,14 +595,14 @@ export function VideoStudioPage() {
           setPreviewMode('closing');
         } else if (seqEnabled) {
           setActiveSceneIndex(0);
-          setPreviewMode('opening');
+          setPreviewMode(introEnabled ? 'opening' : 'headline');
         } else {
           setActiveSceneIndex(0);
         }
       } else {
         setIsPlayingPreview(false);
         setActiveSceneIndex(0);
-        setPreviewMode(seqEnabled ? 'opening' : 'scene');
+        setPreviewMode(seqEnabled ? (introEnabled ? 'opening' : 'headline') : 'scene');
       }
     }, stepDelay);
     return () => window.clearTimeout(timer);
@@ -612,6 +613,7 @@ export function VideoStudioPage() {
     scenes.length,
     templateId,
     design.broadcast_sequence_enabled,
+    design.intro_enabled,
     design.outro_enabled,
     design.include_closing_card,
     design.intro_duration_seconds,
@@ -1509,12 +1511,14 @@ export function VideoStudioPage() {
             <div className="lg:col-span-4 rounded-xl border border-slate-200 dark:border-[#1E325C] bg-white dark:bg-[#0D1B36] p-4 flex flex-col items-center space-y-3">
               {/* Preview mode switcher (4-scene broadcast sequence + rendered MP4) */}
               <div className="w-full flex flex-wrap items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#081225] border border-slate-200 dark:border-[#1E325C] text-[10px]">
-                <button
-                  onClick={() => setPreviewMode('opening')}
-                  className={`flex-1 min-w-[46px] py-1 rounded ${previewMode === 'opening' ? 'bg-white dark:bg-[#132548] font-semibold shadow-sm' : 'text-slate-500'}`}
-                >
-                  Open
-                </button>
+                {design.intro_enabled && (
+                  <button
+                    onClick={() => setPreviewMode('opening')}
+                    className={`flex-1 min-w-[46px] py-1 rounded ${previewMode === 'opening' ? 'bg-white dark:bg-[#132548] font-semibold shadow-sm' : 'text-slate-500'}`}
+                  >
+                    Open
+                  </button>
+                )}
                 <button
                   onClick={() => setPreviewMode('headline')}
                   className={`flex-1 min-w-[54px] py-1 rounded ${previewMode === 'headline' ? 'bg-white dark:bg-[#132548] font-semibold shadow-sm' : 'text-slate-500'}`}
@@ -2002,8 +2006,9 @@ export function VideoStudioPage() {
                       setIsPlayingPreview(false);
                     } else {
                       const seqEnabled = design.broadcast_sequence_enabled ?? templateId.startsWith('ismanews_');
+                      const introEnabled = Boolean(seqEnabled && design.intro_enabled);
                       setActiveSceneIndex(0);
-                      setPreviewMode(seqEnabled ? 'opening' : 'scene');
+                      setPreviewMode(seqEnabled ? (introEnabled ? 'opening' : 'headline') : 'scene');
                       setIsPlayingPreview(true);
                     }
                   }}
@@ -2014,7 +2019,9 @@ export function VideoStudioPage() {
                     {isPlayingPreview
                       ? 'Stop sequence'
                       : (design.broadcast_sequence_enabled ?? templateId.startsWith('ismanews_'))
-                        ? 'Preview 4-scene'
+                        ? design.intro_enabled
+                          ? 'Preview 4-scene'
+                          : 'Preview sequence'
                         : 'Preview scenes'}
                   </span>
                 </button>
@@ -2023,7 +2030,7 @@ export function VideoStudioPage() {
                     ? `Actual: ${project.actualDurationSeconds.toFixed(1)}s`
                     : `Est: ${(
                         totalSeconds +
-                        ((design.broadcast_sequence_enabled ?? templateId.startsWith('ismanews_'))
+                        ((design.broadcast_sequence_enabled ?? templateId.startsWith('ismanews_')) && design.intro_enabled
                           ? design.intro_duration_seconds ?? 2.0
                           : 0) +
                         ((design.outro_enabled ?? design.include_closing_card ?? true)
@@ -2776,7 +2783,16 @@ export function VideoStudioPage() {
                       <label className="inline-flex items-center gap-2 text-xs">
                         <input
                           type="checkbox"
-                          checked={design.intro_sound_enabled ?? true}
+                          checked={design.intro_enabled ?? false}
+                          onChange={(e) => updateDesign({ intro_enabled: e.target.checked })}
+                          className="rounded border-slate-300"
+                        />
+                        <span>Opening intro clip (0–2s)</span>
+                      </label>
+                      <label className="inline-flex items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={design.intro_sound_enabled ?? false}
                           onChange={(e) => updateDesign({ intro_sound_enabled: e.target.checked })}
                           className="rounded border-slate-300"
                         />

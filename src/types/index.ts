@@ -323,6 +323,7 @@ export interface VideoDesignSettings {
   include_closing_card?: boolean;
   closing_cta_text?: string;
   broadcast_sequence_enabled?: boolean;
+  intro_enabled?: boolean;
   intro_sound_enabled?: boolean;
   background_audio_enabled?: boolean;
   outro_enabled?: boolean;
