@@ -398,7 +398,9 @@ def test_prepare_cycle_content_defers_503_reel_when_no_cached_summary_and_skips_
     assert slot_2200.status == DailyReelSlot.Status.PENDING
     assert "503" in slot_2200.skip_or_error_reason
     assert res["deferred_count"] == 1
-    assert res["retry_after_utc"] == (prep_now + timedelta(seconds=120)).isoformat().replace("+00:00", "Z")
+    retry_after_dt = datetime.fromisoformat(res["retry_after_utc"])
+    assert retry_after_dt.tzinfo is not None and retry_after_dt.utcoffset() == timedelta(0)
+    assert retry_after_dt == prep_now + timedelta(seconds=120)
 
     # 2. Same 503 after the slot preparation window expires -> SKIPPED with explicit expiration reason.
     expired_now = datetime(2026, 12, 30, 17, 0, tzinfo=dt_timezone.utc)  # 22:30 IST (past 22:00 + 15m)
