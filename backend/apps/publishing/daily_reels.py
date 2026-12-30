@@ -83,6 +83,21 @@ logger = logging.getLogger(__name__)
 class TamilReelContentError(ValueError):
     """Raised when Tamil Reel/Image copy fails strict script validation after bounded retries."""
 
+
+class TamilReelAIDeferredError(TamilReelContentError):
+    """Raised when a Tamil Reel cannot be prepared right now due to AI quota, rate limit, or 503 unavailability."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_kind: str = "provider_rate_limit",
+        retry_after_seconds: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_kind = error_kind
+        self.retry_after_seconds = retry_after_seconds
+
 _TIME_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
 _ELIGIBLE_VERIFICATION_STATUSES = {
@@ -104,11 +119,20 @@ _MAX_IMAGE_REPLACEMENT_ATTEMPTS = 12
 _ARTICLE_MAX_AGE_HOURS = 36
 
 
-def _set_last_tamil_summary_error(reason: str = "", *, is_global: bool = False, is_retryable: bool = False) -> None:
+def _set_last_tamil_summary_error(
+    reason: str = "",
+    *,
+    is_global: bool = False,
+    is_retryable: bool = False,
+    error_kind: str = "",
+    retry_after_seconds: int | None = None,
+) -> None:
     _LAST_TAMIL_SUMMARY_STATE.error = {
         "reason": str(reason or "")[:240],
         "is_global": bool(is_global),
         "is_retryable": bool(is_retryable),
+        "error_kind": str(error_kind or ""),
+        "retry_after_seconds": retry_after_seconds,
     }
 
 
@@ -116,39 +140,77 @@ def _get_last_tamil_summary_error() -> dict[str, Any]:
     raw = getattr(_LAST_TAMIL_SUMMARY_STATE, "error", None)
     if isinstance(raw, dict):
         return raw
-    return {"reason": "", "is_global": False, "is_retryable": False}
+    return {
+        "reason": "",
+        "is_global": False,
+        "is_retryable": False,
+        "error_kind": "",
+        "retry_after_seconds": None,
+    }
+
+
+def _classify_ai_error(exc: Exception) -> dict[str, Any]:
+    """Classify a Gemini/AI error into a structured dict distinguishing internal cap, 429 daily, 429 rate-limit, 503, and budget reservation."""
+    from apps.ai_agents.services import classify_gemini_exception
+
+    msg = re.sub(r"\s+", " ", str(exc or type(exc).__name__)).strip()[:220]
+    err_kind, _status_code, retry_after = classify_gemini_exception(exc)
+    if err_kind == "missing_key":
+        return {"reason": msg, "is_global": True, "is_retryable": False, "error_kind": err_kind, "retry_after_seconds": None}
+    if err_kind in {"internal_daily_quota", "provider_daily_quota", "budget_reserved", "provider_rate_limit", "service_unavailable"}:
+        return {"reason": msg, "is_global": True, "is_retryable": True, "error_kind": err_kind, "retry_after_seconds": retry_after}
+    return {"reason": msg, "is_global": False, "is_retryable": False, "error_kind": err_kind, "retry_after_seconds": None}
 
 
 def _classify_tamil_summary_error(exc: Exception) -> tuple[str, bool, bool]:
     """Return (sanitized_reason, is_global_ai_block, is_retryable)."""
-    msg = re.sub(r"\s+", " ", str(exc or type(exc).__name__)).strip()[:220]
-    low = msg.lower()
-    if "gemini_api_key" in low and "not configured" in low:
-        return msg, True, False
-    if "daily free-tier ai request quota" in low or "max_ai_requests_daily" in low:
-        return msg, True, True
-    if any(
-        tok in low
-        for tok in (
-            "429",
-            "resource_exhausted",
-            "rate limit",
-            "rate_limit",
-            "quota",
-            "too many requests",
-            "timeout",
-            "timed out",
-            "deadline exceeded",
-            "503",
-            "502",
-            "unavailable",
-            "connection reset",
-            "connection aborted",
-            "temporary failure",
-        )
+    info = _classify_ai_error(exc)
+    return info["reason"], info["is_global"], info["is_retryable"]
+
+
+def _format_ai_deferral(
+    error_kind: str,
+    err_detail: str,
+    *,
+    check_now: datetime,
+    next_reset_utc: datetime,
+    retry_after_seconds: int | None = None,
+) -> tuple[str, datetime]:
+    """Format an explicit, accurate slot deferral reason and retry timestamp based on AI error class."""
+    detail = str(err_detail or "Tamil AI generation temporarily unavailable.").strip()
+    if error_kind == "internal_daily_quota" or (
+        "quota" in detail.lower() and ("free-tier ai" in detail.lower() or "max_ai_requests_daily" in detail.lower())
     ):
-        return msg, True, True
-    return msg, False, False
+        return (
+            f"Deferred until IST quota reset (00:00 IST): Tamil summary unavailable — {detail}"[:300],
+            next_reset_utc,
+        )
+    if error_kind == "provider_daily_quota":
+        return (
+            f"Deferred until IST quota reset (00:00 IST): Provider daily Gemini quota exhausted — {detail}"[:300],
+            next_reset_utc,
+        )
+    if error_kind == "budget_reserved":
+        return (
+            f"Deferred until IST quota reset (00:00 IST): AI budget reserved for upcoming scheduled Reels — {detail}"[:300],
+            next_reset_utc,
+        )
+    if error_kind == "provider_rate_limit":
+        cd = max(30, min(900, int(retry_after_seconds or getattr(settings, "GEMINI_429_COOLDOWN_SECONDS", 180) or 180)))
+        return (
+            f"Deferred (Gemini 429 rate limit cooldown, retry in {cd}s): {detail}"[:300],
+            check_now + timedelta(seconds=cd),
+        )
+    if error_kind == "service_unavailable":
+        cd = max(30, min(900, int(retry_after_seconds or getattr(settings, "GEMINI_503_COOLDOWN_SECONDS", 120) or 120)))
+        return (
+            f"Deferred (Gemini 503 temporarily unavailable, retry in {cd}s): {detail}"[:300],
+            check_now + timedelta(seconds=cd),
+        )
+    return (
+        f"Deferred (Tamil translation unavailable): {detail}"[:300],
+        check_now + timedelta(minutes=10),
+    )
 
 
 def _preload_clean_tamil_summary_article_ids(articles: list[NewsArticle]) -> set[Any]:
@@ -953,7 +1015,7 @@ def _discover_wikimedia_if_needed(workspace: Workspace, article: NewsArticle) ->
     ):
         try:
             if has_extra_media_providers_enabled(workspace):
-                discover_multi_source_visual(article, timeout=8, validate_remote_bytes=True)
+                discover_multi_source_visual(article, timeout=8, validate_remote_bytes=True, use_ai_metadata=False)
             else:
                 discover_and_apply_licensed_image(article, timeout=8, validate_remote_bytes=True)
             article.refresh_from_db()
@@ -1025,9 +1087,15 @@ def _ensure_tamil_summary(article: NewsArticle) -> NewsSummary | None:
         )
         return None
     except Exception as exc:
-        err_msg, is_global, is_retryable = _classify_tamil_summary_error(exc)
-        _set_last_tamil_summary_error(err_msg, is_global=is_global, is_retryable=is_retryable)
-        logger.warning("Tamil Gemini summary failed for article %s: %s", article.id, err_msg)
+        err_info = _classify_ai_error(exc)
+        _set_last_tamil_summary_error(
+            err_info["reason"],
+            is_global=err_info["is_global"],
+            is_retryable=err_info["is_retryable"],
+            error_kind=err_info["error_kind"],
+            retry_after_seconds=err_info["retry_after_seconds"],
+        )
+        logger.warning("Tamil Gemini summary failed for article %s: %s", article.id, err_info["reason"])
         return None if was_contaminated else summary
 
 
@@ -1054,8 +1122,11 @@ def _create_single_article_tamil_reel_project(
         is_breaking=is_breaking_story,
     )
 
+    from apps.ai_agents.services import ai_call_priority
+
     _discover_wikimedia_if_needed(workspace, article)
-    summary = _ensure_tamil_summary(article)
+    with ai_call_priority("reel"):
+        summary = _ensure_tamil_summary(article)
     if summary:
         sum_foreign = detect_foreign_scripts(
             f"{summary.headline or ''}\n{summary.summary or ''}\n{summary.caption or ''}",
@@ -1141,6 +1212,22 @@ def _create_single_article_tamil_reel_project(
     )
     if not bundle["is_valid"]:
         prefix = f"Script fallback validation failed ({script_err}); " if script_err else ""
+        if script_err is not None:
+            err_info = _classify_ai_error(script_err)
+            if err_info["is_global"] and err_info["is_retryable"]:
+                raise TamilReelAIDeferredError(
+                    err_info["reason"],
+                    error_kind=err_info["error_kind"],
+                    retry_after_seconds=err_info["retry_after_seconds"],
+                )
+        else:
+            sum_err = _get_last_tamil_summary_error()
+            if sum_err.get("is_global") and sum_err.get("is_retryable"):
+                raise TamilReelAIDeferredError(
+                    str(sum_err.get("reason") or "Tamil summary AI unavailable."),
+                    error_kind=str(sum_err.get("error_kind") or "provider_rate_limit"),
+                    retry_after_seconds=sum_err.get("retry_after_seconds"),
+                )
         raise TamilReelContentError(
             prefix + "Tamil Reel pre-save validation failed: " + " ".join(bundle["errors"])[:280]
         )
@@ -1326,7 +1413,7 @@ def prepare_cycle_content(
     video_quota = min(target_video_quota, calendar_video_quota)
     image_quota = min(target_image_quota, calendar_image_quota)
 
-    # Select distinct verified stories — 1 per slot (default 3 distinct stories per cycle)
+    # Select distinct verified stories — prioritize eligible articles that already have clean Tamil summaries.
     selection_stats: dict[str, Any] = {"skipped": []}
     articles = select_batch_articles(
         workspace,
@@ -1336,6 +1423,7 @@ def prepare_cycle_content(
         now=check_now,
         require_cleared_rights=True,
         selection_stats=selection_stats,
+        prefer_tamil_summary=True,
     )
 
     prepared_reels = 0
@@ -1345,7 +1433,13 @@ def prepare_cycle_content(
     updated_slots: list[dict[str, Any]] = list(overdue_skipped_slots)
     pending_articles: list[NewsArticle] = [a for a in articles if a]
     excluded_article_ids: set[Any] = set()
-    ai_block_state: dict[str, Any] = {"blocked": False, "retryable": False, "reason": ""}
+    ai_block_state: dict[str, Any] = {
+        "blocked": False,
+        "retryable": False,
+        "reason": "",
+        "error_kind": "",
+        "retry_after_seconds": None,
+    }
 
     def _pop_next_article(
         *,
@@ -1448,16 +1542,14 @@ def prepare_cycle_content(
             if article is None:
                 err_detail = str(ai_block_state["reason"] or "Tamil translation temporarily unavailable.")
                 if ai_block_state["retryable"] and slot_is_upcoming:
-                    if "quota" in err_detail.lower() and "free-tier ai" in err_detail.lower():
-                        slot.skip_or_error_reason = (
-                            f"Deferred until IST quota reset (00:00 IST): Tamil summary unavailable — {err_detail}"
-                        )[:300]
-                        retry_at = next_reset_utc
-                    else:
-                        slot.skip_or_error_reason = (
-                            f"Deferred (Tamil translation unavailable): {err_detail}"
-                        )[:300]
-                        retry_at = check_now + timedelta(minutes=10)
+                    defer_reason, retry_at = _format_ai_deferral(
+                        str(ai_block_state.get("error_kind") or ""),
+                        err_detail,
+                        check_now=check_now,
+                        next_reset_utc=next_reset_utc,
+                        retry_after_seconds=ai_block_state.get("retry_after_seconds"),
+                    )
+                    slot.skip_or_error_reason = defer_reason
                     slot.status = DailyReelSlot.Status.PENDING
                     slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
                     deferred_count += 1
@@ -1529,12 +1621,13 @@ def prepare_cycle_content(
                     else:
                         project = existing_vp
 
+                reel_ai_deferred: TamilReelAIDeferredError | None = None
                 if project is None:
                     candidate_queue = [article]
                     max_replacements = 3 if slot_is_upcoming else 0
                     for _attempt in range(max_replacements + 1):
                         if _attempt >= len(candidate_queue):
-                            repl_art = _pop_next_article()
+                            repl_art = _pop_next_article(prefer_tamil_summary=True)
                             if repl_art is None:
                                 break
                             excluded_article_ids.add(repl_art.id)
@@ -1544,6 +1637,15 @@ def prepare_cycle_content(
                             with transaction.atomic():
                                 project = _create_single_article_tamil_reel_project(workspace, cand, locked_slot)
                             chosen_article = cand
+                            break
+                        except TamilReelAIDeferredError as exc:
+                            reel_ai_deferred = exc
+                            last_reel_err = str(exc)
+                            ai_block_state["blocked"] = True
+                            ai_block_state["retryable"] = True
+                            ai_block_state["reason"] = str(exc)
+                            ai_block_state["error_kind"] = exc.error_kind
+                            ai_block_state["retry_after_seconds"] = exc.retry_after_seconds
                             break
                         except TamilReelContentError as exc:
                             last_reel_err = str(exc)
@@ -1557,6 +1659,30 @@ def prepare_cycle_content(
                             continue
 
                 if project is None:
+                    if reel_ai_deferred is not None and slot_is_upcoming:
+                        defer_reason, retry_at = _format_ai_deferral(
+                            reel_ai_deferred.error_kind,
+                            str(reel_ai_deferred),
+                            check_now=check_now,
+                            next_reset_utc=next_reset_utc,
+                            retry_after_seconds=reel_ai_deferred.retry_after_seconds,
+                        )
+                        locked_slot.status = DailyReelSlot.Status.PENDING
+                        locked_slot.skip_or_error_reason = defer_reason
+                        locked_slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
+                        deferred_count += 1
+                        updated_slots.append(
+                            {
+                                "slot_id": str(locked_slot.id),
+                                "post_type": locked_slot.post_type,
+                                "slot_time_ist": locked_slot.slot_time_ist,
+                                "status": locked_slot.status,
+                                "deferred": True,
+                                "retry_after_utc": to_utc_iso(retry_at),
+                                "reason": locked_slot.skip_or_error_reason,
+                            }
+                        )
+                        continue
                     locked_slot.status = DailyReelSlot.Status.SKIPPED
                     locked_slot.skip_or_error_reason = (
                         f"Tamil validation failed after bounded retries; no clean replacement found: {last_reel_err}"
@@ -1659,6 +1785,8 @@ def prepare_cycle_content(
                             ai_block_state["blocked"] = True
                             ai_block_state["retryable"] = bool(sum_err.get("is_retryable"))
                             ai_block_state["reason"] = last_img_err
+                            ai_block_state["error_kind"] = str(sum_err.get("error_kind") or "")
+                            ai_block_state["retry_after_seconds"] = sum_err.get("retry_after_seconds")
                             # Immediately pivot to eligible alternates that already have a clean Tamil summary.
                             if not slot_is_upcoming:
                                 break
@@ -1671,16 +1799,14 @@ def prepare_cycle_content(
 
                 if not img_ready:
                     if deferred_for_ai and slot_is_upcoming:
-                        if "quota" in last_img_err.lower() and "free-tier ai" in last_img_err.lower():
-                            locked_slot.skip_or_error_reason = (
-                                f"Deferred until IST quota reset (00:00 IST): Tamil summary unavailable — {last_img_err}"
-                            )[:300]
-                            retry_at = next_reset_utc
-                        else:
-                            locked_slot.skip_or_error_reason = (
-                                f"Deferred (Tamil translation unavailable): {last_img_err}"
-                            )[:300]
-                            retry_at = check_now + timedelta(minutes=10)
+                        defer_reason, retry_at = _format_ai_deferral(
+                            str(ai_block_state.get("error_kind") or ""),
+                            last_img_err,
+                            check_now=check_now,
+                            next_reset_utc=next_reset_utc,
+                            retry_after_seconds=ai_block_state.get("retry_after_seconds"),
+                        )
+                        locked_slot.skip_or_error_reason = defer_reason
                         locked_slot.status = DailyReelSlot.Status.PENDING
                         locked_slot.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
                         deferred_count += 1
@@ -2890,6 +3016,8 @@ def get_daily_reel_dashboard(
         "last_verified_at": to_utc_iso(ig_acct.last_verified_at) if ig_acct else None,
     }
 
+    from apps.ai_agents.services import get_workspace_ai_budget_snapshot
+
     gemini_logs_today = AIUsageLog.objects.filter(
         workspace=workspace,
         provider__iexact="gemini",
@@ -2897,15 +3025,27 @@ def get_daily_reel_dashboard(
         created_at__lt=end_utc,
     )
     gemini_used_today = gemini_logs_today.count()
-    gemini_failed_today = gemini_logs_today.filter(succeeded=False).count()
-    gemini_quota_errors_today = gemini_logs_today.filter(
+    in_flight_reserved_today = gemini_logs_today.filter(
         succeeded=False,
-    ).filter(
+        error_message__startswith="[reserved]",
+    ).count()
+    gemini_failed_logs = gemini_logs_today.filter(succeeded=False).exclude(
+        error_message__startswith="[reserved]",
+    )
+    gemini_failed_today = gemini_failed_logs.count()
+    gemini_quota_errors_today = gemini_failed_logs.filter(
         Q(error_message__icontains="429")
         | Q(error_message__icontains="quota")
         | Q(error_message__icontains="RESOURCE_EXHAUSTED")
     ).count()
-    gemini_limit = int(getattr(settings, "GEMINI_DAILY_REQUEST_LIMIT", 1500) or 1500)
+    gemini_503_errors_today = gemini_failed_logs.filter(
+        Q(error_message__icontains="503")
+        | Q(error_message__icontains="UNAVAILABLE")
+        | Q(error_message__icontains="overloaded")
+    ).count()
+    ai_budget = get_workspace_ai_budget_snapshot(workspace, now=now)
+    gemini_limit = int(ai_budget["daily_limit"])
+    gemini_cooldown = ai_budget.get("cooldown") or {}
 
     reason_counts: dict[tuple[str, str], int] = {}
     for _s, eff, _is_canc, is_def, eff_reason in enriched_slots:
@@ -3003,8 +3143,23 @@ def get_daily_reel_dashboard(
             "requests_used_today": gemini_used_today,
             "requests_limit": gemini_limit,
             "requests_remaining": max(0, gemini_limit - gemini_used_today),
+            "in_flight_reserved_today": in_flight_reserved_today,
+            "limit_source": ai_budget["limit_source"],
+            "ai_visual_metadata_enabled": ai_budget["ai_visual_metadata_enabled"],
+            "visual_metadata_limit": ai_budget["visual_metadata_limit"],
+            "visual_metadata_used": ai_budget["visual_metadata_used"],
+            "by_agent": ai_budget["by_agent"],
+            "reserved_for_reels": ai_budget["reserve_for_reels"],
+            "reserved_for_scheduled_content": ai_budget["reserve_for_scheduled_content"],
+            "next_reset_at_utc": ai_budget["next_reset_at_utc"],
+            "next_reset_at_ist": ai_budget["next_reset_at_ist"],
             "failed_today": gemini_failed_today,
             "quota_errors_today": gemini_quota_errors_today,
+            "service_unavailable_errors_today": gemini_503_errors_today,
+            "cooldown_active": bool(gemini_cooldown),
+            "cooldown_kind": str(gemini_cooldown.get("error_kind") or ""),
+            "cooldown_reason": str(gemini_cooldown.get("reason") or ""),
+            "cooldown_until": gemini_cooldown.get("cooldown_until"),
             "quota_exhausted": bool(gemini_used_today >= gemini_limit or gemini_quota_errors_today > 0),
         },
         "jobs_summary": {

@@ -678,6 +678,61 @@ def sync_instagram_insights(
     }
 
 
+def auto_sync_due_instagram_insights(
+    workspace: Workspace,
+    *,
+    interval_seconds: int | None = None,
+    days: int = 7,
+    limit: int = 25,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """
+    Best-effort periodic insights sync throttled by BOTH cache and persisted
+    AnalyticsSnapshot.updated_at so process restarts/cold starts never hammer Meta API.
+    """
+    check_now = now or timezone.now()
+    if not timezone.is_aware(check_now):
+        check_now = timezone.make_aware(check_now, dt_timezone.utc)
+    min_interval = max(
+        300,
+        int(
+            interval_seconds
+            if interval_seconds is not None
+            else (getattr(settings, "ANALYTICS_AUTO_SYNC_INTERVAL_SECONDS", 3600) or 3600)
+        ),
+    )
+
+    latest_snap_at = (
+        AnalyticsSnapshot.objects.filter(workspace=workspace)
+        .order_by("-updated_at")
+        .values_list("updated_at", flat=True)
+        .first()
+    )
+    if latest_snap_at is not None:
+        if not timezone.is_aware(latest_snap_at):
+            latest_snap_at = timezone.make_aware(latest_snap_at, dt_timezone.utc)
+        age_seconds = (check_now - latest_snap_at).total_seconds()
+        if age_seconds < min_interval:
+            return {
+                "synced": False,
+                "cached": True,
+                "status": "skipped_fresh",
+                "reason": f"Latest analytics snapshot is {int(max(0, age_seconds))}s old (interval {min_interval}s).",
+                "last_synced_at": latest_snap_at.isoformat(),
+                "media_synced": 0,
+                "media_failed": 0,
+                "account_synced": False,
+            }
+
+    return sync_instagram_insights(
+        workspace,
+        days=days,
+        limit=limit,
+        force=False,
+        now=check_now,
+    )
+
+
 def _compute_engagement_total(
     likes: int | None,
     comments: int | None,

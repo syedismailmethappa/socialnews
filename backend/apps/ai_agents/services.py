@@ -10,7 +10,9 @@ import html
 import json
 import logging
 import re
+import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -19,6 +21,8 @@ from zoneinfo import ZoneInfo
 import feedparser
 import requests
 from django.conf import settings
+from django.core.cache import cache
+from django.db import transaction
 from django.utils import timezone as dj_timezone
 from pydantic import BaseModel, Field, ValidationError
 
@@ -70,61 +74,552 @@ class VideoScriptSchema(BaseModel):
     closing_message: str
 
 
+_AI_CALL_CONTEXT = threading.local()
+_RETRY_AFTER_DELAY_RE = re.compile(r"retry\s*(?:delay|in|after)?\s*[:=]?\s*(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
+_VISUAL_METADATA_AGENTS = {"visual_search_metadata"}
+
+
+class GeminiQuotaExceededError(RuntimeError):
+    """Raised on internal budget cap, budget reservation, provider 429 daily quota, or rate-limit errors."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_kind: str = "provider_rate_limit",
+        retry_after_seconds: int | None = None,
+        status_code: int | None = 429,
+    ) -> None:
+        super().__init__(message)
+        self.error_kind = error_kind
+        self.retry_after_seconds = retry_after_seconds
+        self.status_code = status_code
+
+
+class GeminiTransientError(RuntimeError):
+    """Raised on transient Gemini 503/502/504/UNAVAILABLE/timeout failures after bounded retries."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after_seconds: int | None = None,
+        status_code: int | None = 503,
+    ) -> None:
+        super().__init__(message)
+        self.error_kind = "service_unavailable"
+        self.retry_after_seconds = retry_after_seconds
+        self.status_code = status_code
+
+
+@contextmanager
+def ai_call_priority(priority: str):
+    """Temporarily mark thread-local AI call priority (e.g. 'reel' to access reserved capacity)."""
+    prev = getattr(_AI_CALL_CONTEXT, "priority", "normal")
+    _AI_CALL_CONTEXT.priority = str(priority or "normal").strip().lower()
+    try:
+        yield
+    finally:
+        _AI_CALL_CONTEXT.priority = prev
+
+
+def _current_ai_priority() -> str:
+    return str(getattr(_AI_CALL_CONTEXT, "priority", "normal") or "normal").strip().lower()
+
+
+def _gemini_cooldown_cache_key(workspace_id: Any) -> str:
+    return f"gemini:cooldown:{workspace_id}"
+
+
+def get_gemini_cooldown_state(workspace: Workspace | Any, *, now: datetime | None = None) -> dict[str, Any] | None:
+    """Return active Gemini cooldown metadata for a workspace, or None if expired/absent."""
+    ws_id = getattr(workspace, "id", None)
+    if ws_id is None:
+        return None
+    raw = cache.get(_gemini_cooldown_cache_key(ws_id))
+    if not isinstance(raw, dict):
+        return None
+    until_str = raw.get("cooldown_until")
+    if not until_str:
+        return None
+    check_now = now or dj_timezone.now()
+    if not dj_timezone.is_aware(check_now):
+        check_now = dj_timezone.make_aware(check_now, timezone.utc)
+    try:
+        until_dt = datetime.fromisoformat(str(until_str))
+        if not dj_timezone.is_aware(until_dt):
+            until_dt = dj_timezone.make_aware(until_dt, timezone.utc)
+    except ValueError:
+        return None
+    if until_dt <= check_now:
+        cache.delete(_gemini_cooldown_cache_key(ws_id))
+        return None
+    remaining = max(1, int((until_dt - check_now).total_seconds()))
+    return {
+        "error_kind": str(raw.get("error_kind") or "provider_rate_limit"),
+        "reason": str(raw.get("reason") or ""),
+        "cooldown_until": until_dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "retry_after_seconds": remaining,
+    }
+
+
+def set_gemini_cooldown(
+    workspace: Workspace | Any,
+    *,
+    error_kind: str,
+    reason: str,
+    cooldown_seconds: int,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Store a workspace-scoped Gemini cooldown in Django cache to prevent retry storms."""
+    ws_id = getattr(workspace, "id", None)
+    check_now = now or dj_timezone.now()
+    if not dj_timezone.is_aware(check_now):
+        check_now = dj_timezone.make_aware(check_now, timezone.utc)
+    ttl = max(15, int(cooldown_seconds))
+    until_dt = check_now + timedelta(seconds=ttl)
+    payload = {
+        "error_kind": str(error_kind or "provider_rate_limit"),
+        "reason": re.sub(r"\s+", " ", str(reason or "")).strip()[:240],
+        "cooldown_until": until_dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "retry_after_seconds": ttl,
+    }
+    if ws_id is not None:
+        cache.set(_gemini_cooldown_cache_key(ws_id), payload, timeout=ttl)
+    return payload
+
+
+def clear_gemini_cooldown(workspace: Workspace | Any) -> None:
+    ws_id = getattr(workspace, "id", None)
+    if ws_id is not None:
+        cache.delete(_gemini_cooldown_cache_key(ws_id))
+
+
+def parse_gemini_retry_after_seconds(exc_message: str, default_seconds: int = 180) -> int:
+    m = _RETRY_AFTER_DELAY_RE.search(str(exc_message or ""))
+    if m:
+        try:
+            parsed = int(float(m.group(1)) + 0.999)
+            return max(30, min(900, parsed))
+        except (TypeError, ValueError):
+            pass
+    return max(30, min(900, int(default_seconds)))
+
+
+def classify_gemini_exception(exc: Exception) -> tuple[str, int | None, int | None]:
+    """
+    Classify a Gemini/transport exception cleanly without conflating 503 with 429 or
+    internal app caps with provider quotas.
+    Returns (error_kind, status_code, retry_after_seconds).
+    """
+    if isinstance(exc, GeminiQuotaExceededError):
+        return exc.error_kind, exc.status_code, exc.retry_after_seconds
+    if isinstance(exc, GeminiTransientError):
+        return exc.error_kind, exc.status_code, exc.retry_after_seconds
+
+    msg = re.sub(r"\s+", " ", str(exc or type(exc).__name__)).strip()
+    low = msg.lower()
+    raw_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    code_int: int | None = None
+    try:
+        if raw_code is not None:
+            code_int = int(raw_code)
+    except (TypeError, ValueError):
+        code_int = None
+
+    if "gemini_api_key" in low and "not configured" in low:
+        return "missing_key", None, None
+
+    if "budget reserved" in low or "sub-budget" in low or "visual metadata limit" in low:
+        return "budget_reserved", None, None
+
+    if "max_ai_requests_daily" in low or "daily free-tier ai request quota" in low or "internal daily ai budget" in low:
+        return "internal_daily_quota", 429, None
+
+    is_429 = (
+        code_int == 429
+        or "429" in low
+        or "resource_exhausted" in low
+        or "too many requests" in low
+        or "quota exceeded" in low
+        or "rate limit" in low
+        or "rate_limit" in low
+    )
+    if is_429:
+        is_daily = any(
+            tok in low
+            for tok in (
+                "per day",
+                "perday",
+                "per_day",
+                "daily quota",
+                "generaterequestsperday",
+                "requestsperday",
+                "limit: 0",
+                "free_tier_requests",
+            )
+        )
+        if is_daily:
+            return "provider_daily_quota", 429, None
+        default_429 = int(getattr(settings, "GEMINI_429_COOLDOWN_SECONDS", 180) or 180)
+        return "provider_rate_limit", 429, parse_gemini_retry_after_seconds(msg, default_seconds=default_429)
+
+    is_503 = (
+        code_int in {500, 502, 503, 504}
+        or any(
+            tok in low
+            for tok in (
+                "503",
+                "502",
+                "504",
+                "unavailable",
+                "overloaded",
+                "high demand",
+                "deadline exceeded",
+                "timed out",
+                "timeout",
+                "connection reset",
+                "connection aborted",
+                "temporary failure",
+            )
+        )
+    )
+    if is_503:
+        default_503 = int(getattr(settings, "GEMINI_503_COOLDOWN_SECONDS", 120) or 120)
+        return "service_unavailable", code_int or 503, default_503
+
+    return "other", code_int, None
+
+
+def _count_pending_scheduled_reserves(workspace: Workspace, now_utc: datetime) -> dict[str, int]:
+    """
+    Compute minimum AI calls to reserve for upcoming unassigned PENDING IST slots today.
+    Never fails caller if slot tables are unavailable in minimal unit tests.
+    """
+    try:
+        from apps.news.models import NewsSummary
+        from apps.publishing.models import ContentDraft, DailyReelSlot
+
+        today_ist = now_utc.astimezone(_IST_TZ).date()
+        overdue_cutoff = now_utc - timedelta(minutes=15)
+        pending_slots = list(
+            DailyReelSlot.objects.filter(
+                workspace=workspace,
+                slot_date_ist=today_ist,
+                status=DailyReelSlot.Status.PENDING,
+                article__isnull=True,
+                scheduled_for__gte=overdue_cutoff,
+            ).values_list("post_type", flat=True)
+        )
+        pending_reels = sum(1 for pt in pending_slots if pt == ContentDraft.PostType.REEL)
+        pending_images = sum(1 for pt in pending_slots if pt == ContentDraft.PostType.IMAGE)
+
+        # Discount image slots that can already be served by existing Tamil summaries.
+        cached_ta_count = 0
+        if pending_images > 0:
+            freshness_cutoff = now_utc - timedelta(hours=36)
+            cached_ta_count = (
+                NewsSummary.objects.filter(
+                    article__workspace=workspace,
+                    article__is_duplicate=False,
+                    article__published_at__gte=freshness_cutoff,
+                    language="ta",
+                )
+                .exclude(headline="")
+                .exclude(summary="")
+                .values("article_id")
+                .distinct()
+                .count()
+            )
+        untranslated_image_need = max(0, pending_images - cached_ta_count)
+        return {
+            "pending_reel_slots": pending_reels,
+            "pending_image_slots": pending_images,
+            "reserve_for_reels": pending_reels,
+            "reserve_for_scheduled_content": pending_reels + untranslated_image_need,
+        }
+    except Exception:
+        return {
+            "pending_reel_slots": 0,
+            "pending_image_slots": 0,
+            "reserve_for_reels": 0,
+            "reserve_for_scheduled_content": 0,
+        }
+
+
+def get_workspace_ai_budget_snapshot(workspace: Workspace, *, now: datetime | None = None) -> dict[str, Any]:
+    """Return authoritative IST-day internal AI budget usage, breakdown, reserves, and cooldown state."""
+    check_now = now or dj_timezone.now()
+    if not dj_timezone.is_aware(check_now):
+        check_now = dj_timezone.make_aware(check_now, timezone.utc)
+    start_utc, end_utc = _ist_day_bounds_utc()
+    max_daily = max(1, int(getattr(settings, "MAX_AI_REQUESTS_DAILY", 60) or 60))
+    max_visual_meta = max(0, int(getattr(settings, "MAX_AI_VISUAL_METADATA_DAILY", 4)))
+
+    logs_qs = AIUsageLog.objects.filter(
+        workspace=workspace,
+        created_at__gte=start_utc,
+        created_at__lt=end_utc,
+    )
+    by_agent: dict[str, int] = {}
+    daily_count = 0
+    for agent_key in logs_qs.values_list("agent_name", flat=True):
+        daily_count += 1
+        norm_key = str(agent_key or "unknown")
+        by_agent[norm_key] = by_agent.get(norm_key, 0) + 1
+
+    remaining_total = max(0, max_daily - daily_count)
+    used_visual_meta = sum(by_agent.get(a, 0) for a in _VISUAL_METADATA_AGENTS)
+    reserves = _count_pending_scheduled_reserves(workspace, check_now)
+    cooldown = get_gemini_cooldown_state(workspace, now=check_now)
+    next_reset_ist_dt = end_utc.astimezone(_IST_TZ)
+    visual_meta_enabled = bool(getattr(settings, "AI_VISUAL_METADATA_ENABLED", False))
+
+    return {
+        "daily_limit": max_daily,
+        "daily_used": daily_count,
+        "remaining_total": remaining_total,
+        "limit_source": "internal_app_cap",
+        "ai_visual_metadata_enabled": visual_meta_enabled,
+        "visual_metadata_limit": max_visual_meta,
+        "visual_metadata_used": used_visual_meta,
+        "visual_metadata_remaining": max(0, max_visual_meta - used_visual_meta),
+        "by_agent": by_agent,
+        "pending_reel_slots": reserves["pending_reel_slots"],
+        "pending_image_slots": reserves["pending_image_slots"],
+        "reserve_for_reels": reserves["reserve_for_reels"],
+        "reserve_for_scheduled_content": reserves["reserve_for_scheduled_content"],
+        "next_reset_at_utc": end_utc.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "next_reset_at_ist": next_reset_ist_dt.strftime("%Y-%m-%d %H:%M IST"),
+        "cooldown": cooldown,
+    }
+
+
+def _has_retry_budget(workspace: Workspace, agent_name: str, *, priority: str = "normal") -> bool:
+    """Return True if at least 1 unreserved Gemini call remains for a validation retry."""
+    snap = get_workspace_ai_budget_snapshot(workspace)
+    if snap["cooldown"]:
+        return False
+    remaining = int(snap["remaining_total"])
+    if remaining <= 0:
+        return False
+    if agent_name == "editorial_agent" and priority != "reel":
+        return remaining > int(snap["reserve_for_reels"])
+    return True
+
+
+_RESERVED_LOG_MARKER = "[reserved] in-flight Gemini request"
+
+
 def _call_gemini_json(workspace: Workspace, agent_name: str, system_instruction: str, prompt: str) -> dict[str, Any]:
-    """Server-side Gemini call using google-genai SDK with structured JSON output and usage logging."""
+    """
+    Server-side Gemini call using google-genai SDK with structured JSON output,
+    atomic concurrency-safe IST-day budget reservation, capacity reservation for
+    scheduled Reels/Images, bounded 503 retries, 429 fail-fast cooldowns, and usage logging.
+    """
     api_key = settings.GEMINI_API_KEY
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is not configured on the backend.")
 
-    start_utc, end_utc = _ist_day_bounds_utc()
-    daily_count = AIUsageLog.objects.filter(
-        workspace=workspace,
-        created_at__gte=start_utc,
-        created_at__lt=end_utc,
-    ).count()
-    if daily_count >= settings.MAX_AI_REQUESTS_DAILY:
-        raise RuntimeError("Daily free-tier AI request quota reached. Remaining jobs paused.")
+    now_utc = dj_timezone.now()
+    if not dj_timezone.is_aware(now_utc):
+        now_utc = dj_timezone.make_aware(now_utc, timezone.utc)
 
-    from google import genai
-    from google.genai import types
-
+    priority = _current_ai_priority()
     model = settings.GEMINI_DEFAULT_MODEL
-    client = genai.Client(api_key=api_key)
-    try:
-        response = client.models.generate_content(
-            model=model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                response_mime_type="application/json",
-            ),
-        )
-        raw_text = (response.text or "").strip()
-        parsed = json.loads(raw_text)
-        usage = getattr(response, "usage_metadata", None)
-        prompt_tokens = getattr(usage, "prompt_token_count", 0) or 0
-        completion_tokens = getattr(usage, "candidates_token_count", 0) or 0
-        AIUsageLog.objects.create(
-            workspace=workspace,
-            provider="gemini",
-            model=model,
-            agent_name=agent_name,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=prompt_tokens + completion_tokens,
-            succeeded=True,
-        )
-        return parsed
-    except Exception as exc:
-        AIUsageLog.objects.create(
+    reservation_log: AIUsageLog | None = None
+
+    # Atomically lock the Workspace row, verify cooldown/budget/reserves, and insert an
+    # in-flight reservation row so concurrent workers can never overspend MAX_AI_REQUESTS_DAILY.
+    # The DB lock is released immediately before making the external HTTP call to Gemini.
+    with transaction.atomic():
+        if getattr(workspace, "id", None) is not None:
+            Workspace.objects.select_for_update().filter(id=workspace.id).first()
+
+        cooldown = get_gemini_cooldown_state(workspace, now=now_utc)
+        if cooldown:
+            cd_kind = cooldown["error_kind"]
+            cd_reason = cooldown["reason"] or f"Gemini cooldown active ({cd_kind})."
+            cd_retry = int(cooldown["retry_after_seconds"])
+            if cd_kind == "service_unavailable":
+                raise GeminiTransientError(
+                    f"Gemini temporarily unavailable (503 cooldown, retry in {cd_retry}s): {cd_reason}",
+                    retry_after_seconds=cd_retry,
+                    status_code=503,
+                )
+            raise GeminiQuotaExceededError(
+                cd_reason,
+                error_kind=cd_kind,
+                retry_after_seconds=cd_retry,
+                status_code=429,
+            )
+
+        snap = get_workspace_ai_budget_snapshot(workspace, now=now_utc)
+        daily_count = int(snap["daily_used"])
+        max_daily = int(snap["daily_limit"])
+        remaining_total = int(snap["remaining_total"])
+        if daily_count >= max_daily:
+            raise GeminiQuotaExceededError(
+                f"Daily free-tier AI request quota reached (internal MAX_AI_REQUESTS_DAILY={max_daily}, used={daily_count}). Remaining jobs paused until 00:00 IST reset.",
+                error_kind="internal_daily_quota",
+                status_code=429,
+            )
+
+        if agent_name in _VISUAL_METADATA_AGENTS:
+            if not bool(snap["ai_visual_metadata_enabled"]):
+                raise GeminiQuotaExceededError(
+                    "AI visual search metadata is disabled (AI_VISUAL_METADATA_ENABLED=false); using deterministic keywords.",
+                    error_kind="budget_reserved",
+                    status_code=None,
+                )
+            if int(snap["visual_metadata_used"]) >= int(snap["visual_metadata_limit"]):
+                raise GeminiQuotaExceededError(
+                    f"Visual search metadata sub-budget reached ({snap['visual_metadata_used']}/{snap['visual_metadata_limit']}); using deterministic keywords.",
+                    error_kind="budget_reserved",
+                    status_code=None,
+                )
+            if remaining_total <= int(snap["reserve_for_scheduled_content"]):
+                raise GeminiQuotaExceededError(
+                    f"AI budget reserved for scheduled Reels/Images ({remaining_total} remaining, {snap['reserve_for_scheduled_content']} reserved); using deterministic keywords.",
+                    error_kind="budget_reserved",
+                    status_code=None,
+                )
+        elif agent_name == "editorial_agent" and priority != "reel":
+            reserve_reels = int(snap["reserve_for_reels"])
+            if reserve_reels > 0 and remaining_total <= reserve_reels:
+                raise GeminiQuotaExceededError(
+                    f"AI budget reserved for upcoming scheduled Reel scripts ({remaining_total} remaining, {reserve_reels} reserved).",
+                    error_kind="budget_reserved",
+                    status_code=None,
+                )
+
+        reservation_log = AIUsageLog.objects.create(
             workspace=workspace,
             provider="gemini",
             model=model,
             agent_name=agent_name,
             succeeded=False,
-            error_message=str(exc)[:500],
+            error_message=_RESERVED_LOG_MARKER,
         )
+
+    try:
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=api_key)
+    except Exception:
+        # Release the reservation cleanly if SDK initialization fails before any HTTP request.
+        if reservation_log is not None:
+            reservation_log.delete()
         raise
+
+    max_503_retries = max(0, min(3, int(getattr(settings, "GEMINI_MAX_503_RETRIES", 2))))
+    backoff_base = max(0.0, min(10.0, float(getattr(settings, "GEMINI_503_RETRY_BACKOFF_SECONDS", 1.5))))
+
+    last_exc: Exception | None = None
+    last_kind = "other"
+    last_code: int | None = None
+    last_retry_after: int | None = None
+    attempts_made = 0
+
+    for attempt in range(max_503_retries + 1):
+        attempts_made += 1
+        try:
+            response = client.models.generate_content(
+                model=model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    response_mime_type="application/json",
+                ),
+            )
+            raw_text = (response.text or "").strip()
+            parsed = json.loads(raw_text)
+            usage = getattr(response, "usage_metadata", None)
+            prompt_tokens = getattr(usage, "prompt_token_count", 0) or 0
+            completion_tokens = getattr(usage, "candidates_token_count", 0) or 0
+            if reservation_log is not None:
+                reservation_log.prompt_tokens = prompt_tokens
+                reservation_log.completion_tokens = completion_tokens
+                reservation_log.total_tokens = prompt_tokens + completion_tokens
+                reservation_log.succeeded = True
+                reservation_log.error_message = ""
+                reservation_log.save(
+                    update_fields=[
+                        "prompt_tokens",
+                        "completion_tokens",
+                        "total_tokens",
+                        "succeeded",
+                        "error_message",
+                        "updated_at",
+                    ]
+                )
+            return parsed
+        except Exception as exc:
+            last_exc = exc
+            err_kind, status_code, retry_after = classify_gemini_exception(exc)
+            last_kind, last_code, last_retry_after = err_kind, status_code, retry_after
+            # Retry ONLY transient 503/502/504/timeout service errors with bounded backoff.
+            # NEVER blindly retry 429 quota/rate-limit errors.
+            if err_kind == "service_unavailable" and attempt < max_503_retries:
+                sleep_s = min(8.0, backoff_base * (2 ** attempt))
+                logger.warning(
+                    "Gemini 503/unavailable for agent=%s (attempt %d/%d); retrying in %.1fs: %s",
+                    agent_name,
+                    attempt + 1,
+                    max_503_retries + 1,
+                    sleep_s,
+                    str(exc)[:180],
+                )
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
+                continue
+            break
+
+    err_text = str(last_exc)[:480] if last_exc is not None else "Unknown Gemini error"
+    if attempts_made > 1:
+        err_text = f"[{attempts_made} attempts] {err_text}"[:500]
+    if reservation_log is not None:
+        reservation_log.succeeded = False
+        reservation_log.error_message = err_text
+        reservation_log.save(update_fields=["succeeded", "error_message", "updated_at"])
+
+    if last_kind == "provider_daily_quota":
+        _, next_reset_utc = _ist_day_bounds_utc()
+        reset_seconds = max(300, int((next_reset_utc - now_utc).total_seconds()))
+        msg = f"Provider daily Gemini quota exhausted (HTTP 429): {str(last_exc)[:200]}"
+        set_gemini_cooldown(workspace, error_kind="provider_daily_quota", reason=msg, cooldown_seconds=reset_seconds, now=now_utc)
+        raise GeminiQuotaExceededError(
+            msg,
+            error_kind="provider_daily_quota",
+            retry_after_seconds=reset_seconds,
+            status_code=429,
+        ) from last_exc
+
+    if last_kind == "provider_rate_limit":
+        cd_seconds = int(last_retry_after or getattr(settings, "GEMINI_429_COOLDOWN_SECONDS", 180) or 180)
+        msg = f"Gemini rate limit reached (HTTP 429, cooldown {cd_seconds}s): {str(last_exc)[:200]}"
+        set_gemini_cooldown(workspace, error_kind="provider_rate_limit", reason=msg, cooldown_seconds=cd_seconds, now=now_utc)
+        raise GeminiQuotaExceededError(
+            msg,
+            error_kind="provider_rate_limit",
+            retry_after_seconds=cd_seconds,
+            status_code=429,
+        ) from last_exc
+
+    if last_kind == "service_unavailable":
+        cd_seconds = int(last_retry_after or getattr(settings, "GEMINI_503_COOLDOWN_SECONDS", 120) or 120)
+        msg = f"Gemini service temporarily unavailable (HTTP {last_code or 503}, cooldown {cd_seconds}s): {str(last_exc)[:200]}"
+        set_gemini_cooldown(workspace, error_kind="service_unavailable", reason=msg, cooldown_seconds=cd_seconds, now=now_utc)
+        raise GeminiTransientError(
+            msg,
+            retry_after_seconds=cd_seconds,
+            status_code=last_code or 503,
+        ) from last_exc
+
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("Gemini request failed without error details.")
 
 
 def _compute_title_hash(title: str) -> str:
@@ -1844,8 +2339,63 @@ def rank_daily_headlines(workspace: Workspace, limit: int = 10) -> list[NewsArti
 
 
 # Agent 4 & 9 — AI Editorial + Caption & Hashtag Agent
-def summarize_article_with_gemini(article: NewsArticle, language: str = "en") -> NewsSummary:
-    """Generate validated structured JSON summary in English, Tamil, or Hindi."""
+def _get_valid_cached_summary(article: NewsArticle, language: str) -> NewsSummary | None:
+    """Return an existing validated NewsSummary for (article, language), or None if missing/invalid."""
+    existing = NewsSummary.objects.filter(article=article, language=language).first()
+    if not existing:
+        return None
+    if not (existing.headline or "").strip() or not (existing.summary or "").strip():
+        return None
+    if language == "ta":
+        from apps.videos.tamil_narration import detect_foreign_scripts, validate_tamil_visual_text
+
+        ok_h, _, _ = validate_tamil_visual_text(
+            existing.headline or "", field_name="headline", min_tamil_chars=4, allow_empty=False
+        )
+        ok_s, _, _ = validate_tamil_visual_text(
+            existing.summary or "", field_name="summary", min_tamil_chars=10, allow_empty=False
+        )
+        if not ok_h or not ok_s:
+            return None
+        for fact in existing.key_facts or []:
+            ok_k, _, _ = validate_tamil_visual_text(
+                str(fact or ""), field_name="key_facts", min_tamil_chars=2, allow_empty=True
+            )
+            if not ok_k:
+                return None
+        if (existing.caption or "").strip():
+            ok_c, _, _ = validate_tamil_visual_text(
+                existing.caption or "",
+                field_name="caption",
+                min_tamil_chars=4,
+                allow_empty=True,
+                allow_hashtags=True,
+            )
+            if not ok_c:
+                return None
+        combined = " ".join([
+            existing.headline or "",
+            existing.summary or "",
+            " ".join(str(x or "") for x in (existing.key_facts or [])),
+            existing.caption or "",
+        ])
+        if detect_foreign_scripts(combined, expected_lang="ta"):
+            return None
+    return existing
+
+
+def summarize_article_with_gemini(
+    article: NewsArticle,
+    language: str = "en",
+    *,
+    force_regenerate: bool = False,
+) -> NewsSummary:
+    """Generate validated structured JSON summary in English, Tamil, or Hindi, reusing valid cached rows."""
+    if not force_regenerate:
+        cached = _get_valid_cached_summary(article, language)
+        if cached is not None:
+            return cached
+
     lang_label = {"en": "English", "ta": "Tamil", "hi": "Hindi"}[language]
     tamil_rule = (
         " CRITICAL LANGUAGE REQUIREMENT: You MUST write headline, summary, key_facts, and caption "
@@ -1925,6 +2475,12 @@ def summarize_article_with_gemini(article: NewsArticle, language: str = "en") ->
         ta_errors = _tamil_summary_errors(validated)
         for _attempt in range(2):
             if not ta_errors:
+                break
+            if not _has_retry_budget(article.workspace, "editorial_agent", priority=_current_ai_priority()):
+                logger.info(
+                    "Skipping Tamil summary validation retry for article %s due to limited/reserved AI budget.",
+                    article.id,
+                )
                 break
             retry_prompt = (
                 "IMPORTANT: Previous output failed Tamil script validation: "
@@ -2102,6 +2658,12 @@ def generate_video_script(workspace: Workspace, articles: list[NewsArticle], lan
         script, is_valid_ta, ta_reasons = _normalize_and_check(script)
         for _attempt in range(2):
             if is_valid_ta:
+                break
+            if not _has_retry_budget(workspace, "video_script_agent", priority="reel"):
+                logger.info(
+                    "Skipping Tamil Reel script validation retry for workspace %s due to exhausted/cooldown AI budget.",
+                    workspace.id,
+                )
                 break
             reason_summary = " ".join(dict.fromkeys(ta_reasons))[:400]
             retry_prompt = (

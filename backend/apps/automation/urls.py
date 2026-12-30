@@ -1779,6 +1779,19 @@ class WorkerPrepareDailyReelsView(APIView):
             total_prepared += int(res.get("prepared_count") or 0)
             summaries.append(res)
 
+            # Best-effort, DB-throttled (hourly) Instagram analytics refresh so snapshots stay current
+            # without impacting minute-level publishing latency or requiring extra worker workflows.
+            try:
+                from apps.analytics.services import auto_sync_due_instagram_insights
+
+                res["analytics_sync"] = auto_sync_due_instagram_insights(ws)
+            except Exception as sync_exc:
+                res["analytics_sync"] = {
+                    "synced": False,
+                    "status": "error",
+                    "reason": str(sync_exc)[:180],
+                }
+
         return Response(
             {
                 "workspaces_checked": len(summaries),
@@ -1787,6 +1800,59 @@ class WorkerPrepareDailyReelsView(APIView):
                 "summaries": summaries,
             },
             status=status.HTTP_202_ACCEPTED if total_prepared > 0 else status.HTTP_200_OK,
+        )
+
+
+class WorkerSyncAnalyticsView(APIView):
+    """Internal authenticated endpoint for scheduled DB-throttled Instagram analytics snapshot refreshes."""
+
+    permission_classes = [IsInternalWorker]
+    authentication_classes = []
+
+    def post(self, request):
+        from apps.analytics.services import auto_sync_due_instagram_insights, sync_instagram_insights
+
+        raw_force = request.data.get("force", False)
+        force = raw_force if isinstance(raw_force, bool) else False
+        try:
+            days = max(1, min(90, int(request.data.get("days") or 7)))
+        except (TypeError, ValueError):
+            days = 7
+        try:
+            limit = max(1, min(100, int(request.data.get("limit") or 25)))
+        except (TypeError, ValueError):
+            limit = 25
+
+        ws_qs = Workspace.objects.filter(automation_paused=False)
+        raw_ws_ids = request.data.get("workspace_ids")
+        if raw_ws_ids is not None:
+            if not isinstance(raw_ws_ids, list):
+                return Response({"detail": "workspace_ids must be a list of UUIDs."}, status=status.HTTP_400_BAD_REQUEST)
+            ws_qs = ws_qs.filter(id__in=_parse_uuid_list(raw_ws_ids))
+
+        configured_raw = getattr(settings, "AUTOMATION_WORKSPACE_IDS", None) or []
+        cfg_uuids = _parse_uuid_list(list(configured_raw))
+        if cfg_uuids:
+            ws_qs = ws_qs.filter(id__in=cfg_uuids)
+
+        results = []
+        synced_count = 0
+        for ws in ws_qs:
+            if force:
+                sync_res = sync_instagram_insights(ws, days=days, limit=limit, force=True)
+            else:
+                sync_res = auto_sync_due_instagram_insights(ws, days=days, limit=limit)
+            if sync_res.get("synced"):
+                synced_count += 1
+            results.append({"workspace_id": str(ws.id), **sync_res})
+
+        return Response(
+            {
+                "workspaces_checked": len(results),
+                "synced_count": synced_count,
+                "results": results,
+            },
+            status=status.HTTP_200_OK,
         )
 
 
@@ -1853,6 +1919,7 @@ urlpatterns = [
     path("daily-cycle/", DailyPipelineTriggerView.as_view(), name="automation-daily-cycle"),
     path("internal/daily-cycle/", WorkerDailyPipelineTriggerView.as_view(), name="worker-daily-cycle"),
     path("internal/prepare-daily-reels/", WorkerPrepareDailyReelsView.as_view(), name="worker-prepare-daily-reels"),
+    path("internal/sync-analytics/", WorkerSyncAnalyticsView.as_view(), name="worker-sync-analytics"),
     path("internal/execute-due-publish/", WorkerExecuteDuePublishView.as_view(), name="worker-execute-due-publish"),
     path("internal/claim/", WorkerClaimJobView.as_view(), name="worker-claim"),
     path("internal/queue-readiness/", WorkerQueueReadinessView.as_view(), name="worker-queue-readiness"),

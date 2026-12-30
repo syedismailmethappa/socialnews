@@ -629,8 +629,23 @@ export interface DashboardGeminiQuota {
   requests_used_today: number;
   requests_limit: number;
   requests_remaining: number;
+  in_flight_reserved_today?: number;
+  limit_source?: string;
+  ai_visual_metadata_enabled?: boolean;
+  visual_metadata_limit?: number;
+  visual_metadata_used?: number;
+  by_agent?: Record<string, number>;
+  reserved_for_reels?: number;
+  reserved_for_scheduled_content?: number;
+  next_reset_at_utc?: string;
+  next_reset_at_ist?: string;
   failed_today: number;
   quota_errors_today: number;
+  service_unavailable_errors_today?: number;
+  cooldown_active?: boolean;
+  cooldown_kind?: string;
+  cooldown_reason?: string;
+  cooldown_until?: string | null;
   quota_exhausted: boolean;
 }
 

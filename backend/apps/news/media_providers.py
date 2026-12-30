@@ -561,10 +561,62 @@ def extract_fallback_keywords(
     }
 
 
-def extract_visual_search_metadata(article: Any, *, workspace: Any = None, use_ai: bool = True) -> dict[str, Any]:
+_VISUAL_META_CACHE_TTL_SECONDS = 86400
+
+
+def _visual_metadata_cache_key(title: str, category: str = "", region: str = "") -> str:
+    import hashlib
+
+    raw = f"{(title or '').strip().lower()}|{(category or '').strip().lower()}|{(region or '').strip().lower()}"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+    return f"media:vmeta:{digest}"
+
+
+def _persist_visual_metadata_cache(article: Any, result: dict[str, Any], cache_key: str | None = None) -> None:
+    if cache_key and result.get("english_keywords") and result.get("main_subject"):
+        try:
+            from django.core.cache import cache
+
+            cache.set(cache_key, result, timeout=_VISUAL_METADATA_CACHE_TTL_SECONDS)
+        except Exception:
+            pass
+    try:
+        if hasattr(article, "save") and hasattr(article, "image_search_metadata"):
+            article.image_search_metadata = result
+            article.save(update_fields=["image_search_metadata", "updated_at"])
+    except Exception:
+        pass
+
+
+def is_deterministic_visual_metadata_reliable(metadata: dict[str, Any], title: str = "") -> bool:
+    """
+    Return True when deterministic keyword extraction already provides strong, specific
+    English search keywords so no Gemini API call is needed.
+    """
+    if not isinstance(metadata, dict):
+        return False
+    keywords = [str(k or "").strip() for k in (metadata.get("english_keywords") or []) if str(k or "").strip()]
+    subject = str(metadata.get("main_subject") or "").strip()
+    if not keywords or not subject:
+        return False
+    ascii_title_tokens = _tokenize(title or "")
+    has_meaningful_ascii_title = len(ascii_title_tokens) >= 2
+    has_multi_word_kw = any(len(re.findall(r"[A-Za-z0-9]{3,}", kw)) >= 2 for kw in keywords)
+    has_clean_subject = len(re.findall(r"[A-Za-z]{4,}", subject)) >= 1
+    return bool(has_meaningful_ascii_title and (has_multi_word_kw or (len(keywords) >= 2 and has_clean_subject)))
+
+
+def extract_visual_search_metadata(
+    article: Any,
+    *,
+    workspace: Any = None,
+    use_ai: bool = True,
+    allow_ai_for_reliable: bool = False,
+) -> dict[str, Any]:
     """
     Extract structured visual search metadata (subject, people, location, event, category,
-    English keywords) using Gemini when configured, cached on article.image_search_metadata.
+    English keywords). Prefers article DB cache, then shared Django cache, then reliable
+    deterministic keywords before ever calling Gemini.
     """
     cached = getattr(article, "image_search_metadata", None)
     if isinstance(cached, dict) and cached.get("english_keywords") and cached.get("main_subject"):
@@ -574,19 +626,42 @@ def extract_visual_search_metadata(article: Any, *, workspace: Any = None, use_a
     excerpt = str(getattr(article, "excerpt", "") or "").strip()
     category = str(getattr(article, "category", "") or "").strip()
     region = str(getattr(article, "region", "") or "").strip()
-    fallback = extract_fallback_keywords(title=title, excerpt=excerpt, category=category, region=region)
+    cache_key = _visual_metadata_cache_key(title, category, region) if title else None
 
-    if not use_ai or not str(_get_setting("GEMINI_API_KEY", "") or "").strip():
+    if cache_key:
+        try:
+            from django.core.cache import cache
+
+            shared_cached = cache.get(cache_key)
+            if isinstance(shared_cached, dict) and shared_cached.get("english_keywords") and shared_cached.get("main_subject"):
+                _persist_visual_metadata_cache(article, shared_cached, None)
+                return shared_cached
+        except Exception:
+            pass
+
+    fallback = extract_fallback_keywords(title=title, excerpt=excerpt, category=category, region=region)
+    is_reliable = is_deterministic_visual_metadata_reliable(fallback, title=title)
+    ai_meta_enabled = bool(_get_setting("AI_VISUAL_METADATA_ENABLED", False))
+
+    if (
+        not use_ai
+        or not ai_meta_enabled
+        or (not allow_ai_for_reliable and is_reliable)
+        or not str(_get_setting("GEMINI_API_KEY", "") or "").strip()
+    ):
+        if is_reliable or not use_ai or not ai_meta_enabled:
+            _persist_visual_metadata_cache(article, fallback, cache_key if is_reliable else None)
         return fallback
 
     ws = workspace or getattr(article, "workspace", None)
     if ws is None:
         return fallback
 
+    persist_result = True
     try:
         from pydantic import BaseModel, Field
 
-        from apps.ai_agents.services import _call_gemini_json
+        from apps.ai_agents.services import GeminiQuotaExceededError, GeminiTransientError, _call_gemini_json
         from apps.core.security import sanitize_untrusted_text
 
         class VisualSearchMetadataSchema(BaseModel):
@@ -635,14 +710,12 @@ def extract_visual_search_metadata(article: Any, *, workspace: Any = None, use_a
     except Exception as exc:
         logger.info("Falling back to deterministic visual search keywords: %s", exc)
         result = fallback
+        # Cache fallback when reliable or when AI budget is explicitly reserved; avoid freezing weak fallback on transient 503/rate-limit.
+        if not is_reliable and isinstance(exc, (GeminiTransientError, GeminiQuotaExceededError)):
+            persist_result = getattr(exc, "error_kind", "") == "budget_reserved"
 
-    # Persist cache safely when article is a Django model instance
-    try:
-        if hasattr(article, "save") and hasattr(article, "image_search_metadata"):
-            article.image_search_metadata = result
-            article.save(update_fields=["image_search_metadata", "updated_at"])
-    except Exception:
-        pass
+    if persist_result:
+        _persist_visual_metadata_cache(article, result, cache_key if (result.get("source") == "gemini" or is_reliable) else None)
     return result
 
 
@@ -1588,7 +1661,7 @@ def discover_multi_source_visual(
     timeout: int | None = None,
     validate_remote_bytes: bool = True,
     request: Any = None,
-    use_ai_metadata: bool = True,
+    use_ai_metadata: bool | None = None,
 ) -> dict[str, Any]:
     """
     Execute the multi-source visual discovery & fallback pipeline in strict priority order:
@@ -1646,8 +1719,13 @@ def discover_multi_source_visual(
             wm_res["attempts"] = attempts
             return wm_res
 
-    # Extract structured search metadata once for all remaining providers
-    metadata = extract_visual_search_metadata(article, workspace=workspace, use_ai=use_ai_metadata)
+    # Extract structured search metadata once for all remaining providers (defaults to AI_VISUAL_METADATA_ENABLED)
+    effective_use_ai = (
+        bool(_get_setting("AI_VISUAL_METADATA_ENABLED", False))
+        if use_ai_metadata is None
+        else (bool(use_ai_metadata) and bool(_get_setting("AI_VISUAL_METADATA_ENABLED", False)))
+    )
+    metadata = extract_visual_search_metadata(article, workspace=workspace, use_ai=effective_use_ai)
     queries = [q for q in ([explicit_query.strip()] + list(metadata.get("english_keywords") or [])) if q]
     if not queries:
         queries = [str(getattr(article, "title", "") or "").strip()[:80]]

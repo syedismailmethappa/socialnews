@@ -299,7 +299,9 @@ class NewsArticleViewSet(WorkspaceScopedQuerySetMixin, viewsets.ModelViewSet):
         if language not in {"en", "ta", "hi"}:
             return Response({"detail": "Language must be en, ta, or hi."}, status=status.HTTP_400_BAD_REQUEST)
         try:
-            summary = summarize_article_with_gemini(article, language=language)
+            raw_force = request.data.get("force_regenerate", False)
+            force_regenerate = raw_force if isinstance(raw_force, bool) else False
+            summary = summarize_article_with_gemini(article, language=language, force_regenerate=force_regenerate)
             return Response(NewsSummarySerializer(summary).data)
         except Exception as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)

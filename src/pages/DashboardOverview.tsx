@@ -1196,7 +1196,26 @@ export function DashboardOverview() {
                   )}
                 >
                   {reelDashboard.gemini_quota.requests_remaining} left · {reelDashboard.gemini_quota.quota_errors_today} quota errs
+                  {reelDashboard.gemini_quota.service_unavailable_errors_today
+                    ? ` · ${reelDashboard.gemini_quota.service_unavailable_errors_today} 503`
+                    : ''}
                 </p>
+                {reelDashboard.gemini_quota.by_agent && Object.keys(reelDashboard.gemini_quota.by_agent).length > 0 && (
+                  <p className="mt-1 text-[10px] text-slate-500 dark:text-slate-400 break-words">
+                    {Object.entries(reelDashboard.gemini_quota.by_agent)
+                      .sort((a, b) => b[1] - a[1])
+                      .map(([agent, count]) => `${agent.replace(/_agent$/, '').replace(/^visual_search_metadata$/, 'visual_meta')}: ${count}`)
+                      .join(' · ')}
+                  </p>
+                )}
+                {reelDashboard.gemini_quota.next_reset_at_ist && (
+                  <p className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">
+                    Resets {reelDashboard.gemini_quota.next_reset_at_ist}
+                    {reelDashboard.gemini_quota.cooldown_active && reelDashboard.gemini_quota.cooldown_kind
+                      ? ` · cooldown (${reelDashboard.gemini_quota.cooldown_kind})`
+                      : ''}
+                  </p>
+                )}
               </div>
             )}
 
