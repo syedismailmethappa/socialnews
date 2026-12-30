@@ -442,20 +442,69 @@ function buildNewsDecision(readiness: QueueReadiness, env: Env): DispatchDecisio
   };
 }
 
+export interface UtcScheduleFlags {
+  utcHour: number;
+  utcMinute: number;
+  runPublish: boolean;
+  runVideo: boolean;
+  runNewsSweep: boolean;
+  runScheduledNews: boolean;
+}
+
+/**
+ * Compute UTC calendar dispatch flags from a Cloudflare scheduled event timestamp.
+ * Strictly uses UTC hours/minutes so delayed events and IST midnight rollovers
+ * stay aligned with the original scheduled tick.
+ */
+export function getUtcScheduleFlags(scheduledTime: number): UtcScheduleFlags {
+  const dt = new Date(scheduledTime);
+  const utcHour = dt.getUTCHours();
+  const utcMinute = dt.getUTCMinutes();
+  const runVideo = utcMinute % 5 === 0;
+  const runScheduledNews = utcHour % 2 === 0 && utcMinute === 30;
+  return {
+    utcHour,
+    utcMinute,
+    runPublish: true,
+    runVideo,
+    runNewsSweep: runVideo,
+    runScheduledNews,
+  };
+}
+
 /**
  * Pure decision function mapping a Cloudflare cron expression + queue readiness
- * snapshot to workflow dispatch decisions.
+ * snapshot (+ optional UTC scheduledTime for the consolidated "* * * * *" trigger)
+ * to workflow dispatch decisions.
  */
 export function evaluateDecisions(
   cron: string,
   readiness: QueueReadiness,
-  env: Env
+  env: Env,
+  scheduledTime?: number
 ): DispatchDecision[] {
   const normalizedCron = cron.trim();
   const decisions: DispatchDecision[] = [];
 
   if (normalizedCron === "* * * * *") {
     decisions.push(buildPublishDecision(readiness, env));
+
+    if (scheduledTime !== undefined && Number.isFinite(scheduledTime)) {
+      const flags = getUtcScheduleFlags(scheduledTime);
+      if (flags.runVideo) {
+        decisions.push(buildVideoDecision(readiness, env));
+      }
+      // Evaluate news at most once per tick, even when the 5-minute sweep and 2-hour schedule overlap (:30 on even UTC hours).
+      if (flags.runScheduledNews) {
+        decisions.push(buildNewsDecision(readiness, env));
+      } else if (flags.runNewsSweep) {
+        const newsDecision = buildNewsDecision(readiness, env);
+        if (newsDecision.shouldDispatch) {
+          decisions.push(newsDecision);
+        }
+      }
+    }
+
     return decisions;
   }
 
@@ -526,9 +575,14 @@ export async function runScheduledTick(
   const slotCooldownSeconds = parsePositiveInt(env.NEWS_COOLDOWN_SECONDS, 1800);
   const ref = env.GITHUB_REF?.trim() || "main";
 
+  const effectiveScheduledTime =
+    Number.isFinite(event.scheduledTime) && event.scheduledTime > 0
+      ? event.scheduledTime
+      : nowMs;
+
   const summary: ScheduledTickSummary = {
     cron: event.cron,
-    scheduledTimeIso: new Date(event.scheduledTime || nowMs).toISOString(),
+    scheduledTimeIso: new Date(effectiveScheduledTime).toISOString(),
     mode,
     ok: true,
     results: [],
@@ -548,7 +602,12 @@ export async function runScheduledTick(
     return summary;
   }
 
-  const decisions = evaluateDecisions(event.cron, readiness, env);
+  const decisions = evaluateDecisions(
+    event.cron,
+    readiness,
+    env,
+    effectiveScheduledTime
+  );
   const lockClient =
     deps.lockClient ?? createDurableObjectLockClient(env.SCHEDULER_LOCK);
 

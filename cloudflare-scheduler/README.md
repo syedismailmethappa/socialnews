@@ -8,9 +8,11 @@ This Worker is **completely separate** from the production frontend Worker (`soc
 
 ## Cron Schedule
 
-- `* * * * *` (every minute) — Checks due publishing jobs and upcoming Instagram media containers. When live gates pass, calls Django's authenticated direct publish endpoint (`POST /api/v1/automation/internal/execute-due-publish/`) for minute-level accuracy without GitHub Actions startup latency.
-- `*/5 * * * *` (every 5 minutes) — Checks queued video/image render jobs (and sweeps missed rolling news cycles).
-- `30 */2 * * *` (every 2 hours UTC) — Fires at exact **even IST hours** (`00:00, 02:00, 04:00, 06:00, 08:00, 10:00, 12:00, 14:00, 16:00, 18:00, 20:00, 22:00 IST`) to collect fresh stories and prepare 1 Reel + 2 Image posts per cycle.
+This Worker uses **one** consolidated Cloudflare Cron trigger (`* * * * *`) to conserve account Cron capacity. On every tick, `src/scheduler.ts` fetches queue readiness **once** and routes dispatch decisions using the event's UTC `scheduledTime` (legacy Cron strings remain supported during trigger transitions, protected by `SchedulerLock`):
+
+- **Every minute** — Checks due publishing jobs and upcoming Instagram media containers. When live gates pass, calls Django's authenticated direct publish endpoint (`POST /api/v1/automation/internal/execute-due-publish/`) for minute-level accuracy without GitHub Actions startup latency.
+- **Every 5 minutes (`utcMinute % 5 === 0`)** — Checks queued video render jobs and runs a news/image recovery sweep (dispatches news only when work is pending).
+- **Minute 30 of every even UTC hour (`utcHour % 2 === 0 && utcMinute === 30`)** — Fires at exact **even IST hours** (`00:00, 02:00, 04:00, 06:00, 08:00, 10:00, 12:00, 14:00, 16:00, 18:00, 20:00, 22:00 IST`) to collect fresh stories and prepare 1 Reel + 2 Image posts per cycle. When this overlaps with the 5-minute schedule, the news decision is evaluated only once.
 
 Default **24/7 Rolling IST schedule** (all timings, intervals, and offsets editable in Settings):
 - **12 Reels/day**: `00:00, 02:00, 04:00, 06:00, 08:00, 10:00, 12:00, 14:00, 16:00, 18:00, 20:00, 22:00 IST`
@@ -96,7 +98,7 @@ npx wrangler secret put GITHUB_ACTIONS_TOKEN
 # Deploy Worker
 npm run deploy
 
-# Verify health endpoint (confirm crons include 30 */2 * * *)
+# Verify health endpoint (confirm crons is ["* * * * *"])
 Invoke-RestMethod -Uri "https://ismanews-scheduler.<your-subdomain>.workers.dev/health"
 ```
 

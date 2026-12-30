@@ -4,7 +4,7 @@ import { describe, it } from "node:test";
 import { dispatchGitHubWorkflow, redactSecrets } from "../src/github.ts";
 import { SchedulerLockManager } from "../src/lock.ts";
 import type { KeyValueStore } from "../src/lock.ts";
-import { evaluateDecisions, runScheduledTick } from "../src/scheduler.ts";
+import { evaluateDecisions, getUtcScheduleFlags, runScheduledTick } from "../src/scheduler.ts";
 import type { LockClient } from "../src/scheduler.ts";
 import type { Env, QueueReadiness } from "../src/types.ts";
 
@@ -715,5 +715,350 @@ describe("dispatchGitHubWorkflow & redactSecrets", () => {
     assert.equal(out.includes("abc.def.ghi"), false);
     assert.equal(out.includes("ghp_1234567890abcdef"), false);
     assert.equal(out.includes("my-secret-val"), false);
+  });
+});
+
+describe("consolidated single-cron UTC dispatch", () => {
+  it("evaluates only publish on normal non-5-minute ticks", () => {
+    const env = makeBaseEnv({ SCHEDULER_MODE: "live" });
+    const readiness = makeReadiness({
+      video: { queued_ready: 1, has_work: true },
+      news: { queued_ready: 1, has_work: true, slot_needs_trigger: true, pending_slot_workspaces: 1 },
+    });
+
+    for (const iso of [
+      "2026-12-30T02:01:00Z",
+      "2026-12-30T02:13:00Z",
+      "2026-12-30T02:59:00Z",
+    ]) {
+      const ts = Date.parse(iso);
+      const flags = getUtcScheduleFlags(ts);
+      assert.equal(flags.runPublish, true);
+      assert.equal(flags.runVideo, false);
+      assert.equal(flags.runNewsSweep, false);
+      assert.equal(flags.runScheduledNews, false);
+
+      const decisions = evaluateDecisions("* * * * *", readiness, env, ts);
+      assert.deepEqual(
+        decisions.map((d) => d.target),
+        ["publish"]
+      );
+    }
+  });
+
+  it("evaluates video and conditional news sweep on 5-minute ticks (including odd UTC hour :30)", () => {
+    const env = makeBaseEnv({ SCHEDULER_MODE: "live" });
+    const videoOnly = makeReadiness({
+      video: { queued_ready: 1, has_work: true },
+    });
+    const videoAndNews = makeReadiness({
+      video: { queued_ready: 1, has_work: true },
+      news: {
+        slot_key: "2026-12-30-0600_ist",
+        active_slot_key: "2026-12-30-r0600_ist",
+        rolling_slot_key: "2026-12-30-r0600_ist",
+        rolling_24_7_active: true,
+        slot_needs_trigger: true,
+        pending_slot_workspaces: 1,
+        has_work: true,
+      },
+    });
+
+    for (const iso of [
+      "2026-12-30T02:05:00Z",
+      "2026-12-30T02:35:00Z",
+      "2026-12-30T01:30:00Z",
+    ]) {
+      const ts = Date.parse(iso);
+      const flags = getUtcScheduleFlags(ts);
+      assert.equal(flags.runVideo, true);
+      assert.equal(flags.runNewsSweep, true);
+      assert.equal(flags.runScheduledNews, false);
+
+      // Empty news is not pushed during a 5-minute recovery sweep.
+      assert.deepEqual(
+        evaluateDecisions("* * * * *", videoOnly, env, ts).map((d) => d.target),
+        ["publish", "video"]
+      );
+
+      // Pending news/image work IS pushed once during a 5-minute recovery sweep.
+      const withNews = evaluateDecisions("* * * * *", videoAndNews, env, ts);
+      assert.deepEqual(
+        withNews.map((d) => d.target),
+        ["publish", "video", "news"]
+      );
+      assert.equal(withNews[2].slotKey, "2026-12-30-r0600_ist");
+    }
+  });
+
+  it("evaluates scheduled news once on overlapping even UTC hour :30 ticks and fetches readiness once", async () => {
+    const manager = new SchedulerLockManager(makeInMemoryStore());
+    const lockClient = makeLockClient(manager);
+    const env = makeBaseEnv({ SCHEDULER_MODE: "live" });
+
+    for (const iso of [
+      "2026-12-30T00:30:00Z",
+      "2026-12-30T02:30:00Z",
+      "2026-12-30T22:30:00Z",
+    ]) {
+      const ts = Date.parse(iso);
+      const empty = makeReadiness();
+      const emptyDecisions = evaluateDecisions("* * * * *", empty, env, ts);
+      // Matches legacy "30 */2 * * *": news decision is included even when skipped_empty.
+      assert.deepEqual(
+        emptyDecisions.map((d) => d.target),
+        ["publish", "video", "news"]
+      );
+      assert.equal(emptyDecisions[2].shouldDispatch, false);
+    }
+
+    const overlapTs = Date.parse("2026-12-30T02:30:00Z");
+    const busy = makeReadiness({
+      video: { queued_ready: 1, has_work: true },
+      news: {
+        slot_key: "2026-12-30-0800_ist",
+        active_slot_key: "2026-12-30-r0800_ist",
+        rolling_slot_key: "2026-12-30-r0800_ist",
+        rolling_24_7_active: true,
+        slot_needs_trigger: true,
+        pending_slot_workspaces: 1,
+        has_work: true,
+      },
+    });
+
+    let readinessCalls = 0;
+    const dispatchedWorkflows: string[] = [];
+    const summary = await runScheduledTick(
+      { cron: "* * * * *", scheduledTime: overlapTs },
+      env,
+      {
+        fetchImpl: async () => {
+          readinessCalls += 1;
+          return new Response(JSON.stringify(busy), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+        lockClient,
+        dispatchFn: async (params) => {
+          dispatchedWorkflows.push(params.workflowFile);
+          return { ok: true, status: 204 };
+        },
+        nowMs: () => overlapTs,
+        log: () => {},
+      }
+    );
+
+    assert.equal(readinessCalls, 1);
+    assert.deepEqual(
+      summary.results.map((r) => r.target),
+      ["publish", "video", "news"]
+    );
+    assert.equal(
+      summary.results.filter((r) => r.target === "news").length,
+      1
+    );
+    assert.deepEqual(dispatchedWorkflows, ["video-render.yml", "daily-news.yml"]);
+  });
+
+  it("handles UTC-to-IST midnight rollover at 18:30Z (00:00 IST)", () => {
+    const env = makeBaseEnv({ SCHEDULER_MODE: "live" });
+    const rolloverTs = Date.parse("2026-12-30T18:30:00Z"); // 2026-12-31 00:00 IST
+    const flags = getUtcScheduleFlags(rolloverTs);
+    assert.equal(flags.utcHour, 18);
+    assert.equal(flags.utcMinute, 30);
+    assert.equal(flags.runPublish, true);
+    assert.equal(flags.runVideo, true);
+    assert.equal(flags.runScheduledNews, true);
+
+    const readiness = makeReadiness({
+      video: { queued_ready: 1, has_work: true },
+      news: {
+        slot_key: "2026-12-31-0000_ist",
+        active_slot_key: "2026-12-31-r0000_ist",
+        rolling_slot_key: "2026-12-31-r0000_ist",
+        rolling_24_7_active: true,
+        slot_needs_trigger: true,
+        pending_slot_workspaces: 1,
+        has_work: true,
+      },
+    });
+    const decisions = evaluateDecisions("* * * * *", readiness, env, rolloverTs);
+    assert.deepEqual(
+      decisions.map((d) => d.target),
+      ["publish", "video", "news"]
+    );
+    assert.equal(decisions[2].slotKey, "2026-12-31-r0000_ist");
+  });
+
+  it("uses scheduledTime rather than execution time for delayed events while locks use nowMs", async () => {
+    const scheduledTs = Date.parse("2026-12-30T02:30:00Z");
+    const delayedExecutionTs = Date.parse("2026-12-30T02:32:15Z");
+    const manager = new SchedulerLockManager(makeInMemoryStore());
+    const lockClient = makeLockClient(manager);
+    const seenReserveNowMs: number[] = [];
+    const trackedLockClient: LockClient = {
+      reserve: async (req) => {
+        seenReserveNowMs.push(req.nowMs);
+        return lockClient.reserve(req);
+      },
+      confirm: (req) => lockClient.confirm(req),
+      release: (req) => lockClient.release(req),
+    };
+
+    const readiness = makeReadiness({
+      video: { queued_ready: 1, has_work: true },
+      news: {
+        slot_key: "2026-12-30-0800_ist",
+        active_slot_key: "2026-12-30-r0800_ist",
+        rolling_slot_key: "2026-12-30-r0800_ist",
+        rolling_24_7_active: true,
+        slot_needs_trigger: true,
+        pending_slot_workspaces: 1,
+        has_work: true,
+      },
+    });
+
+    const summary = await runScheduledTick(
+      { cron: "* * * * *", scheduledTime: scheduledTs },
+      makeBaseEnv({ SCHEDULER_MODE: "live" }),
+      {
+        fetchImpl: makeReadinessFetch(readiness),
+        lockClient: trackedLockClient,
+        dispatchFn: async () => ({ ok: true, status: 204 }),
+        nowMs: () => delayedExecutionTs,
+        log: () => {},
+      }
+    );
+
+    assert.equal(summary.scheduledTimeIso, "2026-12-30T02:30:00.000Z");
+    assert.deepEqual(
+      summary.results.map((r) => r.target),
+      ["publish", "video", "news"]
+    );
+    assert.equal(summary.results[1].action, "dispatched");
+    assert.equal(summary.results[2].action, "dispatched");
+    assert.deepEqual(seenReserveNowMs, [delayedExecutionTs, delayedExecutionTs]);
+  });
+
+  it("blocks duplicate dispatches during duplicate events and legacy-to-consolidated transition", async () => {
+    const ts = Date.parse("2026-12-30T02:30:00Z");
+    const manager = new SchedulerLockManager(makeInMemoryStore());
+    const lockClient = makeLockClient(manager);
+    const env = makeBaseEnv({ SCHEDULER_MODE: "live", NEWS_COOLDOWN_SECONDS: "1800" });
+    const readiness = makeReadiness({
+      video: { queued_ready: 1, has_work: true },
+      news: {
+        slot_key: "2026-12-30-0800_ist",
+        active_slot_key: "2026-12-30-r0800_ist",
+        rolling_slot_key: "2026-12-30-r0800_ist",
+        rolling_24_7_active: true,
+        slot_needs_trigger: true,
+        pending_slot_workspaces: 1,
+        has_work: true,
+      },
+    });
+
+    const dispatched: string[] = [];
+    const deps = {
+      fetchImpl: makeReadinessFetch(readiness),
+      lockClient,
+      dispatchFn: async (params: { workflowFile: string }) => {
+        dispatched.push(params.workflowFile);
+        return { ok: true, status: 204 };
+      },
+      nowMs: () => ts,
+      log: () => {},
+    };
+
+    const first = await runScheduledTick({ cron: "* * * * *", scheduledTime: ts }, env, deps);
+    assert.equal(first.results.find((r) => r.target === "video")?.action, "dispatched");
+    assert.equal(first.results.find((r) => r.target === "news")?.action, "dispatched");
+
+    // Duplicate consolidated tick for same scheduledTime
+    const dup = await runScheduledTick({ cron: "* * * * *", scheduledTime: ts }, env, {
+      ...deps,
+      nowMs: () => ts + 1000,
+    });
+    assert.equal(dup.results.find((r) => r.target === "video")?.action, "skipped_locked");
+    assert.equal(dup.results.find((r) => r.target === "news")?.action, "skipped_locked");
+
+    // Overlapping legacy 2-hour cron during deployment transition
+    const legacy = await runScheduledTick({ cron: "30 */2 * * *", scheduledTime: ts }, env, {
+      ...deps,
+      nowMs: () => ts + 2000,
+    });
+    assert.equal(legacy.results[0].target, "news");
+    assert.equal(legacy.results[0].action, "skipped_locked");
+
+    assert.deepEqual(dispatched, ["video-render.yml", "daily-news.yml"]);
+  });
+
+  it("preserves live/test mode gates under consolidated single-cron ticks", async () => {
+    const ts = Date.parse("2026-12-30T02:30:00Z");
+    const readiness = makeReadiness({
+      publishing: { due_total: 1, due_content_ready: 1, due_live_ready: 1, has_due_work: true, has_live_work: true },
+      video: { queued_ready: 1, has_work: true },
+      news: {
+        slot_key: "2026-12-30-0800_ist",
+        active_slot_key: "2026-12-30-r0800_ist",
+        rolling_slot_key: "2026-12-30-r0800_ist",
+        rolling_24_7_active: true,
+        slot_needs_trigger: true,
+        pending_slot_workspaces: 1,
+        has_work: true,
+      },
+      root: { scheduled_live_ready: true },
+    });
+
+    // Observe-only test mode
+    const observeDecisions = evaluateDecisions(
+      "* * * * *",
+      readiness,
+      makeBaseEnv({ SCHEDULER_MODE: "test", DISPATCH_IN_TEST_MODE: "false" }),
+      ts
+    );
+    assert.equal(observeDecisions.length, 3);
+    assert.equal(observeDecisions.every((d) => d.simulateOnly && d.dryRun), true);
+
+    // Dry-run dispatch test mode
+    const dryRunDecisions = evaluateDecisions(
+      "* * * * *",
+      readiness,
+      makeBaseEnv({ SCHEDULER_MODE: "test", DISPATCH_IN_TEST_MODE: "true" }),
+      ts
+    );
+    assert.equal(dryRunDecisions.every((d) => !d.simulateOnly && d.dryRun && d.shouldDispatch), true);
+
+    // Live mode without publish gates blocks only publish while allowing video/news prep
+    const liveBlocked = evaluateDecisions(
+      "* * * * *",
+      readiness,
+      makeBaseEnv({
+        SCHEDULER_MODE: "live",
+        ALLOW_LIVE_PUBLISHING: "false",
+        ENABLE_SCHEDULED_LIVE_PUBLISHING: "false",
+      }),
+      ts
+    );
+    assert.equal(liveBlocked[0].shouldDispatch, false);
+    assert.equal(liveBlocked[1].shouldDispatch, true);
+    assert.equal(liveBlocked[1].dryRun, false);
+    assert.equal(liveBlocked[2].shouldDispatch, true);
+    assert.equal(liveBlocked[2].dryRun, false);
+
+    // Live mode with both publish gates allows live publish
+    const liveAllowed = evaluateDecisions(
+      "* * * * *",
+      readiness,
+      makeBaseEnv({
+        SCHEDULER_MODE: "live",
+        ALLOW_LIVE_PUBLISHING: "true",
+        ENABLE_SCHEDULED_LIVE_PUBLISHING: "true",
+      }),
+      ts
+    );
+    assert.equal(liveAllowed[0].shouldDispatch, true);
+    assert.equal(liveAllowed[0].dryRun, false);
   });
 });
