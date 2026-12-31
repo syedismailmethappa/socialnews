@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 from django.contrib.auth import get_user_model
 from django.test import override_settings
@@ -365,6 +367,7 @@ def test_classic_boxed_layout_mode_preserved_in_generate_and_context():
     spec = importlib.util.spec_from_file_location("vt_legacy_pipeline_test", vt_path)
     assert spec and spec.loader
     vt = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = vt
     spec.loader.exec_module(vt)
     resolved = vt.resolve_effective_design("breaking_news", ctx_ds, {}, language="en")
     assert resolved["layout_mode"] == "classic_boxed"
