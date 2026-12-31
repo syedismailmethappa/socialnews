@@ -119,24 +119,57 @@ class NewsroomRedesignTemplateTests(unittest.TestCase):
         self.assertEqual(video_templates.TARGET_FPS, 30)
 
     def test_reel_design_resolution_subtitle_and_intro_outro_styles(self):
-        d_hc = video_templates.resolve_effective_design(
+        # Legacy classic_boxed behavior stays intact when explicitly selected
+        d_hc_legacy = video_templates.resolve_effective_design(
             "modern_news",
-            {"subtitle_style": "high_contrast", "intro_outro_style": "none"},
+            {"layout_mode": "classic_boxed", "subtitle_style": "high_contrast", "intro_outro_style": "none"},
             {},
             language="ta",
         )
-        self.assertEqual(d_hc["subtitle_style"], "high_contrast")
-        self.assertEqual(d_hc["subtitle_bg_alpha"], 225)
-        self.assertFalse(d_hc["include_closing_card"])
+        self.assertEqual(d_hc_legacy["layout_mode"], "classic_boxed")
+        self.assertFalse(d_hc_legacy["cinematic_fullscreen"])
+        self.assertEqual(d_hc_legacy["subtitle_style"], "high_contrast")
+        self.assertEqual(d_hc_legacy["subtitle_bg_alpha"], 225)
+        self.assertFalse(d_hc_legacy["include_closing_card"])
 
-        d_min = video_templates.resolve_effective_design(
+        d_min_legacy = video_templates.resolve_effective_design(
             "breaking_news",
-            {"subtitle_style": "minimal_shadow", "intro_outro_style": "broadcast_sting"},
+            {"layout_mode": "classic_boxed", "subtitle_style": "minimal_shadow", "intro_outro_style": "broadcast_sting"},
             {},
             language="ta",
         )
-        self.assertEqual(d_min["subtitle_bg_alpha"], 110)
-        self.assertTrue(d_min["include_closing_card"])
+        self.assertEqual(d_min_legacy["layout_mode"], "classic_boxed")
+        self.assertFalse(d_min_legacy["cinematic_fullscreen"])
+        self.assertEqual(d_min_legacy["subtitle_bg_alpha"], 110)
+        self.assertTrue(d_min_legacy["include_closing_card"])
+        self.assertFalse(d_min_legacy["follow_cta_overlay_enabled"])
+
+        # Full-Screen Cinematic News Mode default subtitle styles & overlay CTA behavior
+        d_cine_default = video_templates.resolve_effective_design(
+            "breaking_news",
+            {"intro_outro_style": "broadcast_sting"},
+            {},
+            language="ta",
+        )
+        self.assertEqual(d_cine_default["layout_mode"], "cinematic_fullscreen")
+        self.assertTrue(d_cine_default["cinematic_fullscreen"])
+        self.assertEqual(d_cine_default["subtitle_style"], "minimal_shadow")
+        self.assertEqual(d_cine_default["subtitle_bg_alpha"], 96)
+        self.assertFalse(d_cine_default["include_closing_card"])
+        self.assertFalse(d_cine_default["outro_card_enabled"])
+        self.assertTrue(d_cine_default["follow_cta_overlay_enabled"])
+
+        d_cine_hc = video_templates.resolve_effective_design(
+            "modern_news",
+            {"subtitle_style": "high_contrast"},
+            {},
+            language="ta",
+        )
+        self.assertEqual(d_cine_hc["layout_mode"], "cinematic_fullscreen")
+        self.assertEqual(d_cine_hc["subtitle_style"], "high_contrast")
+        self.assertEqual(d_cine_hc["subtitle_bg_alpha"], 225)
+        self.assertFalse(d_cine_hc["include_closing_card"])
+        self.assertTrue(d_cine_hc["follow_cta_overlay_enabled"])
 
     def test_renderer_guards_and_template_urls_rbac(self):
         renderer_src = (REPO_ROOT / "backend/apps/templates/renderer.py").read_text(encoding="utf-8")

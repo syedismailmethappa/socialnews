@@ -704,7 +704,11 @@ def resolve_effective_design(
         "muted_color": _valid_hex(ds.get("muted_color"), tpl.muted_color),
         "badge_text_color": tpl.badge_text_color,
         "subtitle_bg_color": tpl.subtitle_bg_color,
-        "subtitle_bg_alpha": 225 if subtitle_style == "high_contrast" else (96 if subtitle_style == "minimal_shadow" else tpl.subtitle_bg_alpha),
+        "subtitle_bg_alpha": (
+            225
+            if subtitle_style == "high_contrast"
+            else ((96 if cinematic_fullscreen else 110) if subtitle_style == "minimal_shadow" else tpl.subtitle_bg_alpha)
+        ),
         "subtitle_style": subtitle_style,
         "intro_outro_style": intro_outro_style,
         "default_badge": default_badge_val,

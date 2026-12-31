@@ -396,16 +396,31 @@ def test_video_worker_disables_all_downloads_and_og_lookups_for_text_only_scenes
     )
 
     stage_bg_args = []
+    cinematic_overlay_calls = []
+    cinematic_cta_calls = []
+    cinematic_clip_calls = []
 
-    def fake_stage(output_path: Path, **kwargs):
+    def fake_cinematic_photo(output_path: Path, **kwargs):
         stage_bg_args.append(kwargs.get("background_image_path"))
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_bytes(b"PNG")
-        return output_path, False, (0, 0)
+        return output_path, False, (0, 0), "editorial_backdrop"
 
-    def fake_noop_layer(output_path: Path, *args, **kwargs):
+    def fake_cinematic_overlay(output_path: Path, **kwargs):
+        cinematic_overlay_calls.append(kwargs)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_bytes(b"PNG")
+        return output_path
+
+    def fake_cinematic_cta(output_path: Path, **kwargs):
+        cinematic_cta_calls.append(kwargs)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"PNG")
+        return output_path
+
+    def fake_cinematic_clip(photo_png: Path, overlay_png: Path, out_mp4: Path, **kwargs):
+        cinematic_clip_calls.append(kwargs)
+        out_mp4.write_bytes(b"MP4")
 
     monkeypatch.delenv("LICENSED_BGM_URL", raising=False)
     with (
@@ -423,18 +438,18 @@ def test_video_worker_disables_all_downloads_and_og_lookups_for_text_only_scenes
         patch.object(video_worker, "inspect_and_normalize_image") as mock_norm,
         patch.object(video_worker, "fetch_og_image_candidates") as mock_og,
         patch.object(video_worker, "get_tts_provider", return_value=fake_tts),
-        patch.object(video_worker, "render_media_stage_layer", side_effect=fake_stage),
-        patch.object(video_worker, "render_scene_background", side_effect=fake_noop_layer),
-        patch.object(video_worker, "render_scene_badge_layer", side_effect=fake_noop_layer),
-        patch.object(video_worker, "render_scene_overlay_layer", side_effect=fake_noop_layer),
-        patch.object(video_worker, "render_closing_card_layers", lambda bg, ov, **kw: (fake_noop_layer(bg), fake_noop_layer(ov))),
-        patch.object(video_worker, "_render_animated_scene_clip", lambda bg, ov, out, **kw: out.write_bytes(b"MP4")),
-        patch.object(video_worker, "_join_scene_clips", return_value=7.0),
+        patch.object(video_worker, "render_cinematic_photo_layer", side_effect=fake_cinematic_photo),
+        patch.object(video_worker, "render_cinematic_overlay_layer", side_effect=fake_cinematic_overlay),
+        patch.object(video_worker, "render_cinematic_cta_overlay_layer", side_effect=fake_cinematic_cta),
+        patch.object(video_worker, "_render_cinematic_scene_clip", side_effect=fake_cinematic_clip),
+        patch.object(video_worker, "render_media_stage_layer", side_effect=AssertionError("Legacy boxed stage should not run in cinematic mode")),
+        patch.object(video_worker, "render_closing_card_layers", side_effect=AssertionError("Legacy closing card should not run in cinematic mode")),
+        patch.object(video_worker, "_join_scene_clips", return_value=5.0),
         patch.object(video_worker, "_mux_final_broadcast_mp4", lambda **kw: kw["final_mp4"].write_bytes(b"MP4")),
         patch.object(
             video_worker,
             "validate_video_with_ffprobe",
-            return_value={"duration": 7.0, "width": 1080, "height": 1920, "file_size_bytes": 12345},
+            return_value={"duration": 5.0, "width": 1080, "height": 1920, "file_size_bytes": 12345},
         ),
         patch.object(video_worker, "upload_to_cloudinary", return_value={"secure_url": "https://res.cloudinary.com/demo/video/upload/to.mp4", "public_id": "to"}),
         patch.object(video_worker, "_verify_public_video_url"),
@@ -447,16 +462,30 @@ def test_video_worker_disables_all_downloads_and_og_lookups_for_text_only_scenes
             },
         )
 
-    # Zero non-empty asset downloads, zero Open Graph lookups, zero image normalizations, and stage ALWAYS rendered without photo!
+    # Zero non-empty asset downloads, zero Open Graph lookups, zero image normalizations, and cinematic layer ALWAYS rendered without photo!
     non_empty_dl_urls = [c.args[0] for c in mock_dl_diag.call_args_list if c.args and str(c.args[0] or "").strip()]
     assert non_empty_dl_urls == [], non_empty_dl_urls
     mock_secure_dl.assert_not_called()
     mock_norm.assert_not_called()
     mock_og.assert_not_called()
     assert stage_bg_args == [None]
+    assert len(cinematic_overlay_calls) == 1
+    assert cinematic_overlay_calls[0]["mandatory_credit"] == ""
+    assert len(cinematic_cta_calls) == 1
+    assert len(cinematic_clip_calls) == 1
+    assert cinematic_clip_calls[0]["stage_is_video"] is False
+    fake_client.complete.assert_called_once()
+    assert fake_client.complete.call_args.args[0] == "job-text-only-1"
+    assert fake_client.complete.call_args.kwargs["succeeded"] is True
+    assert fake_client.complete.call_args.kwargs["result"]["closing_card"] is False
 
     sent_draft_payload = fake_client.create_draft_and_schedule.call_args.args[1]
     report = sent_draft_payload["ffprobe_report"]
+    assert report["cinematic_fullscreen"] is True
+    assert report["layout_mode"] == "cinematic_fullscreen"
+    assert report["outro_card_enabled"] is False
+    assert report["follow_cta_overlay"] is True
+    assert report["photo_fit_modes"] == ["editorial_backdrop"]
     assert report["text_only_mode"] is True
     assert report["images_rendered"] == 0
     assert report["rights_pending_count"] == 0

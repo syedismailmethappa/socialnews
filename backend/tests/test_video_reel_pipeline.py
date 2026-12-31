@@ -102,7 +102,13 @@ def test_generate_reel_preserves_article_and_language_without_gemini():
     assert data["fps"] == 30
     assert str(article.id) in data["source_article_ids"]
     assert data["script_source"] == "editorial_deterministic"
-    assert len(data["scenes"]) >= 3
+    assert len(data["scenes"]) == 2
+    assert all(s["source_article_id"] == str(article.id) for s in data["scenes"])
+    assert all(s["source_credit"] == "BBC World" for s in data["scenes"])
+    assert sum(float(s["duration_seconds"]) for s in data["scenes"]) >= 11.5
+    assert article.title in data["narration_script"]
+    assert "BBC World" not in data["narration_script"]
+    assert "ஆதாரம்:" not in data["narration_script"]
     assert data["voice_id"] == "ta-IN-ValluvarNeural"
     assert data["subtitles_srt"]
 
@@ -193,7 +199,13 @@ def test_worker_claim_context_heartbeat_register_media_dry_run_draft_and_complet
     ctx = ctx_resp.json()
     assert ctx["video_project"]["id"] == project_id
     assert ctx["video_project"]["language"] == "hi"
-    assert len(ctx["scenes"]) >= 3
+    assert len(ctx["scenes"]) == 2
+    assert all(s["source_article_id"] == str(article.id) for s in ctx["scenes"])
+    assert all(s["source_credit"] == "BBC World" for s in ctx["scenes"])
+    assert sum(float(s["duration_seconds"]) for s in ctx["scenes"]) >= 11.5
+    assert ctx["video_project"]["narration_script"]
+    assert article.title in ctx["video_project"]["narration_script"]
+    assert "Verified via" not in ctx["video_project"]["narration_script"]
     assert ctx["articles"][0]["id"] == str(article.id)
     assert ctx["voice_config"]["voice_id"] == "hi-IN-SwaraNeural"
 
@@ -292,3 +304,68 @@ def test_workspace_isolation_blocks_cross_workspace_access():
         {"article_ids": [str(art_a.id)], "language": "en"},
         format="json",
     ).status_code == 404
+
+
+@pytest.mark.django_db
+@override_settings(GEMINI_API_KEY="", WORKER_SERVICE_TOKEN=WORKER_TOKEN)
+def test_classic_boxed_layout_mode_preserved_in_generate_and_context():
+    import importlib.util
+    from pathlib import Path
+
+    _, ws, client = _make_user_workspace("legacy-boxed@newspilot.test", "Legacy Boxed WS")
+    article = _make_article(ws, title="ISRO solar observatory sends telemetry", status="approved", lang="en")
+
+    gen_resp = client.post(
+        "/api/v1/videos/generate/",
+        {
+            "article_ids": [str(article.id)],
+            "language": "en",
+            "template_id": "breaking_news",
+            "design_settings": {
+                "layout_mode": "classic_boxed",
+                "subtitle_style": "minimal_shadow",
+                "intro_outro_style": "broadcast_sting",
+            },
+        },
+        format="json",
+    )
+    assert gen_resp.status_code == 201, gen_resp.content
+    project_data = gen_resp.json()
+    project_id = project_data["id"]
+    assert project_data["design_settings"]["layout_mode"] == "classic_boxed"
+    assert len(project_data["scenes"]) == 2
+    assert all(s["source_article_id"] == str(article.id) for s in project_data["scenes"])
+    assert all(s["source_credit"] == "BBC World" for s in project_data["scenes"])
+    assert "Verified via" not in project_data["narration_script"]
+
+    render_resp = client.post(f"/api/v1/videos/{project_id}/render/", {"dry_run": True}, format="json")
+    assert render_resp.status_code == 202, render_resp.content
+    job_id = render_resp.json()["job_id"]
+
+    worker = APIClient()
+    worker.credentials(HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}")
+    claim_resp = worker.post(
+        "/api/v1/automation/internal/claim/",
+        {"worker_id": "test-legacy-runner", "job_types": ["render_video"]},
+        format="json",
+    )
+    assert claim_resp.status_code == 200
+    assert claim_resp.json()["job"]["id"] == job_id
+
+    ctx_resp = worker.get(f"/api/v1/automation/internal/jobs/{job_id}/context/")
+    assert ctx_resp.status_code == 200
+    ctx_ds = ctx_resp.json()["video_project"]["design_settings"]
+    assert ctx_ds["layout_mode"] == "classic_boxed"
+    assert ctx_ds["subtitle_style"] == "minimal_shadow"
+
+    vt_path = Path(__file__).resolve().parents[2] / "workers" / "video_templates.py"
+    spec = importlib.util.spec_from_file_location("vt_legacy_pipeline_test", vt_path)
+    assert spec and spec.loader
+    vt = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vt)
+    resolved = vt.resolve_effective_design("breaking_news", ctx_ds, {}, language="en")
+    assert resolved["layout_mode"] == "classic_boxed"
+    assert resolved["cinematic_fullscreen"] is False
+    assert resolved["outro_enabled"] is True
+    assert resolved["include_closing_card"] is True
+    assert resolved["subtitle_bg_alpha"] == 110

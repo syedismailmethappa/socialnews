@@ -205,22 +205,25 @@ def test_budget_sub_cap_and_reel_script_reservation():
             sl.save(update_fields=["status", "skip_or_error_reason", "updated_at"])
 
     # Fill 2 visual_search_metadata + 6 other logs -> 8/10 used, 2 remaining == 2 reserved for Reels.
+    log_ts = now_utc - timedelta(minutes=5)
     for _ in range(2):
-        AIUsageLog.objects.create(
+        log = AIUsageLog.objects.create(
             workspace=ws,
             provider="gemini",
             model="gemini-2.5-flash",
             agent_name="visual_search_metadata",
             succeeded=True,
         )
+        AIUsageLog.objects.filter(id=log.id).update(created_at=log_ts)
     for _ in range(6):
-        AIUsageLog.objects.create(
+        log = AIUsageLog.objects.create(
             workspace=ws,
             provider="gemini",
             model="gemini-2.5-flash",
             agent_name="editorial_agent",
             succeeded=True,
         )
+        AIUsageLog.objects.filter(id=log.id).update(created_at=log_ts)
 
     fake_response = SimpleNamespace(
         text='{"ok": true}',
