@@ -224,6 +224,8 @@ class CinematicNewsModeTests(unittest.TestCase):
                 "follow_cta_overlay_enabled": True,
                 "show_source_label": False,
                 "ken_burns_enabled": True,
+                "subtitle_style": "minimal_shadow",
+                "intro_outro_style": "broadcast_sting",
             }
         )
         self.assertEqual(clean["layout_mode"], "cinematic_fullscreen")
@@ -231,9 +233,30 @@ class CinematicNewsModeTests(unittest.TestCase):
         self.assertTrue(clean["follow_cta_overlay_enabled"])
         self.assertFalse(clean["show_source_label"])
         self.assertTrue(clean["ken_burns_enabled"])
+        self.assertEqual(clean["subtitle_style"], "minimal_shadow")
+        self.assertEqual(clean["intro_outro_style"], "broadcast_sting")
 
-        invalid = broadcast_templates.sanitize_design_settings({"layout_mode": "tiny_box_hack"})
+        classic = broadcast_templates.sanitize_design_settings(
+            {
+                "layout_mode": "classic_boxed",
+                "subtitle_style": "high_contrast",
+                "intro_outro_style": "minimal_fade",
+            }
+        )
+        self.assertEqual(classic["layout_mode"], "classic_boxed")
+        self.assertEqual(classic["subtitle_style"], "high_contrast")
+        self.assertEqual(classic["intro_outro_style"], "minimal_fade")
+
+        invalid = broadcast_templates.sanitize_design_settings(
+            {
+                "layout_mode": "tiny_box_hack",
+                "subtitle_style": "neon_glow",
+                "intro_outro_style": "autoplay_music",
+            }
+        )
         self.assertNotIn("layout_mode", invalid)
+        self.assertNotIn("subtitle_style", invalid)
+        self.assertNotIn("intro_outro_style", invalid)
 
     def test_narration_strips_sources_credits_urls_but_keeps_factual_reporting_attribution(self):
         raw = (

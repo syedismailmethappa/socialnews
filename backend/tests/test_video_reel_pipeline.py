@@ -333,6 +333,8 @@ def test_classic_boxed_layout_mode_preserved_in_generate_and_context():
     project_data = gen_resp.json()
     project_id = project_data["id"]
     assert project_data["design_settings"]["layout_mode"] == "classic_boxed"
+    assert project_data["design_settings"]["subtitle_style"] == "minimal_shadow"
+    assert project_data["design_settings"]["intro_outro_style"] == "broadcast_sting"
     assert len(project_data["scenes"]) == 2
     assert all(s["source_article_id"] == str(article.id) for s in project_data["scenes"])
     assert all(s["source_credit"] == "BBC World" for s in project_data["scenes"])
@@ -357,6 +359,7 @@ def test_classic_boxed_layout_mode_preserved_in_generate_and_context():
     ctx_ds = ctx_resp.json()["video_project"]["design_settings"]
     assert ctx_ds["layout_mode"] == "classic_boxed"
     assert ctx_ds["subtitle_style"] == "minimal_shadow"
+    assert ctx_ds["intro_outro_style"] == "broadcast_sting"
 
     vt_path = Path(__file__).resolve().parents[2] / "workers" / "video_templates.py"
     spec = importlib.util.spec_from_file_location("vt_legacy_pipeline_test", vt_path)
@@ -366,6 +369,8 @@ def test_classic_boxed_layout_mode_preserved_in_generate_and_context():
     resolved = vt.resolve_effective_design("breaking_news", ctx_ds, {}, language="en")
     assert resolved["layout_mode"] == "classic_boxed"
     assert resolved["cinematic_fullscreen"] is False
+    assert resolved["subtitle_style"] == "minimal_shadow"
+    assert resolved["intro_outro_style"] == "broadcast_sting"
     assert resolved["outro_enabled"] is True
     assert resolved["include_closing_card"] is True
     assert resolved["subtitle_bg_alpha"] == 110

@@ -10,6 +10,8 @@ from urllib.parse import urlparse
 DEFAULT_BRAND_NAME = "ISMA TAMIL NEWS"
 ALLOWED_TRANSITIONS = {"crossfade", "slide", "fade", "cut"}
 ALLOWED_SUBTITLE_POSITIONS = {"upper_safe", "middle_safe", "lower_safe"}
+ALLOWED_SUBTITLE_STYLES = {"clean_box", "minimal_shadow", "high_contrast"}
+ALLOWED_INTRO_OUTRO_STYLES = {"broadcast_sting", "minimal_fade", "none"}
 LAYOUT_MODE_CINEMATIC = "cinematic_fullscreen"
 LAYOUT_MODE_LEGACY = "classic_boxed"
 DEFAULT_LAYOUT_MODE = LAYOUT_MODE_CINEMATIC
@@ -438,7 +440,7 @@ def sanitize_design_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
         ("supporting_font_size", 28, 44),
         ("subtitle_font_size", 38, 54),
         ("badge_font_size", 24, 34),
-        ("subtitle_margin_v", 330, 620),
+        ("subtitle_margin_v", 300, 620),
     ):
         if int_key in raw and raw.get(int_key) is not None:
             v = _clamp_int(raw[int_key], lo, hi)
@@ -449,6 +451,16 @@ def sanitize_design_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
         pos = str(raw.get("subtitle_position") or "").strip().lower()
         if pos in ALLOWED_SUBTITLE_POSITIONS:
             clean["subtitle_position"] = pos
+
+    if "subtitle_style" in raw:
+        st = str(raw.get("subtitle_style") or "").strip().lower()
+        if st in ALLOWED_SUBTITLE_STYLES:
+            clean["subtitle_style"] = st
+
+    if "intro_outro_style" in raw:
+        ios = str(raw.get("intro_outro_style") or "").strip().lower()
+        if ios in ALLOWED_INTRO_OUTRO_STYLES:
+            clean["intro_outro_style"] = ios
 
     if "transition_style" in raw:
         tr = str(raw.get("transition_style") or "").strip().lower()
