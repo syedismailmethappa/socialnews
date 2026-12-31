@@ -1106,24 +1106,86 @@ def _deduplicate_sentences(text: str) -> str:
     return " ".join(kept)
 
 
+_SPOKEN_URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
+_SPOKEN_SOURCE_CLAUSE_RE = re.compile(
+    r"(?:^|(?<=[\s.!?।]))"
+    r"(?:ஆதாரம்|மூலம்|புகைப்படம்(?:\s*உபயம்|\s*நன்றி)?|பட\s*உபயம்|பட\s*நன்றி|"
+    r"source|sources|verified\s+via|photo\s+credit|image\s+credit|image\s+courtesy|"
+    r"photo\s+courtesy|credit|courtesy|via)"
+    r"\s*[:\-–—]\s*[^.!?।]*[.!?।]?",
+    re.IGNORECASE,
+)
+_SPOKEN_TRAILING_SOURCE_RE = re.compile(
+    r"(?:^|(?<=[\s.!?।]))"
+    r"(?:ஆதாரம்|verified\s+via|reported\s+by\s+source|photo\s+by|image\s+by)"
+    r"\s+[^.!?।]{1,90}[.!?।]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def strip_spoken_source_credits(
+    text: str,
+    *,
+    publisher_names: Sequence[str] = (),
+) -> str:
+    """
+    Remove URLs, image credits, and standalone/trailing 'Source:' / 'ஆதாரம்:' readouts
+    from spoken narration text without stripping genuine factual reporting attribution
+    embedded inside news sentences (e.g. 'ஐ.நா. அறிக்கையின்படி...').
+    """
+    if not text:
+        return ""
+    cleaned = _SPOKEN_URL_RE.sub(" ", str(text))
+    cleaned = _SPOKEN_SOURCE_CLAUSE_RE.sub(" ", cleaned)
+    cleaned = _SPOKEN_TRAILING_SOURCE_RE.sub(" ", cleaned)
+
+    # Remove standalone sentences that only name a known publisher with a source/credit cue.
+    pub_norms = {
+        re.sub(r"[\s.,:;!?\-–—]+", "", str(p or "")).lower()
+        for p in (publisher_names or ())
+        if str(p or "").strip()
+    }
+    if pub_norms:
+        parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(cleaned) if p.strip()]
+        kept_parts: list[str] = []
+        for part in parts:
+            norm_part = re.sub(r"[\s.,:;!?\-–—]+", "", part).lower()
+            is_bare_pub = norm_part in pub_norms
+            is_prefixed_pub = any(
+                norm_part == f"ஆதாரம்{pn}" or norm_part == f"source{pn}" or norm_part == f"verifiedvia{pn}"
+                for pn in pub_norms
+            )
+            if is_bare_pub or is_prefixed_pub:
+                continue
+            kept_parts.append(part)
+        cleaned = " ".join(kept_parts)
+
+    return _MULTISPACE_RE.sub(" ", cleaned).strip(" ,;:-–—")
+
+
 def prepare_tamil_reel_narration(
     body_text: str,
     *,
     headline: str = "",
     is_breaking: bool = False,
     pronunciation_map: Mapping[str, Any] | None = None,
+    publisher_names: Sequence[str] = (),
     include_intro: bool = True,
     include_outro: bool = True,
     min_tamil_chars: int = 12,
 ) -> dict[str, Any]:
     """
-    Normalize, deduplicate, wrap with natural Tamil anchor intro & outro, and validate
-    a complete spoken Reel narration script before TTS generation.
+    Normalize, deduplicate, strip spoken source/credit/URL readouts, wrap with natural
+    Tamil anchor outro (and optional intro), and validate a complete spoken Reel narration
+    script before TTS generation.
     """
     intro = TAMIL_BREAKING_INTRO if is_breaking else TAMIL_STANDARD_INTRO
     outro = TAMIL_OUTRO
 
-    norm_body = normalize_tamil_narration(body_text, pronunciation_map=pronunciation_map)
+    cleaned_body = strip_spoken_source_credits(body_text, publisher_names=publisher_names)
+    cleaned_headline = strip_spoken_source_credits(headline, publisher_names=publisher_names) if headline else ""
+
+    norm_body = normalize_tamil_narration(cleaned_body, pronunciation_map=pronunciation_map)
     norm_body = _strip_edge_phrase(norm_body, _KNOWN_INTRO_VARIANTS, at_start=True)
     norm_body = _strip_edge_phrase(norm_body, _KNOWN_OUTRO_VARIANTS, at_start=False)
 
@@ -1131,10 +1193,13 @@ def prepare_tamil_reel_narration(
         if variant and variant in norm_body:
             norm_body = norm_body.replace(variant, " ")
 
-    norm_headline = normalize_tamil_narration(headline, pronunciation_map=pronunciation_map) if headline else ""
+    norm_body = strip_spoken_source_credits(norm_body, publisher_names=publisher_names)
+
+    norm_headline = normalize_tamil_narration(cleaned_headline, pronunciation_map=pronunciation_map) if cleaned_headline else ""
     if norm_headline:
         norm_headline = _strip_edge_phrase(norm_headline, _KNOWN_INTRO_VARIANTS, at_start=True)
         norm_headline = _strip_edge_phrase(norm_headline, _KNOWN_OUTRO_VARIANTS, at_start=False)
+        norm_headline = strip_spoken_source_credits(norm_headline, publisher_names=publisher_names)
         norm_body = f"{norm_headline}. {norm_body}".strip() if norm_body else f"{norm_headline}."
 
     norm_body = _clean_whitespace_and_punctuation(norm_body) if not _LATIN_WORD_RE.search(norm_body) else _MULTISPACE_RE.sub(" ", norm_body).strip()

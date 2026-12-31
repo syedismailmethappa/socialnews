@@ -10,6 +10,10 @@ from urllib.parse import urlparse
 DEFAULT_BRAND_NAME = "ISMA TAMIL NEWS"
 ALLOWED_TRANSITIONS = {"crossfade", "slide", "fade", "cut"}
 ALLOWED_SUBTITLE_POSITIONS = {"upper_safe", "middle_safe", "lower_safe"}
+LAYOUT_MODE_CINEMATIC = "cinematic_fullscreen"
+LAYOUT_MODE_LEGACY = "classic_boxed"
+DEFAULT_LAYOUT_MODE = LAYOUT_MODE_CINEMATIC
+ALLOWED_LAYOUT_MODES = {LAYOUT_MODE_CINEMATIC, LAYOUT_MODE_LEGACY}
 
 CATEGORY_BADGES_BY_LANG: dict[str, dict[str, str]] = {
     "breaking": {"en": "BREAKING NEWS", "ta": "முக்கிய செய்தி", "hi": "ब्रेकिंग न्यूज़"},
@@ -470,11 +474,20 @@ def sanitize_design_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
             if fv is not None:
                 clean[float_key] = fv
 
+    if "layout_mode" in raw:
+        lm = str(raw.get("layout_mode") or "").strip().lower()
+        if lm in ALLOWED_LAYOUT_MODES:
+            clean["layout_mode"] = lm
+
     for bool_key in (
         "subtitle_highlight_enabled",
         "include_closing_card",
         "text_only_approved",
         "broadcast_sequence_enabled",
+        "cinematic_fullscreen",
+        "follow_cta_overlay_enabled",
+        "show_source_label",
+        "ken_burns_enabled",
         "intro_enabled",
         "intro_sound_enabled",
         "background_audio_enabled",

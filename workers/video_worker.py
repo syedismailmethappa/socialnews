@@ -36,6 +36,9 @@ import requests
 
 if __package__:
     from .renderer_utils import (
+        render_cinematic_cta_overlay_layer,
+        render_cinematic_overlay_layer,
+        render_cinematic_photo_layer,
         render_closing_card_layers,
         render_headline_scene_layers,
         render_media_stage_layer,
@@ -43,6 +46,7 @@ if __package__:
         render_scene_background,
         render_scene_badge_layer,
         render_scene_overlay_layer,
+        has_mandatory_license_attribution,
     )
     from .safe_media import (
         MAX_AUDIO_BYTES,
@@ -80,9 +84,11 @@ if __package__:
     )
     from .video_templates import (
         BROADCAST_AUDIO_DEFAULT_VOL,
+        CINEMATIC_PROGRESS_BAR,
         CONTENT_WIDTH,
         HEADLINE_SCENE_DURATION,
         INTRO_SCENE_DURATION,
+        LAYOUT_MODE_CINEMATIC,
         OUTRO_SCENE_DURATION,
         SAFE_MARGIN_LEFT,
         TARGET_FPS,
@@ -99,6 +105,10 @@ if __package__:
     from .worker_client import WorkerClient
 else:
     from renderer_utils import (
+        has_mandatory_license_attribution,
+        render_cinematic_cta_overlay_layer,
+        render_cinematic_overlay_layer,
+        render_cinematic_photo_layer,
         render_closing_card_layers,
         render_headline_scene_layers,
         render_media_stage_layer,
@@ -143,9 +153,11 @@ else:
     )
     from video_templates import (
         BROADCAST_AUDIO_DEFAULT_VOL,
+        CINEMATIC_PROGRESS_BAR,
         CONTENT_WIDTH,
         HEADLINE_SCENE_DURATION,
         INTRO_SCENE_DURATION,
+        LAYOUT_MODE_CINEMATIC,
         OUTRO_SCENE_DURATION,
         SAFE_MARGIN_LEFT,
         TARGET_FPS,
@@ -550,6 +562,9 @@ def _generate_scenes_with_gemini(
         f"in language code '{lang}' strictly from these verified stories (do not invent facts).\n"
         f"{tamil_instruction}"
         f"{feedback_block}"
+        f"DO NOT read out source names, publisher names, image credits, or source URLs in full_script or narration_text. "
+        f"Store the publisher name only in source_credit for internal tracking, while retaining factual reporting "
+        f"attribution inside a sentence only when strictly needed for accuracy (e.g. citing an official report or court order).\n"
         f"CRITICAL: Associate every scene with its exact article_id from the input list. "
         f"NEVER invent, generate, or return any image URLs.\n"
         f"Return JSON with keys: full_script (string), scenes (array of objects with order_index, article_id, "
@@ -1050,6 +1065,193 @@ def _render_animated_scene_clip(
     )
 
 
+def _resolve_mandatory_credit(
+    scene: dict[str, Any],
+    linked_art: dict[str, Any] | None,
+    photo_credit: str,
+) -> str:
+    """
+    Return a concise copyright/license attribution string ONLY when licensing terms
+    require visible on-screen credit (e.g., CC-BY, copyright notice, or agency credit).
+    Non-mandatory publisher names remain stored internally in DB/diagnostics.
+    """
+    raw_lic = str(scene.get("image_license") or (linked_art.get("image_license") if linked_art else "") or "").strip()
+    raw_lic_url = str(scene.get("image_license_url") or (linked_art.get("image_license_url") if linked_art else "") or "").strip()
+    raw_credit = str(photo_credit or scene.get("image_credit") or (linked_art.get("image_credit") if linked_art else "") or "").strip()
+    requires_attr = bool(scene.get("requires_attribution") or (linked_art.get("requires_attribution") if linked_art else False))
+    if not has_mandatory_license_attribution(
+        image_license=raw_lic,
+        image_credit=raw_credit,
+        license_url=raw_lic_url,
+        requires_attribution=requires_attr,
+    ):
+        return ""
+    if raw_credit and raw_lic and raw_lic.lower() not in raw_credit.lower() and len(raw_credit) < 48:
+        return f"Photo: {raw_credit} ({raw_lic})"[:84]
+    chosen = raw_credit or raw_lic
+    return f"Photo: {chosen}"[:84] if chosen else ""
+
+
+def _build_cinematic_scene_clip_filter_graph(
+    *,
+    duration_sec: float,
+    scene_idx: int,
+    stage_is_video: bool = False,
+    cta_idx: int | None = None,
+    cta_start_sec: float = 0.0,
+    ken_burns_enabled: bool = True,
+    transition_style: str = "crossfade",
+) -> tuple[str, float, int]:
+    """
+    Build the FFmpeg `-filter_complex` graph for Full-Screen Cinematic News Mode:
+      - Full-bleed 1080x1920 @ 30 FPS news photograph with smooth Ken Burns zoom & pan
+        (or pre-scaled portrait stock footage when stage_is_video=True)
+      - Transparent cinematic overlay PNG ([1:v]): smooth dark gradient scrims, top-left
+        Isma NEWS logo, bold Tamil headline, optional mandatory licensing credit, and
+        minimal progress bar track
+      - Optional follow CTA overlay ([cta_idx:v]) fading in smoothly over the live photo
+        during the closing seconds (no text-only outro card!)
+    """
+    dur = max(2.0, float(duration_sec))
+    frames = max(60, int(round(dur * TARGET_FPS)))
+    fade_out_start = max(0.3, dur - 0.35)
+    f_den = max(1, frames - 1)
+
+    if stage_is_video:
+        base_filters = [
+            f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=increase",
+            f"crop={TARGET_WIDTH}:{TARGET_HEIGHT}",
+            f"fps={TARGET_FPS}",
+            "setpts=PTS-STARTPTS",
+            "format=rgba",
+        ]
+    elif ken_burns_enabled:
+        motion_mode = (scene_idx - 1) % 3
+        if motion_mode == 0:
+            # Smooth slow zoom-in with gentle right-up drift
+            z_expr = f"1.01+0.08*(on/{f_den})"
+            x_expr = f"(iw-iw/zoom)*(0.38+0.24*(on/{f_den}))"
+            y_expr = f"(ih-ih/zoom)*(0.48-0.12*(on/{f_den}))"
+        elif motion_mode == 1:
+            # Smooth slow zoom-out with gentle left drift
+            z_expr = f"1.09-0.08*(on/{f_den})"
+            x_expr = f"(iw-iw/zoom)*(0.62-0.24*(on/{f_den}))"
+            y_expr = f"(ih-ih/zoom)*(0.38+0.10*(on/{f_den}))"
+        else:
+            # Steady centered documentary push-in
+            z_expr = f"1.00+0.09*(on/{f_den})"
+            x_expr = "(iw-iw/zoom)/2"
+            y_expr = f"(ih-ih/zoom)*(0.46-0.10*(on/{f_den}))"
+        base_filters = [
+            f"scale={TARGET_WIDTH * 2}:{TARGET_HEIGHT * 2}:flags=bicubic",
+            f"zoompan=z='{z_expr}':d={frames}:x='{x_expr}':y='{y_expr}':"
+            f"s={TARGET_WIDTH}x{TARGET_HEIGHT}:fps={TARGET_FPS}",
+            "format=rgba",
+        ]
+    else:
+        base_filters = [
+            f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:flags=bicubic",
+            f"fps={TARGET_FPS}",
+            "format=rgba",
+        ]
+
+    chains: list[str] = [
+        _build_filter_chain("[0:v]", base_filters, "[bg]"),
+        _build_filter_chain(
+            "[1:v]",
+            ["format=rgba", "fade=t=in:st=0.04:d=0.30:alpha=1"],
+            "[ov]",
+        ),
+        _build_filter_chain(
+            ["[bg]", "[ov]"],
+            ["overlay=0:0:shortest=1"],
+            "[with_ov]",
+        ),
+    ]
+    cur = "[with_ov]"
+
+    if cta_idx is not None:
+        safe_cta_st = max(0.05, min(dur - 0.55, float(cta_start_sec)))
+        chains.append(
+            _build_filter_chain(
+                f"[{cta_idx}:v]",
+                ["format=rgba", f"fade=t=in:st={safe_cta_st:.2f}:d=0.45:alpha=1"],
+                "[cta]",
+            )
+        )
+        chains.append(
+            _build_filter_chain(
+                [cur, "[cta]"],
+                ["overlay=0:0:shortest=1"],
+                "[with_cta]",
+            )
+        )
+        cur = "[with_cta]"
+
+    tail_filters: list[str] = []
+    if transition_style == "fade":
+        tail_filters.append("fade=t=in:st=0:d=0.25")
+        tail_filters.append(f"fade=t=out:st={fade_out_start:.2f}:d=0.32")
+    tail_filters.append("format=yuv420p")
+    chains.append(_build_filter_chain(cur, tail_filters, "[vout]"))
+
+    graph = _join_filter_graph(chains, label=f"cinematic_scene_{scene_idx}")
+    return graph, dur, frames
+
+
+def _render_cinematic_scene_clip(
+    photo_png: Path,
+    overlay_png: Path,
+    out_mp4: Path,
+    *,
+    duration_sec: float,
+    scene_idx: int,
+    stage_is_video: bool = False,
+    cta_png: Path | None = None,
+    cta_start_sec: float = 0.0,
+    ken_burns_enabled: bool = True,
+    transition_style: str = "crossfade",
+) -> None:
+    """Render a single Full-Screen Cinematic News Mode scene clip (1080x1920 @ 30 FPS H.264)."""
+    dur = max(2.0, float(duration_sec))
+    if stage_is_video:
+        inputs = ["-stream_loop", "-1", "-t", f"{dur:.3f}", "-i", str(photo_png)]
+    else:
+        inputs = ["-i", str(photo_png)]
+    inputs.extend(["-loop", "1", "-t", f"{dur:.3f}", "-i", str(overlay_png)])
+
+    cta_idx: int | None = None
+    if cta_png is not None and cta_png.exists():
+        inputs.extend(["-loop", "1", "-t", f"{dur:.3f}", "-i", str(cta_png)])
+        cta_idx = 2
+
+    filter_graph, dur, _frames = _build_cinematic_scene_clip_filter_graph(
+        duration_sec=dur,
+        scene_idx=scene_idx,
+        stage_is_video=stage_is_video,
+        cta_idx=cta_idx,
+        cta_start_sec=cta_start_sec,
+        ken_burns_enabled=ken_burns_enabled,
+        transition_style=transition_style,
+    )
+    _run_ffmpeg(
+        [
+            *inputs,
+            "-filter_complex", filter_graph,
+            "-map", "[vout]",
+            "-t", f"{dur:.3f}",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "20",
+            "-pix_fmt", "yuv420p",
+            "-r", str(TARGET_FPS),
+            "-an",
+            str(out_mp4),
+        ],
+        f"cinematic_scene_{scene_idx}",
+    )
+
+
 def _build_xfade_filter_graph(durations: list[float], transition_style: str) -> tuple[str, float]:
     """Build and validate the scene-joining xfade `-filter_complex` graph."""
     xfade_dur = 0.45
@@ -1321,8 +1523,11 @@ def _build_final_mux_filter_graph(
     """
     accent_rgb = hex_to_rgb(design["accent_color"], (59, 130, 246))
     accent_hex = f"0x{accent_rgb[0]:02X}{accent_rgb[1]:02X}{accent_rgb[2]:02X}"
-    use_v2_bar = bool(design.get("ticker_enabled", design.get("is_broadcast_v2", False)))
-    py0, py1 = ZONE_PROGRESS_BAR_V2 if use_v2_bar else ZONE_PROGRESS_BAR
+    if design.get("layout_mode") == LAYOUT_MODE_CINEMATIC:
+        py0, py1 = CINEMATIC_PROGRESS_BAR
+    else:
+        use_v2_bar = bool(design.get("ticker_enabled", design.get("is_broadcast_v2", False)))
+        py0, py1 = ZONE_PROGRESS_BAR_V2 if use_v2_bar else ZONE_PROGRESS_BAR
     bar_h = max(6, py1 - py0)
     bar_w = CONTENT_WIDTH
     dur_safe = max(1.0, total_video_duration)
@@ -1799,10 +2004,16 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                     "TAMIL_CONTENT_VALIDATION_FAILED: " + " ".join(pre_errors)[:360]
                 )
 
+        article_publishers = [
+            str(a.get("publisher_name") or "").strip()
+            for a in articles
+            if str(a.get("publisher_name") or "").strip()
+        ]
         prepared_ta = prepare_tamil_reel_narration(
             full_script,
             is_breaking=is_breaking_reel,
             pronunciation_map=pron_map,
+            publisher_names=article_publishers,
             include_intro=False,
             include_outro=True,
             min_tamil_chars=12,
@@ -1818,6 +2029,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                     rewritten,
                     is_breaking=is_breaking_reel,
                     pronunciation_map=pron_map,
+                    publisher_names=article_publishers,
                     include_intro=False,
                     include_outro=True,
                     min_tamil_chars=12,
@@ -1894,16 +2106,29 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             raise VideoWorkerError(f"Required narration synthesis failed ({provider_name}): {exc}") from exc
 
         narration_duration = tts_result.duration_seconds
-        broadcast_seq_on = bool(design.get("broadcast_sequence_enabled", False))
-        intro_enabled = bool(broadcast_seq_on and design.get("intro_enabled", False))
-        intro_duration = float(design.get("intro_duration_seconds", INTRO_SCENE_DURATION)) if intro_enabled else 0.0
-        headline_duration = min(HEADLINE_SCENE_DURATION, max(2.2, narration_duration * 0.16)) if broadcast_seq_on else 0.0
-        include_closing = bool(design.get("outro_enabled", design.get("include_closing_card", True)))
-        closing_duration = (
-            float(design.get("outro_duration_seconds", OUTRO_SCENE_DURATION))
-            if broadcast_seq_on
-            else CLOSING_CARD_SECONDS
-        ) if include_closing else 0.0
+        is_cinematic_mode = bool(
+            design.get("cinematic_fullscreen", design.get("layout_mode") == LAYOUT_MODE_CINEMATIC)
+        )
+        if is_cinematic_mode:
+            # Full-Screen Cinematic News Mode keeps the news photo running throughout the entire video
+            # with zero text-only intro, headline reveal, or closing outro scenes.
+            broadcast_seq_on = False
+            intro_enabled = False
+            intro_duration = 0.0
+            headline_duration = 0.0
+            include_closing = False
+            closing_duration = 0.0
+        else:
+            broadcast_seq_on = bool(design.get("broadcast_sequence_enabled", False))
+            intro_enabled = bool(broadcast_seq_on and design.get("intro_enabled", False))
+            intro_duration = float(design.get("intro_duration_seconds", INTRO_SCENE_DURATION)) if intro_enabled else 0.0
+            headline_duration = min(HEADLINE_SCENE_DURATION, max(2.2, narration_duration * 0.16)) if broadcast_seq_on else 0.0
+            include_closing = bool(design.get("outro_enabled", design.get("include_closing_card", True)))
+            closing_duration = (
+                float(design.get("outro_duration_seconds", OUTRO_SCENE_DURATION))
+                if broadcast_seq_on
+                else CLOSING_CARD_SECONDS
+            ) if include_closing else 0.0
         story_is_breaking = is_genuinely_breaking(
             category=str((articles[0].get("category") if articles else "") or ""),
             video_type=str(video_project.get("video_type") or ""),
@@ -2033,6 +2258,7 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
             transition_offsets_sec.append(intro_duration + headline_duration)
 
         image_diagnostics: list[dict[str, Any]] = []
+        photo_fit_modes: list[str] = []
         og_cache: dict[str, tuple[list[tuple[int, str, str]], str]] = {}
         used_stage_urls: set[str] = set()
         for idx, (scene, clip_dur) in enumerate(zip(scenes, scene_durations), start=1):
@@ -2228,17 +2454,30 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                     warnings.append(sv_warn)
                     diag_reason = sv_reason
 
+            stage_fit_mode = "stock_video" if stage_is_video else "stage_box"
             if not stage_is_video:
-                stage_path, used_real_photo, src_dims = render_media_stage_layer(
-                    stage_png,
-                    design=design,
-                    scene_index=idx,
-                    background_image_path=None if scene_text_only else render_photo_path,
-                    category_label=badge_label,
-                    language=language,
-                )
+                if is_cinematic_mode:
+                    stage_path, used_real_photo, src_dims, stage_fit_mode = render_cinematic_photo_layer(
+                        stage_png,
+                        design=design,
+                        scene_index=idx,
+                        background_image_path=None if scene_text_only else render_photo_path,
+                        category_label=badge_label,
+                        language=language,
+                        oversample=1.08,
+                    )
+                else:
+                    stage_path, used_real_photo, src_dims = render_media_stage_layer(
+                        stage_png,
+                        design=design,
+                        scene_index=idx,
+                        background_image_path=None if scene_text_only else render_photo_path,
+                        category_label=badge_label,
+                        language=language,
+                    )
             else:
                 src_dims = (1080, 1920)
+            photo_fit_modes.append(stage_fit_mode)
             if not scene_text_only and not stage_is_video and render_photo_path and not used_real_photo:
                 diag_status = "download_failed"
                 diag_reason = "Downloaded image could not be rendered onto the media stage; fell back to broadcast graphic."
@@ -2313,25 +2552,13 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                 }
             )
 
-            render_scene_background(
-                bg_png,
-                design=design,
-                scene_index=idx,
-                background_image_path=(render_photo_path if (used_real_photo and not stage_is_video) else None),
-            )
-            render_scene_badge_layer(
-                badge_png,
-                badge_text=badge_label,
-                date_label=date_label,
-                language=language,
-                design=design,
-            )
             supporting = str(scene.get("on_screen_text") or "").strip()
             headline = str(scene.get("headline") or video_project.get("title") or "Verified News Update").strip()
             if supporting == headline:
                 supporting = ""
             src_lbl = str(scene.get("source_credit") or sources_summary)
             p_credit = photo_credit if used_real_photo else ""
+            mandatory_credit = _resolve_mandatory_credit(scene, linked_art, p_credit) if (used_real_photo and not scene_text_only) else ""
             if language == "ta":
                 render_bundle = validate_tamil_video_bundle(
                     scenes=[
@@ -2339,14 +2566,14 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                             "headline": headline,
                             "on_screen_text": supporting,
                             "narration_text": str(scene.get("narration_text") or headline),
-                            "source_credit": src_lbl,
+                            "source_credit": "" if is_cinematic_mode else src_lbl,
                         }
                     ],
-                    ticker=str(design.get("ticker_text") or ""),
+                    ticker="" if is_cinematic_mode else str(design.get("ticker_text") or ""),
                     require_narration_script=False,
                     min_scene_narration_chars=2,
                 )
-                credit_foreign = detect_foreign_scripts(p_credit, expected_lang="ta")
+                credit_foreign = None if is_cinematic_mode else detect_foreign_scripts(p_credit, expected_lang="ta")
                 if not render_bundle["is_valid"] or credit_foreign:
                     err_parts = list(render_bundle["errors"])
                     if credit_foreign:
@@ -2355,35 +2582,84 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
                         f"TAMIL_OVERLAY_VALIDATION_FAILED: Scene {idx} contains invalid/non-Tamil script: "
                         + " ".join(err_parts)[:300]
                     )
-            render_scene_overlay_layer(
-                overlay_png,
-                headline=headline,
-                supporting_text=supporting,
-                source_label=src_lbl,
-                language=language,
-                design=design,
-                scene_index=idx,
-                total_scenes=len(scenes),
-                is_hook=(idx == 1),
-                logo_path=logo_path,
-                photo_credit=p_credit,
-                visual_label_ta=sc_visual_label_ta if used_real_photo else "",
-                has_media_stage_cutout=True,
-            )
 
             clip_mp4 = work_dir / f"clip_{idx:02d}.mp4"
-            _render_animated_scene_clip(
-                bg_png,
-                overlay_png,
-                clip_mp4,
-                duration_sec=clip_dur,
-                scene_idx=idx,
-                badge_png=badge_png,
-                stage_png=stage_path,
-                stage_is_video=stage_is_video,
-                transition_style=transition_style,
-                is_closing=False,
-            )
+            if is_cinematic_mode:
+                render_cinematic_overlay_layer(
+                    overlay_png,
+                    headline=headline,
+                    supporting_text=supporting if idx == 1 else "",
+                    language=language,
+                    design=design,
+                    logo_path=logo_path,
+                    category_label=badge_label,
+                    mandatory_credit=mandatory_credit,
+                    visual_label_ta=sc_visual_label_ta if used_real_photo else "",
+                    is_breaking=story_is_breaking,
+                )
+                cta_png: Path | None = None
+                cta_start_sec = 0.0
+                if idx == len(scenes) and bool(design.get("follow_cta_overlay_enabled", True)):
+                    cta_png = work_dir / f"scene_{idx:02d}_cta.png"
+                    render_cinematic_cta_overlay_layer(
+                        cta_png,
+                        language=language,
+                        design=design,
+                    )
+                    cta_start_sec = max(0.25, clip_dur - min(3.4, clip_dur * 0.48))
+                _render_cinematic_scene_clip(
+                    stage_path,
+                    overlay_png,
+                    clip_mp4,
+                    duration_sec=clip_dur,
+                    scene_idx=idx,
+                    stage_is_video=stage_is_video,
+                    cta_png=cta_png,
+                    cta_start_sec=cta_start_sec,
+                    ken_burns_enabled=bool(design.get("ken_burns_enabled", True)),
+                    transition_style=transition_style,
+                )
+            else:
+                render_scene_background(
+                    bg_png,
+                    design=design,
+                    scene_index=idx,
+                    background_image_path=(render_photo_path if (used_real_photo and not stage_is_video) else None),
+                )
+                render_scene_badge_layer(
+                    badge_png,
+                    badge_text=badge_label,
+                    date_label=date_label,
+                    language=language,
+                    design=design,
+                )
+                render_scene_overlay_layer(
+                    overlay_png,
+                    headline=headline,
+                    supporting_text=supporting,
+                    source_label=src_lbl,
+                    language=language,
+                    design=design,
+                    scene_index=idx,
+                    total_scenes=len(scenes),
+                    is_hook=(idx == 1),
+                    logo_path=logo_path,
+                    photo_credit=p_credit,
+                    visual_label_ta=sc_visual_label_ta if used_real_photo else "",
+                    has_media_stage_cutout=True,
+                )
+                _render_animated_scene_clip(
+                    bg_png,
+                    overlay_png,
+                    clip_mp4,
+                    duration_sec=clip_dur,
+                    scene_idx=idx,
+                    badge_png=badge_png,
+                    stage_png=stage_path,
+                    stage_is_video=stage_is_video,
+                    transition_style=transition_style,
+                    is_closing=False,
+                )
             clip_paths.append(clip_mp4)
             final_durations.append(clip_dur)
             if broadcast_seq_on and idx < len(scenes):
@@ -2441,6 +2717,11 @@ def _process_video_job(client: WorkerClient, job: dict[str, Any]) -> None:
         client.heartbeat(job_id, progress_percent=84, status_label="validating")
         ffprobe_report = validate_video_with_ffprobe(final_mp4)
         ffprobe_report["template_id"] = design["template_id"]
+        ffprobe_report["layout_mode"] = design.get("layout_mode", LAYOUT_MODE_CINEMATIC)
+        ffprobe_report["cinematic_fullscreen"] = is_cinematic_mode
+        ffprobe_report["photo_fit_modes"] = photo_fit_modes
+        ffprobe_report["follow_cta_overlay"] = bool(is_cinematic_mode and design.get("follow_cta_overlay_enabled", True))
+        ffprobe_report["outro_card_enabled"] = include_closing
         ffprobe_report["broadcast_sequence_enabled"] = broadcast_seq_on
         ffprobe_report["intro_enabled"] = intro_enabled
         ffprobe_report["intro_duration_seconds"] = intro_duration

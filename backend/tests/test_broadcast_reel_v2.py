@@ -199,15 +199,30 @@ class BroadcastReelV2Tests(unittest.TestCase):
 
         eff = video_templates.resolve_effective_design("ismanews_tamil_nadu", {}, {}, language="ta")
         self.assertTrue(eff["is_broadcast_v2"])
-        self.assertTrue(eff["broadcast_sequence_enabled"])
+        self.assertEqual(eff["layout_mode"], "cinematic_fullscreen")
+        self.assertTrue(eff["cinematic_fullscreen"])
+        self.assertFalse(eff["broadcast_sequence_enabled"])
         self.assertFalse(eff["intro_enabled"])
-        self.assertTrue(eff["ticker_enabled"])
+        self.assertFalse(eff["outro_enabled"])
+        self.assertFalse(eff["outro_card_enabled"])
+        self.assertTrue(eff["follow_cta_overlay_enabled"])
+        self.assertFalse(eff["show_source_label"])
+        self.assertTrue(eff["ken_burns_enabled"])
         self.assertFalse(eff["intro_sound_enabled"])
         self.assertTrue(eff["background_audio_enabled"])
-        self.assertTrue(eff["outro_enabled"])
         self.assertEqual(eff["background_music_volume"], 0.07)
         self.assertEqual(eff["closing_cta_text"], "மேலும் செய்திகளுக்கு")
         self.assertEqual(eff["instagram_handle"], "@news.isma")
+
+        legacy = video_templates.resolve_effective_design(
+            "ismanews_tamil_nadu", {"layout_mode": "classic_boxed"}, {}, language="ta"
+        )
+        self.assertEqual(legacy["layout_mode"], "classic_boxed")
+        self.assertFalse(legacy["cinematic_fullscreen"])
+        self.assertTrue(legacy["broadcast_sequence_enabled"])
+        self.assertFalse(legacy["intro_enabled"])
+        self.assertTrue(legacy["ticker_enabled"])
+        self.assertTrue(legacy["outro_enabled"])
 
     def test_original_broadcast_audio_assets_valid(self):
         assets = video_worker.resolve_broadcast_audio_assets()

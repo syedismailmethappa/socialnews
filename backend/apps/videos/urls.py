@@ -360,35 +360,26 @@ def _build_deterministic_scenes(articles: list[NewsArticle], language: str, targ
         credit = (art.publisher_name or "Verified Source")[:180]
 
         if len(articles) == 1:
-            # Split single article into crisp 3-scene vertical Reel: Headline -> Summary/Facts -> Attribution
+            # Split single article into crisp full-screen photo scenes: Headline -> Summary/Facts
+            # Source/publisher details stay stored internally in source_credit and are NOT spoken aloud.
             hook_narr = f"{headline}."
             if lang == "ta":
                 cat_label = localize_tamil_category(art.category)
-                credit_ta = normalize_tamil_narration(credit)
-                credit_ok, _, _ = validate_tamil_visual_text(
-                    credit_ta, field_name="source_credit", min_tamil_chars=1, allow_empty=False
-                )
                 hook_on_screen = f"{labels['hook']} · {cat_label}"
-                closing_headline = f"{labels['closing']} {credit_ta}" if credit_ok else labels["closing"]
-                closing_on_screen = f"{cat_label} · {credit_ta}" if credit_ok else f"{cat_label} · {labels['closing']}"
-                closing_credit_spoken = credit_ta if credit_ok else ""
             else:
                 hook_on_screen = f"{labels['hook']} · {art.category.replace('_', ' ').title()}"
-                closing_headline = f"{labels['closing']} {credit}"
-                closing_on_screen = f"{art.category.replace('_', ' ').title()} · {credit}"
-                closing_credit_spoken = credit
             scenes.append({
                 "source_article_id": str(art.id),
                 "headline": headline,
                 "on_screen_text": hook_on_screen,
                 "narration_text": hook_narr,
-                "visual_instruction": "Vertical headline plate with category accent and subtle slow zoom",
-                "duration_seconds": max(4.0, round(target_seconds * 0.28, 1)),
+                "visual_instruction": "Full-screen vertical news photograph with smooth Ken Burns zoom",
+                "duration_seconds": max(4.5, round(target_seconds * 0.34, 1)),
                 "source_credit": credit,
             })
             narration_parts.append(hook_narr)
 
-            detail_text = summary_text[:360] if summary_text else headline
+            detail_text = summary_text[:420] if summary_text else headline
             if key_facts:
                 on_screen_detail = " • ".join(key_facts[:2])[:260]
             else:
@@ -398,27 +389,11 @@ def _build_deterministic_scenes(articles: list[NewsArticle], language: str, targ
                 "headline": labels["facts"],
                 "on_screen_text": on_screen_detail,
                 "narration_text": detail_text,
-                "visual_instruction": "Vertical editorial summary plate with crisp wrapped Unicode text",
-                "duration_seconds": max(6.0, round(target_seconds * 0.48, 1)),
+                "visual_instruction": "Full-screen news photograph with crisp dark gradient and Tamil subtitles",
+                "duration_seconds": max(7.0, round(target_seconds * 0.66, 1)),
                 "source_credit": credit,
             })
             narration_parts.append(detail_text)
-
-            closing_base = f"{labels['closing']} {closing_credit_spoken}".strip() if closing_credit_spoken else labels["closing"]
-            closing_narr = (
-                f"{closing_base}."
-                + (f" {key_facts[0]}" if key_facts and len(key_facts) > 2 else "")
-            ).strip()
-            scenes.append({
-                "source_article_id": str(art.id),
-                "headline": closing_headline,
-                "on_screen_text": closing_on_screen,
-                "narration_text": closing_narr,
-                "visual_instruction": "Branded attribution closing card with source credit",
-                "duration_seconds": max(4.0, round(target_seconds * 0.24, 1)),
-                "source_credit": credit,
-            })
-            narration_parts.append(closing_narr)
         else:
             per_dur = max(4.0, round(target_seconds / max(1, len(articles[:6])), 1))
             narr = f"{headline}. {summary_text[:180]}".strip()

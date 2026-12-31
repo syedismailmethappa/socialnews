@@ -73,6 +73,26 @@ SUBTITLE_POSITION_MARGIN_V = {
 
 ALLOWED_TRANSITIONS = ("crossfade", "slide", "fade", "cut")
 
+# Layout modes: Full-Screen Cinematic News Mode is the default.
+LAYOUT_MODE_CINEMATIC = "cinematic_fullscreen"
+LAYOUT_MODE_LEGACY = "classic_boxed"
+DEFAULT_LAYOUT_MODE = LAYOUT_MODE_CINEMATIC
+ALLOWED_LAYOUT_MODES = (LAYOUT_MODE_CINEMATIC, LAYOUT_MODE_LEGACY)
+
+# Full-Screen Cinematic News Mode safe-area geometry (1080x1920, 9:16)
+# Upper half showcases the full-bleed animated news photograph unobstructed.
+# Lower dark gradient scrim hosts headline, synchronized subtitles, follow CTA,
+# and optional mandatory copyright/licensing credit.
+CINEMATIC_LOGO_TOP = 64
+CINEMATIC_LOGO_SIZE = 72
+CINEMATIC_CATEGORY_TOP = 900
+CINEMATIC_HEADLINE_ZONE = (956, 1254)
+CINEMATIC_SUPPORT_ZONE = (1262, 1326)
+CINEMATIC_SUBTITLE_MARGIN_V = 344  # Bottom edge at y=1576, clearing CTA at y=1602
+CINEMATIC_CTA_ZONE = (1602, 1668)
+CINEMATIC_CREDIT_ZONE = (1692, 1732)
+CINEMATIC_PROGRESS_BAR = (1752, 1760)
+
 CLOSING_CTA_BY_LANG = {
     "en": f"For more updates · {OUTRO_CTA_LINE2}",
     "ta": OUTRO_CTA_LINE1_TA,
@@ -585,19 +605,33 @@ def resolve_effective_design(
                 pass
         return fallback
 
+    raw_layout = str(ds.get("layout_mode") or "").strip().lower()
+    if raw_layout in ALLOWED_LAYOUT_MODES:
+        layout_mode = raw_layout
+    elif "cinematic_fullscreen" in ds:
+        layout_mode = LAYOUT_MODE_CINEMATIC if bool(ds.get("cinematic_fullscreen")) else LAYOUT_MODE_LEGACY
+    else:
+        layout_mode = DEFAULT_LAYOUT_MODE
+    cinematic_fullscreen = layout_mode == LAYOUT_MODE_CINEMATIC
+
     subtitle_pos = str(ds.get("subtitle_position") or "middle_safe").strip().lower()
     if subtitle_pos not in SUBTITLE_POSITION_MARGIN_V:
         subtitle_pos = "middle_safe"
-    default_margin_v = SUBTITLE_POSITION_MARGIN_V[subtitle_pos]
-    margin_v = _clamp_int(ds.get("subtitle_margin_v"), 330, 620, default_margin_v)
+    default_margin_v = (
+        CINEMATIC_SUBTITLE_MARGIN_V
+        if (cinematic_fullscreen and "subtitle_position" not in ds)
+        else SUBTITLE_POSITION_MARGIN_V[subtitle_pos]
+    )
+    margin_v = _clamp_int(ds.get("subtitle_margin_v"), 300, 620, default_margin_v)
 
     transition_style = str(ds.get("transition_style") or "crossfade").strip().lower()
     if transition_style not in ALLOWED_TRANSITIONS:
         transition_style = "crossfade"
 
-    subtitle_style = str(ds.get("subtitle_style") or "clean_box").strip().lower()
+    default_sub_style = "minimal_shadow" if cinematic_fullscreen else "clean_box"
+    subtitle_style = str(ds.get("subtitle_style") or default_sub_style).strip().lower()
     if subtitle_style not in ("clean_box", "minimal_shadow", "high_contrast"):
-        subtitle_style = "clean_box"
+        subtitle_style = default_sub_style
 
     intro_outro_style = str(ds.get("intro_outro_style") or "broadcast_sting").strip().lower()
     if intro_outro_style not in ("broadcast_sting", "minimal_fade", "none"):
@@ -611,12 +645,26 @@ def resolve_effective_design(
     default_sub = int(round(tpl.subtitle_font_size * (0.94 if lang in ("ta", "hi") else 1.0)))
 
     is_v2 = is_broadcast_v2_template(tpl.id)
-    broadcast_sequence_enabled = bool(ds.get("broadcast_sequence_enabled", is_v2))
-    intro_enabled = bool(ds.get("intro_enabled", False)) and intro_outro_style != "none"
-    outro_enabled = bool(ds.get("outro_enabled", ds.get("include_closing_card", True))) and intro_outro_style != "none"
-    intro_sound_enabled = bool(ds.get("intro_sound_enabled", False)) and intro_outro_style != "none"
+    if cinematic_fullscreen:
+        # Full-Screen Cinematic News Mode removes text-only intro, headline card, and outro scenes.
+        broadcast_sequence_enabled = False
+        intro_enabled = False
+        outro_enabled = False
+        intro_sound_enabled = False
+        follow_cta_overlay_enabled = bool(ds.get("follow_cta_overlay_enabled", True))
+        show_source_label = bool(ds.get("show_source_label", False))
+        ken_burns_enabled = bool(ds.get("ken_burns_enabled", True))
+    else:
+        broadcast_sequence_enabled = bool(ds.get("broadcast_sequence_enabled", is_v2))
+        intro_enabled = bool(ds.get("intro_enabled", False)) and intro_outro_style != "none"
+        outro_enabled = bool(ds.get("outro_enabled", ds.get("include_closing_card", True))) and intro_outro_style != "none"
+        intro_sound_enabled = bool(ds.get("intro_sound_enabled", False)) and intro_outro_style != "none"
+        follow_cta_overlay_enabled = bool(ds.get("follow_cta_overlay_enabled", False))
+        show_source_label = bool(ds.get("show_source_label", True))
+        ken_burns_enabled = bool(ds.get("ken_burns_enabled", True))
+
     background_audio_enabled = bool(ds.get("background_audio_enabled", True))
-    ticker_enabled = bool(ds.get("ticker_enabled", is_v2))
+    ticker_enabled = False if cinematic_fullscreen else bool(ds.get("ticker_enabled", is_v2))
     is_breaking_story = bool(ds.get("is_breaking_story", False))
     intro_dur = _clamp_float(ds.get("intro_duration_seconds"), 1.0, 3.0, INTRO_SCENE_DURATION)
     outro_dur = _clamp_float(ds.get("outro_duration_seconds"), 1.5, 3.5, OUTRO_SCENE_DURATION)
@@ -635,16 +683,18 @@ def resolve_effective_design(
             else BADGE_DEFAULT_BY_LANG.get(lang, tpl.default_badge)
         )
     )
-    default_handle = DEFAULT_INSTAGRAM_HANDLE if is_v2 else ""
+    default_handle = DEFAULT_INSTAGRAM_HANDLE if (is_v2 or cinematic_fullscreen) else ""
     default_cta = (
         OUTRO_CTA_LINE1_TA
-        if (is_v2 and lang == "ta")
+        if ((is_v2 or cinematic_fullscreen) and lang == "ta")
         else CLOSING_CTA_BY_LANG.get(lang, CLOSING_CTA_BY_LANG["en"])
     )
 
     return {
         "template_id": tpl.id,
         "template_name": tpl.name,
+        "layout_mode": layout_mode,
+        "cinematic_fullscreen": cinematic_fullscreen,
         "is_broadcast_v2": is_v2,
         "gradient_style": tpl.gradient_style,
         "primary_color": _valid_hex(ds.get("primary_color"), tpl.primary_color),
@@ -654,11 +704,11 @@ def resolve_effective_design(
         "muted_color": _valid_hex(ds.get("muted_color"), tpl.muted_color),
         "badge_text_color": tpl.badge_text_color,
         "subtitle_bg_color": tpl.subtitle_bg_color,
-        "subtitle_bg_alpha": 225 if subtitle_style == "high_contrast" else (110 if subtitle_style == "minimal_shadow" else tpl.subtitle_bg_alpha),
+        "subtitle_bg_alpha": 225 if subtitle_style == "high_contrast" else (96 if subtitle_style == "minimal_shadow" else tpl.subtitle_bg_alpha),
         "subtitle_style": subtitle_style,
         "intro_outro_style": intro_outro_style,
         "default_badge": default_badge_val,
-        "brand_name": str(ds.get("brand_name") or bk.get("brand_name") or ("IsmaNEWS" if is_v2 else DEFAULT_BRAND_NAME)).strip()[:48] or DEFAULT_BRAND_NAME,
+        "brand_name": str(ds.get("brand_name") or bk.get("brand_name") or ("IsmaNEWS" if (is_v2 or cinematic_fullscreen) else DEFAULT_BRAND_NAME)).strip()[:48] or DEFAULT_BRAND_NAME,
         "instagram_handle": str(ds.get("instagram_handle") or bk.get("instagram_username") or default_handle).strip()[:48],
         "brand_logo_url": str(ds.get("brand_logo_url") or bk.get("logo_url") or "").strip(),
         "headline_font_size": _clamp_int(ds.get("headline_font_size"), 48, 72, min(default_headline, 64)),
@@ -680,6 +730,11 @@ def resolve_effective_design(
         "intro_sound_enabled": intro_sound_enabled,
         "background_audio_enabled": background_audio_enabled,
         "outro_enabled": outro_enabled,
+        "outro_card_enabled": outro_enabled,
+        "follow_cta_overlay_enabled": follow_cta_overlay_enabled,
+        "show_source_label": show_source_label,
+        "preserve_mandatory_credit": True,
+        "ken_burns_enabled": ken_burns_enabled,
         "ticker_enabled": ticker_enabled,
         "intro_duration_seconds": intro_dur,
         "outro_duration_seconds": outro_dur,

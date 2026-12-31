@@ -17,6 +17,14 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps, features
 
 if __package__:
     from .video_templates import (
+        CINEMATIC_CATEGORY_TOP,
+        CINEMATIC_CREDIT_ZONE,
+        CINEMATIC_CTA_ZONE,
+        CINEMATIC_HEADLINE_ZONE,
+        CINEMATIC_LOGO_SIZE,
+        CINEMATIC_LOGO_TOP,
+        CINEMATIC_PROGRESS_BAR,
+        CINEMATIC_SUPPORT_ZONE,
         CONTENT_WIDTH,
         CONTENT_WIDTH_IG,
         DEFAULT_BRAND_NAME,
@@ -44,6 +52,14 @@ if __package__:
     )
 else:
     from video_templates import (
+        CINEMATIC_CATEGORY_TOP,
+        CINEMATIC_CREDIT_ZONE,
+        CINEMATIC_CTA_ZONE,
+        CINEMATIC_HEADLINE_ZONE,
+        CINEMATIC_LOGO_SIZE,
+        CINEMATIC_LOGO_TOP,
+        CINEMATIC_PROGRESS_BAR,
+        CINEMATIC_SUPPORT_ZONE,
         CONTENT_WIDTH,
         CONTENT_WIDTH_IG,
         DEFAULT_BRAND_NAME,
@@ -1649,3 +1665,478 @@ def render_news_graphic(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     base.convert("RGB").save(output_path, format="PNG", optimize=True)
     return output_path
+
+
+# ---------------------------------------------------------------------------
+# Full-Screen Cinematic News Mode (1080x1920 full-bleed photo composition)
+# ---------------------------------------------------------------------------
+
+_MANDATORY_LICENSE_TOKENS = (
+    "cc-by",
+    "cc by",
+    "creative commons",
+    "attribution",
+    "by-sa",
+    "by-nc",
+    "by-nd",
+    "©",
+    "copyright",
+    "wikimedia",
+    "wikipedia",
+    "reuters",
+    "associated press",
+    "ap photo",
+    "afp",
+    "pti",
+    "ani",
+    "getty",
+    "epa",
+    "shutterstock",
+    "alamy",
+)
+
+_NON_MANDATORY_CREDIT_PREFIXES = (
+    "open graph",
+    "twitter card",
+    "schema.org",
+    "publisher meta",
+    "verified source",
+    "editorial",
+)
+
+
+def has_mandatory_license_attribution(
+    *,
+    image_license: str = "",
+    image_credit: str = "",
+    license_url: str = "",
+    requires_attribution: bool = False,
+) -> bool:
+    """
+    Return True when image licensing/copyright terms require visible on-screen credit.
+    Plain publisher names (kept internally) and auto-extracted OpenGraph labels do not
+    require plastering a source bar across the full-screen news photograph.
+    """
+    if requires_attribution:
+        return True
+    lic_low = f"{image_license or ''} {license_url or ''}".strip().lower()
+    cred_low = str(image_credit or "").strip().lower()
+    if any(tok in lic_low for tok in _MANDATORY_LICENSE_TOKENS):
+        return True
+    if lic_low and any(k in lic_low for k in ("creativecommons.org/licenses/by",)):
+        return True
+    if cred_low and not any(cred_low.startswith(p) for p in _NON_MANDATORY_CREDIT_PREFIXES):
+        if any(tok in cred_low for tok in _MANDATORY_LICENSE_TOKENS):
+            return True
+    return False
+
+
+def _feather_vertical_edges(img: Image.Image, feather_px: int = 34) -> Image.Image:
+    """Softly feather the top and bottom edges of a foreground photo for seamless extension blending."""
+    rgba = img.convert("RGBA")
+    w, h = rgba.size
+    eff = max(0, min(feather_px, h // 6))
+    if eff <= 0:
+        return rgba
+    alpha = rgba.getchannel("A")
+    px = alpha.load()
+    if px is None:
+        return rgba
+    for y in range(eff):
+        t = y / float(eff)
+        # Smoothstep curve for natural vignette blend into blurred background extension
+        factor = t * t * (3.0 - 2.0 * t)
+        a_val = int(round(255 * factor))
+        for x in range(w):
+            px[x, y] = min(px[x, y], a_val)
+        by = h - 1 - y
+        for x in range(w):
+            px[x, by] = min(px[x, by], a_val)
+    rgba.putalpha(alpha)
+    return rgba
+
+
+def fit_photo_fullscreen_cinematic(
+    img: Image.Image,
+    target_w: int = TARGET_WIDTH,
+    target_h: int = TARGET_HEIGHT,
+    *,
+    focus_y: float = 0.36,
+    max_crop_ratio: float = 1.55,
+) -> tuple[Image.Image, str]:
+    """
+    Fill a vertical 9:16 (1080x1920) frame with the news photograph while preserving
+    proportions and important subjects:
+      - Portrait / near-vertical images (ratio_mismatch <= max_crop_ratio): proportional
+        subject-biased cover crop filling the entire canvas cleanly ('cover_crop').
+      - Landscape / wide images where aggressive cover cropping would cut off subjects:
+        full-bleed Gaussian-blurred, subtly darkened extension of the exact same photo
+        behind the proportionally fitted sharp foreground photograph positioned in the
+        upper visual window with softly feathered edges ('blurred_extension').
+    """
+    rgba = img.convert("RGBA")
+    sw, sh = max(1, rgba.width), max(1, rgba.height)
+    src_ratio = sw / sh
+    target_ratio = target_w / max(1, target_h)
+    ratio_mismatch = max(src_ratio / target_ratio, target_ratio / src_ratio)
+
+    if ratio_mismatch <= max_crop_ratio:
+        return _cover_crop(rgba, target_w, target_h, focus_y=focus_y), "cover_crop"
+
+    # Full-bleed blurred background extension from the exact same image (no black bars or borders)
+    bg_blur = _cover_crop(rgba, target_w, target_h, focus_y=0.42).filter(ImageFilter.GaussianBlur(radius=38))
+    dim = Image.new("RGBA", (target_w, target_h), (6, 10, 18, 118))
+    canvas = Image.alpha_composite(bg_blur, dim)
+
+    # Fit sharp foreground proportionally spanning full width (never stretched or cropped off)
+    fg_scale = min(target_w / sw, (target_h * 0.62) / sh)
+    fg_w = max(1, int(round(sw * fg_scale)))
+    fg_h = max(1, int(round(sh * fg_scale)))
+    fg = rgba.resize((fg_w, fg_h), Image.Resampling.LANCZOS)
+    fg = _feather_vertical_edges(fg, feather_px=34)
+
+    # Anchor foreground slightly above midline so upper subject shines above the headline/subtitle scrim
+    pos_x = (target_w - fg_w) // 2
+    max_y = max(0, int(target_h * 0.50) - fg_h // 2)
+    pos_y = max(int(target_h * 0.14), min(max_y, int(target_h * 0.18)))
+    canvas.alpha_composite(fg, (pos_x, pos_y))
+    return canvas, "blurred_extension"
+
+
+def _apply_cinematic_gradient_scrims(overlay: Image.Image) -> None:
+    """
+    Paint smooth dark gradient scrims directly onto the transparent overlay layer:
+      - Subtle top gradient (0..300px) for crisp top-left Isma NEWS logo contrast
+      - Rich bottom cinematic gradient (40%..100%) for Tamil headline, subtitles & CTA
+    """
+    w, h = overlay.size
+    grad = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    px = ImageDraw.Draw(grad)
+
+    # Top scrim: gentle 0 -> 145 alpha fading out smoothly by y=310
+    top_end = int(h * 0.165)
+    for y in range(top_end):
+        t = 1.0 - (y / float(max(1, top_end)))
+        a = int(round(145 * (t * t)))
+        if a > 0:
+            px.line([(0, y), (w, y)], fill=(4, 8, 16, a))
+
+    # Bottom scrim: smooth eased ramp from 40% height to bottom edge
+    bot_start = int(h * 0.40)
+    span = max(1, h - bot_start)
+    for y in range(bot_start, h):
+        t = (y - bot_start) / float(span)
+        # Stronger hold through headline/subtitle/CTA band while keeping top half crystal clear
+        eased = t * t * (3.0 - 2.0 * t)
+        a = int(round(232 * min(1.0, 0.12 + 0.92 * eased) * min(1.0, t * 2.1)))
+        px.line([(0, y), (w, y)], fill=(5, 9, 18, max(0, min(236, a))))
+
+    overlay.alpha_composite(grad)
+
+
+def render_cinematic_photo_layer(
+    output_path: Path,
+    *,
+    design: dict[str, Any],
+    scene_index: int = 1,
+    background_image_path: Path | None = None,
+    category_label: str = "",
+    language: str = "ta",
+    oversample: float = 1.08,
+) -> tuple[Path, bool, tuple[int, int], str]:
+    """
+    Render a full-bleed vertical 1080x1920 (oversampled for smooth Ken Burns motion)
+    photograph layer with zero boxed margins or borders.
+    Returns (path, used_real_photo, source_dimensions, fit_mode).
+    """
+    os_scale = max(1.0, min(1.25, float(oversample)))
+    out_w = max(TARGET_WIDTH, int(round(TARGET_WIDTH * os_scale)) // 2 * 2)
+    out_h = max(TARGET_HEIGHT, int(round(TARGET_HEIGHT * os_scale)) // 2 * 2)
+
+    used_real_photo = False
+    src_dims = (0, 0)
+    fit_mode = "editorial_backdrop"
+    safe_path = (
+        background_image_path
+        if (background_image_path and background_image_path.exists() and not _is_rendered_image_path(background_image_path))
+        else None
+    )
+
+    if safe_path is not None:
+        try:
+            with Image.open(safe_path) as raw_img:
+                oriented = ImageOps.exif_transpose(raw_img)
+                src_dims = (oriented.width, oriented.height)
+                composed, fit_mode = fit_photo_fullscreen_cinematic(
+                    oriented,
+                    out_w,
+                    out_h,
+                    focus_y=0.36,
+                    max_crop_ratio=1.55,
+                )
+            used_real_photo = True
+            canvas = composed.convert("RGB")
+        except Exception:
+            canvas = _draw_broadcast_backdrop(out_w, out_h, design, scene_index).convert("RGB")
+            used_real_photo = False
+            fit_mode = "editorial_backdrop"
+    else:
+        canvas = _draw_broadcast_backdrop(out_w, out_h, design, scene_index).convert("RGB")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(output_path, format="PNG")
+    return output_path, used_real_photo, src_dims, fit_mode
+
+
+def render_cinematic_overlay_layer(
+    output_path: Path,
+    *,
+    headline: str,
+    supporting_text: str = "",
+    language: str = "ta",
+    design: dict[str, Any],
+    logo_path: Path | None = None,
+    category_label: str = "",
+    mandatory_credit: str = "",
+    visual_label_ta: str = "",
+    is_breaking: bool = False,
+    width: int = TARGET_WIDTH,
+    height: int = TARGET_HEIGHT,
+) -> Path:
+    """
+    Render the minimalist Full-Screen Cinematic News Mode transparent overlay:
+      - Smooth top & bottom dark gradient scrims for readability
+      - Compact Isma NEWS logo in the top-left corner (no wide header bar/borders)
+      - Optional LIVE pill strictly for verified breaking news
+      - Compact category tag + bold Tamil headline over the bottom scrim
+      - Optional discreet mandatory copyright/licensing attribution (no unnecessary source banner)
+      - Minimal thin progress bar track clearing Instagram Reels bottom chrome
+    """
+    accent = hex_to_rgb(design.get("accent_color", "#1259E8"), (18, 89, 232))
+    text_rgb = hex_to_rgb(design.get("text_color", "#FFFFFF"), (255, 255, 255))
+    muted_rgb = hex_to_rgb(design.get("muted_color", "#CBD5E1"), (203, 213, 225))
+    brand_name = str(design.get("brand_name") or "Isma NEWS").strip() or "Isma NEWS"
+    margin_x = SAFE_MARGIN_LEFT
+    max_w = CONTENT_WIDTH_IG  # Clears Instagram right action rail safely
+
+    layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    _apply_cinematic_gradient_scrims(layer)
+    draw = ImageDraw.Draw(layer)
+
+    # Top-left Isma NEWS brand mark (logo + compact wordmark, zero heavy box/border)
+    logo_y = CINEMATIC_LOGO_TOP
+    logo_size = CINEMATIC_LOGO_SIZE
+    text_x = margin_x
+    if logo_path and logo_path.exists():
+        _paste_rounded_logo(layer, logo_path, (margin_x, logo_y), logo_size)
+        text_x = margin_x + logo_size + 18
+    brand_line = brand_name if len(brand_name) <= 18 else "Isma NEWS"
+    _draw_text_shadow(
+        layer,
+        draw,
+        (text_x + 2, logo_y + 18),
+        brand_line,
+        language="en",
+        size=34,
+        bold=True,
+        fill=(255, 255, 255, 248),
+    )
+
+    # Top-right: LIVE badge strictly for confirmed breaking stories, or discreet visual label
+    if is_breaking:
+        pill_label = "LIVE"
+        pill_w = 104
+        px1 = width - margin_x
+        px0 = px1 - pill_w
+        py0 = logo_y + 14
+        draw.rounded_rectangle([px0, py0, px1, py0 + 44], radius=10, fill=(220, 38, 38, 238))
+        draw.ellipse([px0 + 16, py0 + 15, px0 + 28, py0 + 27], fill=(255, 255, 255, 255))
+        _draw_text(layer, draw, (px0 + 36, py0 + 9), pill_label, language="en", size=22, bold=True, fill=(255, 255, 255, 255))
+    elif visual_label_ta and visual_label_ta.strip():
+        vl_text = visual_label_ta.strip()[:24]
+        vl_lang = "ta" if any("\u0B80" <= ch <= "\u0BFF" for ch in vl_text) else "en"
+        vl_w = int(_measure_text_width(draw, vl_text, vl_lang, 20, True)) + 26
+        vx1 = width - margin_x
+        vx0 = vx1 - vl_w
+        vy0 = logo_y + 16
+        draw.rounded_rectangle([vx0, vy0, vx1, vy0 + 38], radius=8, fill=(8, 12, 22, 165))
+        _draw_text(layer, draw, (vx0 + 13, vy0 + 6), vl_text, language=vl_lang, size=20, bold=True, fill=(241, 245, 249, 238))
+
+    # Compact category accent label right above bold headline
+    cat_y = CINEMATIC_CATEGORY_TOP
+    badge_text = (
+        localize_category_badge(category_label, language=language, template_id=design.get("template_id", ""))
+        if category_label
+        else ""
+    )
+    if badge_text:
+        accent_bar_fill = (220, 38, 38, 255) if is_breaking else accent + (255,)
+        draw.rectangle([margin_x, cat_y + 4, margin_x + 6, cat_y + 34], fill=accent_bar_fill)
+        cat_disp = _truncate_to_width(draw, badge_text.upper() if language == "en" else badge_text, language, 26, True, max_w - 28)
+        _draw_text_shadow(
+            layer,
+            draw,
+            (margin_x + 18, cat_y),
+            cat_disp,
+            language=language,
+            size=26,
+            bold=True,
+            fill=(255, 255, 255, 240) if not is_breaking else (254, 202, 202, 255),
+        )
+
+    # Bold Tamil headline anchored cleanly over dark bottom gradient (no box border)
+    hy0, hy1 = CINEMATIC_HEADLINE_ZONE
+    h_start = min(64, int(design.get("headline_font_size", 58)))
+    h_size, h_lines, h_step = _fit_text_block(
+        draw,
+        headline.strip(),
+        language,
+        max_w,
+        hy1 - hy0,
+        start_size=h_start,
+        min_size=34,
+        bold=True,
+        line_spacing=1.28 if language in ("ta", "hi") else 1.18,
+    )
+    y = hy0
+    for line in h_lines[:3]:
+        if y + h_step > hy1 + 12:
+            break
+        _draw_text_shadow(
+            layer,
+            draw,
+            (margin_x, y),
+            line,
+            language=language,
+            size=h_size,
+            bold=True,
+            fill=text_rgb + (255,),
+        )
+        y += h_step
+
+    # Optional concise supporting line only when distinct from headline
+    sup_clean = supporting_text.strip()
+    if sup_clean and sup_clean != headline.strip():
+        sy0, sy1 = CINEMATIC_SUPPORT_ZONE
+        s_y = max(y + 8, sy0)
+        s_max_h = max(0, sy1 - s_y)
+        if s_max_h >= 28:
+            s_size, s_lines, _s_step = _fit_text_block(
+                draw,
+                sup_clean,
+                language,
+                max_w,
+                s_max_h,
+                start_size=30,
+                min_size=24,
+                bold=False,
+                line_spacing=1.28,
+            )
+            if s_lines:
+                _draw_text_shadow(
+                    layer,
+                    draw,
+                    (margin_x, s_y),
+                    s_lines[0],
+                    language=language,
+                    size=s_size,
+                    bold=False,
+                    fill=muted_rgb + (242,),
+                )
+
+    # Discreet mandatory copyright/license credit ONLY when legally required
+    mc = str(mandatory_credit or "").strip()
+    if mc:
+        cy0, _cy1 = CINEMATIC_CREDIT_ZONE
+        mc_lang = "ta" if any("\u0B80" <= ch <= "\u0BFF" for ch in mc) else "en"
+        mc_disp = _truncate_to_width(draw, mc[:84], mc_lang, 20, False, max_w)
+        _draw_text_shadow(
+            layer,
+            draw,
+            (margin_x, cy0),
+            mc_disp,
+            language=mc_lang,
+            size=20,
+            bold=False,
+            fill=(203, 213, 225, 210),
+        )
+
+    # Thin minimal progress bar background track clearing IG bottom chrome
+    py0, py1 = CINEMATIC_PROGRESS_BAR
+    draw.rounded_rectangle([margin_x, py0, width - SAFE_MARGIN_RIGHT, py1], radius=3, fill=(255, 255, 255, 58))
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    layer.save(output_path, format="PNG")
+    return output_path
+
+
+def render_cinematic_cta_overlay_layer(
+    output_path: Path,
+    *,
+    language: str = "ta",
+    design: dict[str, Any],
+    width: int = TARGET_WIDTH,
+    height: int = TARGET_HEIGHT,
+) -> Path:
+    """
+    Render a clean translucent follow CTA pill directly over the live full-screen
+    news photograph (replaces legacy text-only closing outro cards).
+    """
+    accent = hex_to_rgb(design.get("accent_color", "#1259E8"), (18, 89, 232))
+    handle = str(design.get("instagram_handle") or DEFAULT_INSTAGRAM_HANDLE).strip() or DEFAULT_INSTAGRAM_HANDLE
+    cta_prefix = (
+        str(design.get("closing_cta_text") or OUTRO_CTA_LINE1_TA).strip()
+        if language == "ta"
+        else "Follow for more news"
+    )
+    cta_text = f"{cta_prefix} · {handle}" if handle not in cta_prefix else cta_prefix
+    cta_lang = "ta" if any("\u0B80" <= ch <= "\u0BFF" for ch in cta_text) else "en"
+
+    layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    cy0, cy1 = CINEMATIC_CTA_ZONE
+    pill_h = max(56, cy1 - cy0)
+    font_sz = 28 if cta_lang == "ta" else 29
+    text_w = _measure_text_width(draw, cta_text, cta_lang, font_sz, True)
+    pill_w = min(CONTENT_WIDTH_IG, int(text_w) + 56)
+    px0 = SAFE_MARGIN_LEFT
+    px1 = px0 + pill_w
+
+    draw.rounded_rectangle(
+        [px0, cy0, px1, cy0 + pill_h],
+        radius=pill_h // 2,
+        fill=(accent[0], accent[1], accent[2], 232),
+    )
+    disp = _truncate_to_width(draw, cta_text, cta_lang, font_sz, True, pill_w - 40)
+    tw = _measure_text_width(draw, disp, cta_lang, font_sz, True)
+    _draw_text(
+        layer,
+        draw,
+        (int(px0 + (pill_w - tw) / 2), cy0 + (pill_h - font_sz) // 2 - 4),
+        disp,
+        language=cta_lang,
+        size=font_sz,
+        bold=True,
+        fill=(255, 255, 255, 255),
+    )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    layer.save(output_path, format="PNG")
+    return output_path
+
+
+def _draw_text_shadow(
+    layer: Image.Image,
+    draw: ImageDraw.ImageDraw,
+    xy: tuple[int, int],
+    text: str,
+    *,
+    language: str,
+    size: int,
+    bold: bool,
+    fill: tuple[int, int, int, int],
+) -> None:
+    """Draw crisp text with subtle dark offset shadow for legibility over full-screen photos."""
+    x, y = xy
+    _draw_text(layer, draw, (x + 2, y + 3), text, language=language, size=size, bold=bold, fill=(0, 0, 0, 175))
+    _draw_text(layer, draw, (x, y), text, language=language, size=size, bold=bold, fill=fill)
