@@ -36,23 +36,23 @@
   //   wrangler secret put GITHUB_ACTIONS_TOKEN
   "vars": {
     // Default to safe test mode. Change to "live" only after staged dry-run verification.
-    "SCHEDULER_MODE": "test",
+    "SCHEDULER_MODE": "live",
     // In "test" mode, false = log decisions only (no GitHub workflow_dispatch).
     // Set to "true" to test dispatching workflows with dry_run="true".
     "DISPATCH_IN_TEST_MODE": "false",
     // Dual-gate live publishing authorization (BOTH must be "true" AND backend must report scheduled_live_ready=true).
-    "ALLOW_LIVE_PUBLISHING": "false",
-    "ENABLE_SCHEDULED_LIVE_PUBLISHING": "false",
+    "ALLOW_LIVE_PUBLISHING": "true",
+    "ENABLE_SCHEDULED_LIVE_PUBLISHING": "true",
     // Minimum cooldowns (seconds) preventing duplicate workflow dispatches for each queue.
-    "PUBLISH_COOLDOWN_SECONDS": "240",
-    "VIDEO_COOLDOWN_SECONDS": "840",
+    "PUBLISH_COOLDOWN_SECONDS": "55",
+    "VIDEO_COOLDOWN_SECONDS": "240",
     "NEWS_COOLDOWN_SECONDS": "1800",
     "DISPATCH_LEASE_SECONDS": "120",
     "FAILURE_BACKOFF_SECONDS": "120",
     // Replace these non-secret deployment targets with your production values before deploying.
-    "BACKEND_API_URL": "https://REPLACE_WITH_BACKEND_DOMAIN",
-    "GITHUB_REPO_OWNER": "REPLACE_WITH_GITHUB_OWNER",
-    "GITHUB_REPO_NAME": "REPLACE_WITH_GITHUB_REPO",
+    "BACKEND_API_URL": "https://newspilot-ai-backend.onrender.com",
+    "GITHUB_REPO_OWNER": "syedismailmethappa",
+    "GITHUB_REPO_NAME": "socialnews",
     "GITHUB_REF": "main",
     // Existing GitHub Actions workflow filenames.
     "WORKFLOW_PUBLISH": "scheduled-publish.yml",
